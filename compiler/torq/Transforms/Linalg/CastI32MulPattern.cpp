@@ -16,6 +16,8 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/Debug.h"
 
@@ -60,6 +62,31 @@ static bool isRescaleOp(linalg::GenericOp genericOp) {
     return false;
 }
 
+// Return the value that `op` only reshapes or broadcasts, or null: the source of a
+// collapse_shape, expand_shape or reshape, or the input that a generic yields unchanged.
+static Value getReshapeOrBroadcastSource(Operation *op) {
+    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op))
+        return collapseOp.getSrc();
+    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op))
+        return expandOp.getSrc();
+    if (auto reshapeOp = dyn_cast<tensor::ReshapeOp>(op))
+        return reshapeOp.getSource();
+
+    // Broadcast-like linalg.generic (just yields input)
+    if (auto genericOp = dyn_cast<linalg::GenericOp>(op)) {
+        auto yieldOp = dyn_cast<linalg::YieldOp>(genericOp.getBody()->getTerminator());
+        if (yieldOp && yieldOp.getNumOperands() == 1) {
+            // If it's just yielding a block argument, it's a broadcast/copy
+            if (auto blockArg = dyn_cast<BlockArgument>(yieldOp.getOperand(0))) {
+                unsigned argNum = blockArg.getArgNumber();
+                if (argNum < genericOp.getNumDpsInputs())
+                    return genericOp.getInputs()[argNum];
+            }
+        }
+    }
+    return {};
+}
+
 // Trace through shape-changing ops (broadcasts, reshapes) to find underlying rescale
 // Returns the rescale op if found, nullptr otherwise
 static linalg::GenericOp traceToRescaleOp(Value input) {
@@ -73,34 +100,26 @@ static linalg::GenericOp traceToRescaleOp(Value input) {
             return genericOp;
     }
 
-    // Trace through collapse_shape, expand_shape, reshape
-    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op)) {
-        return traceToRescaleOp(collapseOp.getSrc());
-    }
-    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op)) {
-        return traceToRescaleOp(expandOp.getSrc());
-    }
-    if (auto reshapeOp = dyn_cast<tensor::ReshapeOp>(op)) {
-        return traceToRescaleOp(reshapeOp.getSource());
-    }
-
-    // Trace through broadcast-like linalg.generic (just yields input)
-    if (auto genericOp = dyn_cast<linalg::GenericOp>(op)) {
-        auto yieldOp = dyn_cast<linalg::YieldOp>(genericOp.getBody()->getTerminator());
-        if (yieldOp && yieldOp.getNumOperands() == 1) {
-            Value yieldValue = yieldOp.getOperand(0);
-            // If it's just yielding a block argument, it's a broadcast/copy
-            if (auto blockArg = dyn_cast<BlockArgument>(yieldValue)) {
-                // Find which input this corresponds to
-                unsigned argNum = blockArg.getArgNumber();
-                if (argNum < genericOp.getNumDpsInputs()) {
-                    return traceToRescaleOp(genericOp.getInputs()[argNum]);
-                }
-            }
-        }
-    }
-
+    if (Value source = getReshapeOrBroadcastSource(op))
+        return traceToRescaleOp(source);
     return nullptr;
+}
+
+// Return a copy of `value`, which traceToRescaleOp traces to a rescale: the rescale and the
+// reshapes and broadcasts between it and `value` are cloned. `mapping` holds the ops already
+// cloned, so the copies of several values share the clone of a common op.
+static Value cloneRescaleChain(Value value, IRMapping &mapping, IRRewriter &rewriter) {
+    if (Value cloned = mapping.lookupOrNull(value))
+        return cloned;
+    Operation *op = value.getDefiningOp();
+    auto genericOp = dyn_cast<linalg::GenericOp>(op);
+    if (!genericOp || !isRescaleOp(genericOp))
+        cloneRescaleChain(getReshapeOrBroadcastSource(op), mapping, rewriter);
+
+    rewriter.setInsertionPointAfter(op);
+    Operation *clone = rewriter.clone(*op, mapping);
+    mapping.map(op->getResults(), clone->getResults());
+    return mapping.lookup(value);
 }
 
 // True when `user` only reshapes or broadcasts `value`: a collapse_shape, expand_shape or
@@ -133,16 +152,6 @@ static bool allUsesEndAt(
             return false;
     }
     return true;
-}
-
-// True when every use of `rescaleOp`, through reshapes and broadcasts, is an elementwise mul
-static bool allUsersAreMuls(linalg::GenericOp rescaleOp) {
-    auto isMulUser = [](Operation *user) {
-        auto genericOp = dyn_cast<linalg::GenericOp>(user);
-        return genericOp && isMulOp(genericOp);
-    };
-    llvm::DenseSet<Operation *> visited;
-    return allUsesEndAt(rescaleOp.getResult(0), isMulUser, visited);
 }
 
 // True when every use of `value`, through reshapes and broadcasts, is `consumer`
@@ -562,10 +571,12 @@ void updateIntermediateOps(
 //     %708 = arith.extsi %707 : i16 to i32
 //     linalg.yield %708 : i32
 //   } -> tensor<1x28x28x240xi32>
+//
+// A rescale that also feeds other ops (for example the mean of an int8 LayerNorm, or a mul that
+// stays i32) keeps them: the converted muls read an i16 copy of it instead.
 void convertRescaleI32ToI16ForMul(FunctionOpInterface funcOp, IRRewriter &rewriter) {
-    // Collect rescale ops that ONLY feed into elementwise mul operations
-    llvm::DenseSet<linalg::GenericOp> rescaleOpsToConvert;
-    llvm::DenseSet<linalg::GenericOp> mulOpsToUpdate;
+    // Each mul whose inputs are all i32 rescales that fit in i16, with the rescales it reads
+    llvm::MapVector<Operation *, SmallVector<linalg::GenericOp>> mulOpsToUpdate;
 
     // Find all mul operations and check their inputs
     funcOp.walk([&](linalg::GenericOp mulOp) {
@@ -597,12 +608,6 @@ void convertRescaleI32ToI16ForMul(FunctionOpInterface funcOp, IRRewriter &rewrit
         }
 
         for (auto rescaleOp : inputRescaleOps) {
-            // Check that all these rescale ops are ONLY used by elementwise mul ops
-            // (possibly through intermediate reshape/broadcast operations)
-            if (!allUsersAreMuls(rescaleOp)) {
-                LLVM_DEBUG({ llvm::dbgs() << "Rescale op has non-mul users\n"; });
-                return;
-            }
             // Verify rescale outputs fit in i16
             if (!isRescaleSafeForI16(rescaleOp)) {
                 LLVM_DEBUG({ llvm::dbgs() << "Rescale produces values exceeding i16 range\n"; });
@@ -610,25 +615,56 @@ void convertRescaleI32ToI16ForMul(FunctionOpInterface funcOp, IRRewriter &rewrit
             }
         }
 
-        // Convert only if all conditions are satisfied
         LLVM_DEBUG({ llvm::dbgs() << "Found mul with rescale inputs to convert\n"; });
-        for (auto rescaleOp : inputRescaleOps) {
-            rescaleOpsToConvert.insert(rescaleOp);
-        }
-        mulOpsToUpdate.insert(mulOp);
+        mulOpsToUpdate[mulOp] = std::move(inputRescaleOps);
     });
 
-    // Convert the identified rescale operations to i16
+    // Find the rescales that also feed other ops, through reshapes and broadcasts
+    llvm::DenseSet<Operation *> sharedRescaleOps;
+    for (auto &[mulOp, rescaleOps] : mulOpsToUpdate) {
+        for (linalg::GenericOp rescaleOp : rescaleOps) {
+            llvm::DenseSet<Operation *> visited;
+            if (!allUsesEndAt(
+                    rescaleOp.getResult(0),
+                    [&](Operation *user) { return mulOpsToUpdate.contains(user); }, visited
+                ))
+                sharedRescaleOps.insert(rescaleOp);
+        }
+    }
+
+    // The muls read a copy of each shared rescale, one per rescale
+    llvm::DenseMap<Operation *, IRMapping> rescaleCopies;
+    for (auto &[mulOp, rescaleOps] : mulOpsToUpdate) {
+        auto genericMulOp = cast<linalg::GenericOp>(mulOp);
+        for (auto [index, rescaleOp] : llvm::enumerate(rescaleOps)) {
+            if (!sharedRescaleOps.contains(rescaleOp))
+                continue;
+            LLVM_DEBUG({ llvm::dbgs() << "Copying a rescale that also feeds other ops\n"; });
+            IRMapping &mapping = rescaleCopies[rescaleOp];
+            OpOperand *input = genericMulOp.getDpsInputOperand(index);
+            Value copy = cloneRescaleChain(input->get(), mapping, rewriter);
+            rewriter.modifyOpInPlace(mulOp, [&] { input->set(copy); });
+            rescaleOp =
+                cast<linalg::GenericOp>(mapping.lookup(rescaleOp.getResult(0)).getDefiningOp());
+        }
+    }
+
+    // Convert the rescales of the muls to i16
+    llvm::SetVector<Operation *> rescaleOpsToConvert;
+    for (auto &[mulOp, rescaleOps] : mulOpsToUpdate) {
+        for (linalg::GenericOp rescaleOp : rescaleOps)
+            rescaleOpsToConvert.insert(rescaleOp);
+    }
     llvm::DenseSet<Operation *> processedOps;
-    for (auto rescaleOp : rescaleOpsToConvert) {
-        auto newRescaleOp = convertRescaleToI16(rescaleOp, rewriter);
+    for (Operation *rescaleOp : rescaleOpsToConvert) {
+        auto newRescaleOp = convertRescaleToI16(cast<linalg::GenericOp>(rescaleOp), rewriter);
         // Update all intermediate reshape/broadcast ops
         updateIntermediateOps(newRescaleOp.getOperation(), rewriter, processedOps);
     }
 
     // Update mul operations to use i16 inputs
-    for (auto mulOp : mulOpsToUpdate) {
-        updateMulToI16(mulOp, rewriter);
+    for (auto &[mulOp, rescaleOps] : mulOpsToUpdate) {
+        updateMulToI16(cast<linalg::GenericOp>(mulOp), rewriter);
     }
 }
 
