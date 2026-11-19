@@ -1925,18 +1925,83 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
     // recursion
     bool memcpySupported = torq_->getType() == TorqHw::Type::SIMULATOR || torq_->getType() == TorqHw::Type::ASTRA_MACHINA;
     if (memcpySupported && inputType == ns(BufferType_XRAM) && outputType == ns(BufferType_XRAM)) {
-      auto inputBuf = static_cast<const uint8_t*>(
-        torq_->startXramReadAccess(inputAddress));
-      auto outputBuf = static_cast<uint8_t*>(
-        torq_->startXramWriteAccess(outputAddress));
-      if (!inputBuf || !outputBuf) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "XRAM access issue");
-      }
       auto inputStridesBytes = ns(HostCopyParams_input_strides_bytes(params));
       auto outputStridesBytes = ns(HostCopyParams_output_strides_bytes(params));
       auto shape = ns(HostCopyParams_shape(params));
       auto rank = flatbuffers_uint32_vec_len(shape);
       auto elementSize = ns(HostCopyParams_element_size_bytes(params));
+      auto inputSpan =
+          computeStridedXramSpanBytes(inputStridesBytes, shape, rank, elementSize);
+      uint32_t inputBindingBaseAddress =
+          inputAddress - (direction == ns(ByteCopyDirection_PreDispatchRead)
+                              ? dynamicByteOffset
+                              : 0);
+
+      auto findInputBindingAddress = [&](uint8_t** hostAddress) -> iree_status_t {
+        *hostAddress = nullptr;
+        auto bindings = ns(ExecutableDef_bindings_get(executableDef()));
+        auto* torqState = state ? iree_hal_torq_dispatch_state_const_cast(state) : nullptr;
+        for (size_t i = 0; i < ns(Binding_vec_len(bindings)); ++i) {
+          auto binding = ns(Binding_vec_at(bindings, i));
+          uint64_t bindingAddress = ns(Binding_address(binding));
+          uint64_t bindingEnd = bindingAddress + ns(Binding_size(binding));
+          if (inputBindingBaseAddress < bindingAddress ||
+              inputBindingBaseAddress >= bindingEnd) {
+            continue;
+          }
+          if (inputAddress < bindingAddress ||
+              static_cast<uint64_t>(inputAddress) + inputSpan > bindingEnd) {
+            return iree_make_status(
+                IREE_STATUS_OUT_OF_RANGE,
+                "XRAM copy exceeds binding %u range", ns(Binding_id(binding)));
+          }
+
+          auto bindingId = ns(Binding_id(binding));
+          if (!torqState || bindingId >= torqState->dispatch_state.binding_count) {
+            return iree_make_status(
+                IREE_STATUS_INVALID_ARGUMENT,
+                "XRAM copy binding id %u is not present in the dispatch state",
+                bindingId);
+          }
+          if (!torqState->binding_ptr_storage[bindingId]) {
+            return iree_make_status(
+                IREE_STATUS_FAILED_PRECONDITION,
+                "XRAM copy binding %u has no mapped host pointer", bindingId);
+          }
+
+          uint64_t pointerOffset =
+              getBindingEffectiveOffset(torqState, binding) + inputAddress - bindingAddress;
+          if (pointerOffset > torqState->binding_range_storage[bindingId] ||
+              inputSpan > torqState->binding_range_storage[bindingId] - pointerOffset) {
+            return iree_make_status(
+                IREE_STATUS_OUT_OF_RANGE,
+                "XRAM copy exceeds binding %u host range", bindingId);
+          }
+          *hostAddress = static_cast<uint8_t*>(
+                             torqState->binding_ptr_storage[bindingId]) +
+                         pointerOffset;
+          return iree_ok_status();
+        }
+        return iree_ok_status();
+      };
+
+      uint8_t* inputBindingAddress = nullptr;
+      IREE_RETURN_IF_ERROR(findInputBindingAddress(&inputBindingAddress));
+
+      bool inputXramAccess = inputBindingAddress == nullptr;
+      auto inputBuf = inputBindingAddress
+                          ? inputBindingAddress
+                          : static_cast<const uint8_t*>(
+                                torq_->startXramReadAccess(inputAddress));
+      auto outputBuf = static_cast<uint8_t*>(
+          torq_->startXramWriteAccess(outputAddress));
+      if (!inputBuf || !outputBuf) {
+        if (inputXramAccess) {
+          torq_->endXramReadAccess();
+        }
+        torq_->endXramWriteAccess();
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "XRAM access issue");
+      }
 
       LOGD << "Doing optimized host copy for xram to xram, rank=" << rank;
       LOGD << "Input strides bytes: " <<  inputStridesBytes;
@@ -1985,7 +2050,9 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           break;
         }
       }
-      if (!torq_->endXramReadAccess() || !torq_->endXramWriteAccess()) {
+      bool inputAccessEnded = !inputXramAccess || torq_->endXramReadAccess();
+      bool outputAccessEnded = torq_->endXramWriteAccess();
+      if (!inputAccessEnded || !outputAccessEnded) {
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "XRAM access issue");
       }
     }
