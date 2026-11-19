@@ -150,11 +150,12 @@ lowerConvStride2ToHw(torq_hl::Conv2DOp op, PatternRewriter &rewriter, int chOffs
     int outChVectSize = std::min(weight.dim(Weight::OCVectorItems), chCount);
 
     // Vectorize input: fuse H*W then split into a 2x2 quadrant grid (the stride-2 decomposition),
-    // followed by the spatial vector dimension.
     const int alukw = slice.alu.kerWidth();
+    input.fuse({Dim::H, Dim::W}).reshapeDim(Dim::H, {2, 2, -1});
     int vectStride = slice.alu.iWidth(input.elementType(), weight.elementType(), outChVectSize);
+    vectStride = std::min(vectStride, input.dim(In::Elements));
     int vectSize = vectStride + std::min(kernelBorder.left /* + kernelBorder.right */, alukw - 1);
-    input.fuse({Dim::H, Dim::W}).reshapeDim(Dim::H, {2, 2, -1}).vectorize(vectSize, vectStride);
+    input.vectorize(vectSize, vectStride);
     // Shape: [N, C, RowQuadrant=2, ColQuadrant=2, Vectors, vectSize]
 
     // Insert a dimension to step over kernel rows; stride-2 halves the number of row steps
@@ -305,9 +306,10 @@ lowerToHw(torq_hl::Conv2DOp op, PatternRewriter &rewriter, int chOffset, int chC
     int outChVectSize = std::min(weight.dim(Weight::OCVectorItems), chCount);
 
     // Vectorize input, with the extra columns the kernel reads beyond each vector
-    int vectStride = slice.alu.iWidth(input.elementType(), weight.elementType(), outChVectSize);
-    int vectSize = vectStride + std::min(kernelDim.w - 1, alukw - 1);
     input.fuse({Dim::H, Dim::W});
+    int vectStride = slice.alu.iWidth(input.elementType(), weight.elementType(), outChVectSize);
+    vectStride = std::min(vectStride, input.dim(In::Elements));
+    int vectSize = vectStride + std::min(kernelDim.w - 1, alukw - 1);
     if (isValid1D) {
         // One vector per output column block; the last vectors read the extra input columns
         input.subviewDim(-1, 0, output.dim(Dim::W));

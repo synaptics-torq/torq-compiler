@@ -14,6 +14,7 @@
 
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <numeric>
 #include <tuple>
@@ -30,12 +31,15 @@ enum class NdlSyncMode { NONE, R = 'R', P = 'P' };
 
 static int denseDims(const LData &);
 static int broadcastDims(const Shape &);
-static void fuse(LData &, int count = -1);
+static void fuse(LData &, int count);
 static void vectorize(LData &, int vectorSize, int vectorStride);
 static void subviewDim(LData &, int dimIndex, int offset, int count);
 static void reshapeDim(LData &, int dimIndex, const std::vector<int> &sizes, bool allowNonMultiple);
 static void partitionByIndexParity1D(LData &);
 static void partitionByIndexParity2D(LData &);
+static int getBusWidth(NdlType type);
+static int getMaxDataWidth(NdlType type);
+static int getBusScatterGather(NdlType type);
 
 // Compute the stride of dimension i by multiplying the dimensions up to i (excluded)
 // or the expicit stride if present
@@ -94,7 +98,6 @@ static llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const SGBlockInfo &S
        << ", outerStride: " << SGBlockInfo.outerStride
        << ", isEvenOddSplit: " << SGBlockInfo.isEvenOddSplit << " }";
     return os;
-    ;
 }
 
 static bool isEvenOddSplit(const Shape &dims, SGBlockInfo &block) {
@@ -119,46 +122,95 @@ static bool isEvenOddSplit(const Shape &dims, SGBlockInfo &block) {
     return true;
 }
 
-// Compute number of elements in the shape by multiplying the dimensions
-// dims can be:
+// Express a transfer as a dense block, optional scatter-gather groups and one outer dimension.
+// When fuseDims is true any input rank is accepted if fusing the trailing dense dimensions leaves
+// a representable shape (if size > busWidthItems use outerGroups to handle the entire tranfer).
+// When fuseDims is false dims can be:
 // - 1D dense or not dense (if up to sgGroups fitting use scatter-gather)
 // - 2D dense or with non-natural stride in dims[0] (if up to sgGroups fitting use scatter-gather)
-// - 3D dense or with non-natural stride in dim[1] and/or dims[2]
-//      (if up to sgGroups fitting use scatter-gather)
-// If dense or 2D with inner size > busWidthItems then use outerGroups to handle the entire tranfer
-//
-// The shape must be dense, or have up to sgGroups non-contiguous groups.
-// In this latter case, the non-contiguous groups can only happen in dims[0]
-static SGBlockInfo
-sgElementCount(const Shape &dims, int busWidthItems, int sgMax = -1, bool fuse = true) {
-    if (dims.empty()) {
+// - 3D dense or with non-natural stride in dim[0] and/or dims[1]
+//      (if up to sgGroups use scatter-gather for dims[1])
+// TODO: we could probably drop the case of 1D non-dense and simplify the implementation
+static SGBlockInfo sgElementCount(NdlType type, const LData &data, bool fuseDims) {
+    const DType elType = data.elementType();
+    LData blockData(data.subShape(), elType);
+    if (blockData.shape().empty()) {
         return {};
     }
-    assert(dims.size() <= 3 && "Shape with more than 3 dimensions not supported");
-    // Compute the total number of elements in the shape excluding the first dimension
+
+    const int busWidthItems = getBusWidth(type) / sizeofType(elType);
     SGBlockInfo blockInfo;
+    if (fuseDims) {
+        blockData.fuse(std::max(blockData.denseDims(), 1));
+        assert(blockData.shape().size() <= 2 && "Fused block has too many dims");
+        blockInfo.size = blockData.dim(-1);
+        if (blockData.shape().size() == 2) {
+            blockInfo.outerGroups = blockData.dim(0);
+            blockInfo.outerStride = blockData.shape()[0].stride;
+        }
+        if (blockInfo.size > busWidthItems) {
+            assert(blockInfo.outerGroups == 1 && "Can't fuse");
+            // TODO: actually the 1st target here is to limit the number of transfers
+            // the 2nd target (lower priority) is to limit the number of bytes read.
+            // It should be ok if the last block goes beyond the actual data count (except for
+            // DEQW). So for example if blockInfo.size == 37 and busWidthItems == 36, we should
+            // ideally split this in 2 transfers of 19 since this minimizes both the number of
+            // transfers and the number of bytes read.
+            int transferSize = std::min(blockInfo.size, busWidthItems);
+            while (blockInfo.size % transferSize != 0) {
+                --transferSize;
+            }
+            assert(transferSize > 0 && "Expected at least scalar block transfer");
+
+            // Flag sub-bus-width transfers: bus utilization is below 100% per
+            // transfer and the total transfer count grows accordingly. Acceptable
+            // for unaligned shapes, but worth surfacing during perf investigation.
+            LLVM_DEBUG({
+                if (blockInfo.size > busWidthItems && transferSize < busWidthItems) {
+                    llvm::dbgs() << "sgElementCount: non bus-aligned dense block of size "
+                                 << blockInfo.size << " split into "
+                                 << (blockInfo.size / transferSize) << " transfers of "
+                                 << transferSize << " items (bus width " << busWidthItems << ")\n";
+                }
+            });
+
+            // Split dense blocks into equal transfers. Prefer full-bus transfers,
+            // but use a smaller divisor when the total block is not bus-aligned.
+            blockInfo.outerGroups = blockInfo.size / transferSize;
+            blockInfo.outerStride = Stride(transferSize);
+            blockInfo.size = transferSize;
+        }
+        return blockInfo;
+    }
+
+    const int sgMax = getBusScatterGather(type);
+    const Shape &dims = blockData.shape();
+    assert(dims.size() <= 3 && "Transfer shape has too many non-fusible dimensions");
     if (isEvenOddSplit(dims, blockInfo)) {
         return blockInfo;
     }
-    bool isRank3 = dims.size() == 3;
-    int count = denseElementCount(Shape{dims.begin() + isRank3 + 1, dims.end()});
-    assert(count >= 0 && "Shape is  not dense");
+    const bool isRank3 = dims.size() == 3;
+    const int groupDim = isRank3 ? 1 : 0;
+    const int count = denseElementCount(Shape{dims.begin() + groupDim + 1, dims.end()});
+    assert(count >= 0 && "Transfer block is not dense");
 
-    //  If the first dimension has a non-natural stride get the stride and the number of groups
-    const auto &dim = dims[isRank3 ? 1 : 0];
-    if (dim.stride.exprVal.has_value() || (!fuse && dims.size() >= 2) ||
+    const auto &dim = dims[groupDim];
+    if (dim.stride.exprVal.has_value() || dims.size() >= 2 ||
         (dim.stride.intVal.has_value() && dim.stride.intVal.value() != count)) {
-        // Non-natural stride specified
-        // The HW gathers 1, 2 or 4 blocks per transfer, not 3
-        if (sgMax >= 0 && dim.count <= sgMax && dim.count != 3 &&
-            count <= busWidthItems / dim.count) {
+        // Use scatter-gather feature if possible. We can't use the bus width directly here because
+        // for DEDR it is larger than what CEDR can handle, and since at this point we don't know
+        // if all the data will be transferred there we have to be conservative.
+        const int transferWidthItems = getMaxDataWidth(type) / sizeofType(elType);
+        const auto sgGroups = llvm::PowerOf2Ceil(dim.count);
+        if (sgMax >= 0 && dim.count <= sgMax && count <= transferWidthItems / sgGroups) {
             // Use scatter-gather
-            blockInfo.sgGroups = dim.count;
+            blockInfo.sgGroups = sgGroups;
             blockInfo.size = count;
             blockInfo.stride = dim.stride;
         }
         else {
             // Cannot use scatter-gather, use outer dim
+            assert(count <= busWidthItems && "Inner dimension larger than bus width");
             blockInfo.size = count;
             blockInfo.outerGroups = dim.count;
             blockInfo.outerStride = dim.stride;
@@ -171,46 +223,9 @@ sgElementCount(const Shape &dims, int busWidthItems, int sgMax = -1, bool fuse =
     }
 
     if (isRank3) {
-        // Handle the outer dimension
-        assert(sgMax < 0 || blockInfo.outerGroups == 1 && "Scatter-gather was not applied");
-        // FIXME, we may need the following:
-        // if (sgMax < 0) {
-        // blockInfo.sgGroups = blockInfo.outerGroups;
-        // blockInfo.stride = blockInfo.outerStride;
-        // }
+        assert(blockInfo.outerGroups == 1 && "Transfer requires more than one outer dimension");
         blockInfo.outerGroups = dims[0].count;
         blockInfo.outerStride = dims[0].stride;
-    }
-    else if (blockInfo.size > busWidthItems && fuse) {
-        // TODO: actually the 1st target here is to limit the number of transfers
-        // the 2nd target (lower priority) is to limit the number of bytes read.
-        // It should be ok if the last block goes beyond the actual data count (except for DEQW).
-        // So for example if blockInfo.size == 37 and busWidthItems == 36, we should ideally
-        // split this in 2 transfers of 19 since this minimizes both the number of transfers and
-        // the number of bytes read.
-        int transferSize = std::min(blockInfo.size, busWidthItems);
-        while (blockInfo.size % transferSize != 0) {
-            --transferSize;
-        }
-        assert(transferSize > 0 && "Expected at least scalar block transfer");
-
-        // Flag sub-bus-width transfers: bus utilization is below 100% per
-        // transfer and the total transfer count grows accordingly. Acceptable
-        // for unaligned shapes, but worth surfacing during perf investigation.
-        LLVM_DEBUG({
-            if (blockInfo.size > busWidthItems && transferSize < busWidthItems) {
-                llvm::dbgs() << "sgElementCount: non bus-aligned dense block of size "
-                             << blockInfo.size << " split into " << (blockInfo.size / transferSize)
-                             << " transfers of " << transferSize << " items (bus width "
-                             << busWidthItems << ")\n";
-            }
-        });
-
-        // Split dense blocks into equal transfers. Prefer full-bus transfers,
-        // but use a smaller divisor when the total block is not bus-aligned.
-        blockInfo.outerGroups = blockInfo.size / transferSize;
-        blockInfo.outerStride = Stride(transferSize);
-        blockInfo.size = transferSize;
     }
 
     return blockInfo;
@@ -259,10 +274,10 @@ static int iterationCount(const MemNdlData *ndl) {
 }
 
 // return bus width in bytes
-static int getBusWidth(NdlType type, DType dataType) {
+static int getBusWidth(NdlType type) {
     switch (type) {
     case NdlType::DEDR:
-        return HwInfo::max_input; // HwInfo::iram_seg_width;
+        return HwInfo::iram_seg_width;
     case NdlType::DEWR:
         return HwInfo::wram_seg_width;
     case NdlType::DEBR:
@@ -274,6 +289,18 @@ static int getBusWidth(NdlType type, DType dataType) {
     }
     assert(false && "Unknown NDL type");
     return 0;
+}
+
+// return max trasfer width in bytes
+static int getMaxDataWidth(NdlType type) {
+    switch (type) {
+    case NdlType::DEDR:
+        // In this case this is less than bus width, because this represents the maxmimum data
+        // size that can be sent to ALU
+        return HwInfo::max_input;
+    default:
+        return getBusWidth(type);
+    }
 }
 
 static int getBusScatterGather(NdlType type) {
@@ -291,14 +318,6 @@ static int getBusScatterGather(NdlType type) {
 static const int *acbrValidDataCount() {
     static const int sValidDataSizes[] = {1, 2, 4, 8, 16, 0};
     return sValidDataSizes;
-}
-
-// Block info of data as DEDR reads it from LRAM
-static SGBlockInfo sgElementCountDedr(const Shape &shape, DType elementType) {
-    return sgElementCount(
-        shape, getBusWidth(NdlType::DEDR, elementType) / sizeofType(elementType),
-        getBusScatterGather(NdlType::DEDR), false
-    );
 }
 
 // SliceCfg contains the same fields as SliceCFGAttr
@@ -384,6 +403,33 @@ static int backDimCount(const Shape &shape) {
     // Note: the last dimension doesn't necessarily have to be dense as long as the stride
     // is small enough to be handled by corresponding NDL.
     return shape.back().count;
+}
+
+// Extract block info from shape of data in IRam.
+// In a rank-2 shape the outer dim is either the gathered blocks (marked by an explicit
+// stride, see gatheredBlockCount()) or the groups (IRAM segments).
+// In a rank-3 shape the outer dim is the groups, the middle dim is gathered blocks.
+static SGBlockInfo iramBlockInfo(const Shape &shape) {
+    assert(shape.size() <= 3 && "Rank >3 not supported");
+    SGBlockInfo bi;
+    bi.size = backDimCount(shape);
+    int i0 = 0;
+    if (shape.size() == 3) {
+        bi.outerGroups = shape[0].count;
+        i0 = 1;
+    }
+    if (shape.size() >= 2) {
+        if (shape[i0].stride.intVal.has_value()) {
+            // iramLoadImpl() marks a gathered load by setting the stride
+            bi.sgGroups = llvm::PowerOf2Ceil(shape[i0].count);
+            bi.stride = shape[i0].stride;
+        }
+        else {
+            assert(bi.outerGroups == 1 && "Unexpected outer groups");
+            bi.outerGroups = shape[i0].count;
+        }
+    }
+    return bi;
 }
 
 int sizeofTypeBits(DType type) {
@@ -1229,7 +1275,7 @@ struct SlicePrivate {
     // Add dimensions to a mem-based NDL according to the data shape and iteration variables
     // return the NDL offset
     int addMemNdlDims(
-        NdlType type, torq_hw::MemNdlDimsData &dims, const Data &data, bool fuse,
+        NdlType type, torq_hw::MemNdlDimsData &dims, const LData &data, bool fuse,
         int appendBlockSize = -1
     );
 
@@ -1299,7 +1345,8 @@ struct SlicePrivate {
     void cedr(const IData &idata, uint32_t weightSize, bool transpose);
     void cedw(const IData &idata, int setId);
 
-    void cewr(const WData &wdata, bool outer = false, bool repeatWeight = false, Shape *iShape = 0);
+    void
+    cewr(const WData &wdata, bool outer = false, bool repeatWeight = false, int gatheredBlocks = 1);
     void ceww(const WData &wdata, bool transpose);
 
     void acbr(const BData &bdata);
@@ -1468,18 +1515,14 @@ static MemNdlDimData makeMemNdlDimData(DimType type, MemDimTag tag, int cnt, Str
 }
 
 int SlicePrivate::addMemNdlDims(
-    NdlType type, torq_hw::MemNdlDimsData &ndlDims, const Data &data, bool fuse, int appendBlockSize
+    NdlType type, torq_hw::MemNdlDimsData &ndlDims, const LData &data, bool fuse,
+    int appendBlockSize
 ) {
     bool useSDims = appendBlockSize >= 0;
     Shape dataDims = data.shape();
     const Indexes &ix = data.indexes();
     const auto elementSize = sizeofType(data.elementType());
-    int busWidth = getBusWidth(type, data.elementType());
-    const int sgGroupsMax = getBusScatterGather(type);
-    // For DEWR, don't fuse contiguous dimensions if this data is supposed to be transposed
-    auto block = useSDims
-                     ? SGBlockInfo{appendBlockSize}
-                     : sgElementCount(data.subShape(), busWidth / elementSize, sgGroupsMax, fuse);
+    auto block = useSDims ? SGBlockInfo{appendBlockSize} : sgElementCount(type, data, fuse);
     assert(block.size && "Block empty or not dense");
     assert(ix.size() <= dataDims.size());
     int offset = data.offset();
@@ -1878,9 +1921,7 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
     Shape shape = idata.subShape();
     const int elementSize = sizeofType(idata.elementType());
     int biCount = elementSize;
-    int sgGroups = shape.size() == 2 && shape[0].stride.intVal.has_value() ? shape[0].count : 1;
-    int outerGroups = shape.size() == 2 && !shape[0].stride.intVal.has_value() ? shape[0].count : 1;
-    int size = backDimCount(shape);
+    SGBlockInfo bi = iramBlockInfo(shape);
 
     // Generate CEDR to load the data from IRAM to ALU
     // For integer operations with 16b weights each data bytes in the block is duplicated so that
@@ -1894,23 +1935,22 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
     else if (idata.getRepeat() > 1) {
         cedrDims.push_back({DimType::L, RegDimTag::I, idata.getRepeat()});
     }
-    size /= idata.getRepeat();
+    bi.size /= idata.getRepeat();
     cedrDims.push_back({DimType::L, RegDimTag::B, elementSize, 1});
     static const int sValidDataCount[] = {8, 16, 32, 64, 0};
-    int dCount = biCount * size;
+    int dCount = biCount * bi.size;
     int dSize = roundUp(dCount, sValidDataCount) / biCount;
     if (!dSize) {
         llvm::errs() << "Invalid CEDR block size: " << dSize << "\n";
         assert(false && "Invalid CEDR block size");
     }
 
-    if (sgGroups > 1) {
-        // Gathered data: the HW derives the number of ALU groups from the D size
-        // (groups = 256 bytes / D bytes) and splits each IRAM segment in groups / 4 parts, one per
-        // gathered block. So D must cover one part, not just the data: a smaller D gives more
-        // groups than blocks, with parts that don't match the blocks in IRAM.
-        assert((sgGroups == 2 || sgGroups == 4) && "Only 2 or 4 gathered blocks are possible");
-        int partBytes = HwInfo::max_input / sgGroups;
+    if (bi.sgGroups > 1) {
+        // CEDR derives its number of ALU groups from its data size (256 / D), not from its G,
+        // and splits each IRAM segment in (groups / segmentCount) parts (segmentCount is 4).
+        // For this to work we have to set D to 64 / sgGroups even when the groups hold less data.
+        assert(bi.sgGroups == 2 || bi.sgGroups == 4);
+        int partBytes = HwInfo::max_input / bi.sgGroups;
         assert(dCount <= partBytes && "Gathered block larger than its part of the ALU group");
         dSize = partBytes / biCount;
     }
@@ -1922,13 +1962,13 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
         cedrDims[1].stride = 36;
         cedrDims[1].count = 8;
         // Force G dimension to 32
-        outerGroups = 32 / elementSize;
+        bi.outerGroups = 32 / elementSize;
     }
 
-    if (sgGroups > 1 || outerGroups > 1) {
+    if (bi.sgGroups > 1 || bi.outerGroups > 1) {
         static const int sValidGroupCount[] = {1, 4, 8, 16, 32, 0};
         // TODO: see how we can combine sgGroups with outerGroups
-        int groupCount = sgGroups > 1 ? sgGroups * HwInfo::iram_seg : outerGroups;
+        int groupCount = bi.sgGroups > 1 ? bi.sgGroups * HwInfo::iram_seg : bi.outerGroups;
         groupCount = roundUp(groupCount, sValidGroupCount);
         if (!groupCount) {
             llvm::errs() << "Invalid CEDR group size: " << groupCount << "\n";
@@ -1954,11 +1994,8 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
 
 void SlicePrivate::cedw(const IData &idata, int setId) {
     Shape shape = idata.subShape();
-    // assert(shape.size() <= 1);
     const int elementSize = sizeofType(idata.elementType());
-    bool gathered = shape.size() >= 2 && shape[0].stride.hasVal();
-    SGBlockInfo bi = gathered ? sgElementCountDedr(shape, idata.elementType())
-                              : sgElementCount(shape, backDimCount(shape));
+    const SGBlockInfo bi = iramBlockInfo(shape);
 
     // Generate CEDW to load the data from DEDR to IRAM
     // TODO: check that the data fits IRAM and that dataShape has natural strides
@@ -1979,7 +2016,7 @@ void SlicePrivate::cedw(const IData &idata, int setId) {
     _ndls.add(NdlType::CEDW, regDims, setId);
 }
 
-void SlicePrivate::cewr(const WData &wdata, bool outer, bool repeatWeight, Shape *iShape) {
+void SlicePrivate::cewr(const WData &wdata, bool outer, bool repeatWeight, int gatheredBlocks) {
     Shape shape = wdata.subShape();
     const int weightSize = sizeofType(wdata.elementType());
     const int weightBlockSize = backDimCount(shape);
@@ -2031,10 +2068,8 @@ void SlicePrivate::cewr(const WData &wdata, bool outer, bool repeatWeight, Shape
         // will produce some extra computation on junk data that will just be thrown away
         static const int sValidGroupSize[] = {1, 4, 8, 16, 0};
         repeat = roundUp(repeat, sValidGroupSize);
-        if (iShape->size() == 2 && (*iShape)[0].stride.intVal.has_value()) {
-            // This is a gathered load. Adjust the repead by the gather factor.
-            repeat *= (*iShape)[0].count;
-        }
+        // A gathered load has one ALU group per gathered block in each IRAM segment
+        repeat *= gatheredBlocks;
 
         cewrDims.push_back({DimType::L, RegDimTag::G, repeat, weightSize});
         if (repeat != weightBlockSize) {
@@ -2481,7 +2516,7 @@ void SlicePrivate::deqw(const LData &output, int appendBlockSize) {
     for (const auto &d : output.shape()) {
         assert(d.tag != ShapeItem::Tag::Main && "Vectorized tensor or with main tag not allowed");
     }
-    _ndls.add(memNdl(NdlType::DEQW, output, true, NdlSyncMode::NONE, appendBlockSize));
+    _ndls.add(memNdl(NdlType::DEQW, output, false, NdlSyncMode::NONE, appendBlockSize));
 }
 
 void SlicePrivate::setKernel(const LRTBDim &lrtb) { _cfg.kernel = lrtb; }
@@ -2732,7 +2767,8 @@ PData SlicePrivate::aluProductAccumulate(
     }
 
     cedr(idata, weightSize, false);
-    cewr(wdata, outer, repeatWeight, &iShape);
+    const int gatheredBlocks = iramBlockInfo(iShape).sgGroups;
+    cewr(wdata, outer, repeatWeight, gatheredBlocks);
 
     // Save a copy of current stack, will be needed later to add N and T dimensions
     _stackCopy = _forStack;
@@ -2765,11 +2801,16 @@ PData SlicePrivate::aluProductAccumulate(
     if (outer) {
         // In this case pram.shape becomes 3D
         int outerStride = HwInfo::max_input * (HwInfo::pdat_width / sizeofType(resType));
-        if (iShape.size() == 2 && iShape[0].stride.intVal.has_value()) {
-            // This is a gathered load. The outer stride will be inside the first 64 ALU partials.
-            outerStride = HwInfo::max_input / iShape[0].count;
+        if (gatheredBlocks > 1) {
+            // Gathered load: the outer stride is inside the first 64 ALU partials
+            outerStride = HwInfo::max_input / gatheredBlocks;
         }
-        pramShape.insert(pramShape.begin(), ShapeItem(weightBlockSize, Stride(outerStride)));
+        int outerCount = weightBlockSize;
+        if (iShape.size() == 2) {
+            // This is a multi-scalar product. Limit outer count to the number of input lines.
+            outerCount = min(outerCount, iShape[0].count);
+        }
+        pramShape.insert(pramShape.begin(), ShapeItem(outerCount, Stride(outerStride)));
         if (pramShape[0].count > 1 && pramShape[1].count > 1) {
             // ACPR can't handle two strided dimensions, so we are forced to use a dense dim[1]
             // This will add "junk" data that hopefully will be thrown away later by DEQW SDIMs.
@@ -3414,26 +3455,21 @@ static IData iramLoadImpl(
     d->_iram.loadNesting = d->_forStack.size();
     d->_iram.elementType = data.elementType();
     d->_iram.usingData(data, setId);
-
     d->_iram.indexed = false;
-    auto idata = IData(iramShape, data.elementType());
 
     // Adjust IRAM shape strides to natural strides, in IRAM data is contiguous
     for (auto &iramShapeItem : iramShape) {
         iramShapeItem.stride = {};
     }
-
-    if (iramShape.size() > 0) {
-        SGBlockInfo bi = sgElementCountDedr(idata.shape(), idata.elementType());
-        if (bi.stride.hasVal()) {
-            // Set the actual stride in the IRAM
-            // The blocks read with gather are not contiguous in IRAM but have a fixed stride.
-            iramShape.at(iramShape.size() - 2).stride =
-                HwInfo::iram_seg_width / bi.sgGroups / sizeofType(idata.elementType());
-        }
+    SGBlockInfo bi = sgElementCount(NdlType::DEDR, data, false);
+    if (bi.stride.hasVal()) {
+        // Set the actual stride in the IRAM
+        // The blocks read with gather are not contiguous in IRAM but have a fixed stride.
+        iramShape.at(iramShape.size() - 2).stride =
+            HwInfo::iram_seg_width / bi.sgGroups / sizeofType(data.elementType());
     }
 
-    idata.setShape(iramShape);
+    auto idata = IData(iramShape, data.elementType());
     d->cedw(idata, setId);
 
     checkLoadSize(iRam, idata);

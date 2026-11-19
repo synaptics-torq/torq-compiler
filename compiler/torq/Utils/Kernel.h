@@ -319,7 +319,6 @@ class LData : public DataT<LData> {
     // Fuse count dimensions at the end of the data shape into a single dimension.
     // The dimensions must be all dense or all broadcast (0-strided)
     // Asserts if rank < count or some of the dimensions could not be fused.
-    // If count is -1 all possible dimensions at the end are fused.
     LData &fuse(int count);
 
     // Same as fuse(n) but with explicitly specified dimensions
@@ -586,8 +585,14 @@ class IRam : public SliceRam {
 
   public:
     // Load the IRAM with (input) data.
-    // The rows of a strided outer dim are loaded in one transfer (gathered) when they fit (see
-    // gather()). The ALU then reads them one after the other.
+    // Data can be the following:
+    // - a scalar
+    // - a 1D row containing up to iram.size()/elementSize/4 elements
+    // - a 2D tensor of up to 4 rows, each containing up to iram.size()/elementSize/4 elements
+    //   Best efficiency (1cycle load) for row size up to iWidth(elementType)/PowerOf2Ceil(rowCount)
+    // - a 3D tensor of up to 4 groups of up to 4 rows each.
+    //   Each row can contain up to iram.size()/elementSize/4/PowerOf2Ceil(rowCount) elements
+    // The overall size of the tensor must fit iram.size()
     IData load(const LData &data);
 
     // Load the rows of a table selected by indices (gather).
@@ -604,8 +609,7 @@ class IRam : public SliceRam {
     //   an accumulation loop
     IData load(const GLData &data);
 
-    // Max number of rows load() can read in one transfer (gather): the outer dim of the data must
-    // have 2 or 4 rows, at any stride, and each row must fit in 64 / rows bytes (32 or 16).
+    // Max number of rows load() can read in one transfer (gather)
     int gather() const;
 
     const char *name() const override;
@@ -624,6 +628,7 @@ class WRam : public SliceRam {
     // If type not specified, compressed data are automatically expanded to be compatible with
     // the input type (eg bf16 if input is bf16, int8 if input is int) or to its default
     // uncompressed type if the input not used.
+    // data can have any rank as long as its inner dimensions are dense and it fits wram.size()
     // Innermost dim can be a brodacast (stride-0) dimension, in this case only one item is loaded
     // from LRAM and the broadcast is materialized later in the ALU.
     WData load(const LData &data, DType type = DType::none);
@@ -658,8 +663,10 @@ class BRam : public SliceRam {
 
   public:
     // Load the BRAM with bias and scale.
-    // The last dim must be 2, where the first element is the bias and the second the scale.
-    // In case of floating point data the last dim must be 1 (bias only, scale not supported)
+    // data can have any rank >= 1 as long as it is dense and fits bram.size()
+    // For integer computations the last dim must be 2, where the first element contains the bias
+    // and the second element the scale.
+    // For floating point computations the last dim must be 1 (bias only, scale not supported)
     BData load(const LData &data);
 
     // Max number of bias/scale pairs that can fit
