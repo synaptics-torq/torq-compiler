@@ -173,3 +173,22 @@ docker, and then serve and open them in a browser.
    1. serve `torq-compiler/doc/_build/html` (e.g.
       `python -m http.server -d torq-compiler/doc/_build/html 8080`); and
    2. open [localhost:8080](http://localhost:8080) in a browser.
+
+### Diagrams
+
+Draw diagrams with [draw.io](https://www.drawio.com/) and store them in `doc/images` as
+`.drawio.svg` files, not PNG. These vector images render on GitHub and in Sphinx, diff as text,
+and open directly in draw.io (and in its VS Code extension) for editing.
+
+After creating or editing a diagram, run the converter on it:
+
+```{code} shell
+$ torq-compiler/scripts/doc/drawio_to_svg.py doc/images/my-diagram.drawio.svg
+```
+
+It needs the draw.io desktop app. It also accepts `.drawio` files and draw.io PNG exports (which
+embed the diagram), and writes `my-diagram.drawio.svg` next to them. It turns labels into plain SVG
+text (some viewers and PDF converters can't show draw.io's HTML labels), stores the embedded
+diagram compressed, sets a white background for dark page themes and removes export clutter: a
+plain draw.io SVG export is often larger than the PNG. Run it again after each edit in draw.io,
+which saves the larger form.

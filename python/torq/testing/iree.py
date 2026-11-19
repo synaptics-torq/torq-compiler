@@ -1647,9 +1647,15 @@ def tweaked_random_input_data(request, mlir_io_spec, tweaked_random_input_data_r
         if is_float_type(dtype):
             tensor = rng.uniform(random_range[0],
                                     random_range[1], tensor_type.shape).astype(dtype)
+            # if idx == 0: # matB (in)
+            #     tensor = np.ones_like(tensor) * 0 # np.nan
+            # else: # matA (w)
+            #     tensor = np.ones_like(tensor) * 0 # 1
+
         elif np.issubdtype(dtype, np.integer):
             tensor = rng.integers(random_range[0], random_range[1],
                                     tensor_type.shape, dtype=dtype)
+            # tensor = np.ones_like(tensor) * 1 + idx * 0
         elif np.issubdtype(dtype, np.bool_):
             tensor = rng.integers(0, 2, tensor_type.shape, dtype=dtype)
         else:
