@@ -28,7 +28,7 @@ LogicalResult SelectPattern::transform(torq_hl::SelectOp op, PatternRewriter &re
     input2.broadcastAs(output);
 
     if (isFloat(input1.elementType())) {
-        // ALU doen't support select on floating point, cast to int of the same size
+        // ALU doesn't support select on floating point, cast to int of the same size
         DType intType = getIntDType(sizeofTypeBits(input1.elementType()));
         input1.bitCast(intType);
         input2.bitCast(intType);
@@ -43,9 +43,13 @@ LogicalResult SelectPattern::transform(torq_hl::SelectOp op, PatternRewriter &re
         };
     };
 
+    // Compute dense dims for vectorization. Broadcast in innermost dimension(s) of weights
+    // are also considered as dense since wram supports implicit broadcasting
+    int denseOrBroadcastSelDims = std::max(weights.denseDims(), weights.broadcastDims());
     int denseInDims = std::min(input1.denseDims(), input2.denseDims());
+    int denseInSelDims = std::min(denseInDims, denseOrBroadcastSelDims);
     int denseOutDims = output.denseDims();
-    int denseDims = std::min(denseInDims, denseOutDims);
+    int denseDims = std::min(denseInSelDims, denseOutDims);
 
     // Vectorize the input tensor
     Slice slice("Select");

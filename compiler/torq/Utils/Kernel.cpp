@@ -2698,10 +2698,11 @@ PData SlicePrivate::aluWAccumulate(const WData &wdata) {
     // Check the weight data
     auto wShape = wdata.subShape();
 
-    int repeatCount = 1;
-    if (broadcastDims(wShape) > 0) {
-        // Materialize the broadast in the last dimension by replicating the weight data
-        repeatCount = wShape.back().count;
+    bool repeatWeight = false;
+    if (int broadcastedDims = broadcastDims(wShape); broadcastedDims > 0) {
+        // Materialize the broadcasted dimensions by replicating the weight data
+        assert(broadcastedDims == wShape.size() && "Partial broadcast not supported");
+        repeatWeight = true;
     }
 
     // TODO: check that wShape[rank - 1] is dense
@@ -2718,7 +2719,7 @@ PData SlicePrivate::aluWAccumulate(const WData &wdata) {
     IData idata = IData({}, _iram.elementType);
     _iram.loadNesting = 0;
     cedr(idata, 0, false);
-    cewr(wdata, false, repeatCount > 1);
+    cewr(wdata, false, repeatWeight);
 
     // Save a copy of current stack, will be needed later to add N and T dimensions
     _stackCopy = _forStack;
@@ -2764,6 +2765,12 @@ PData SlicePrivate::aluProductAccumulate(
     if (dataType == DType::int16 && weightType == DType::int16) {
         _cfg.alu_d_unsigned = 3;
         _cfg.alu_w_unsigned = 5;
+    }
+
+    if (int broadcastedDims = broadcastDims(wShape); broadcastedDims > 0) {
+        // Materialize the broadcasted dimensions by replicating the weight data
+        assert(broadcastedDims == wShape.size() && "Partial broadcast not supported");
+        repeatWeight = true;
     }
 
     cedr(idata, weightSize, false);

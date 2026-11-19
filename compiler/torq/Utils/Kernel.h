@@ -795,7 +795,7 @@ class Alu : SliceComponent {
     // Max number of weight items that can be processed in parallel
     int wWidth(DType wType) const;
 
-    // Max kernel with that can be handled directly by the ALU.
+    // Max kernel width that can be handled directly by the ALU.
     // Above this threshold it is necessary to load each row multple times.
     int kerWidth() const;
 };
