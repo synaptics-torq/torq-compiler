@@ -808,12 +808,26 @@ iree_status_t TorqExecutable::initialize() {
     }
     TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_CLEAR_MEMORY);
     std::vector<uint8_t> lramData(lramSize, static_cast<uint8_t>(fill));
+    if (!torq_->acquire()) {
+      TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::INIT_CLEAR_MEMORY);
+      return iree_make_status(IREE_STATUS_INTERNAL, "failed to acquire hardware to fill memory");
+    }
     bool written = torq_->writeLram(0, lramData.size(), lramData.data());
     std::vector<uint8_t> xramData(xram_size, static_cast<uint8_t>(fill));
-    written = written && torq_->writeXram(xram_base, xramData.size(), xramData.data());
+    if (written) {
+      written = torq_->writeXram(xram_base, xramData.size(), xramData.data());
+    }
+    bool released = torq_->release();
     TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::INIT_CLEAR_MEMORY);
+    if (!written && !released) {
+      return iree_make_status(
+          IREE_STATUS_INTERNAL, "failed to fill LRAM and XRAM and release hardware");
+    }
     if (!written) {
       return iree_make_status(IREE_STATUS_INTERNAL, "failed to fill LRAM and XRAM");
+    }
+    if (!released) {
+      return iree_make_status(IREE_STATUS_INTERNAL, "failed to release hardware after filling memory");
     }
   }
 
