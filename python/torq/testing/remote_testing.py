@@ -492,6 +492,11 @@ class RemoteTestRunner:
             "--torq_profile": "output_file",
             "--torq_profile_host": "output_file",
         }
+        if any(
+            opt.startswith("--torq_dump_test_vectors_dir=")
+            for opt in self.runtime_opts
+        ):
+            path_options["--torq_dump_test_vectors_dir"] = "output_dir"
 
         output_files: dict[str, Path] = {}
         output_dirs: dict[str, Path] = {}

@@ -738,13 +738,15 @@ iree_status_t TorqExecutable::initialize() {
 
   // Bindings can be attached only when the device allocator handed us dma-buf
   // memory and no host program addresses them at their compiler-assigned XRAM
-  // addresses; a host program has no network to attach to.
+  // addresses; a host program has no network to attach to. Debug dumps force
+  // explicit binding copies, so they also need bindings in the XRAM footprint.
   // Do not gate this on FLAG_torq_hw_type: the simulator still takes the attach
   // path, but attachBinding copies into the same XRAM vector, so the footprint
   // (not this flag) includes bindings when hw_type is sim.
   const bool has_host_code =
       flatbuffers_uint8_vec_len(ns(ExecutableDef_host_code(executableDef))) != 0;
-  attachesBindings_ = is_dmabuf_mode && !has_host_code;
+  attachesBindings_ =
+      is_dmabuf_mode && !has_host_code && !isZeroCopyDebugModeEnabled();
 
   TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_COMPUTE_XRAM_FOOTPRINT);
 
