@@ -188,7 +188,7 @@ static void iree_hal_torq_command_buffer_update_processor_id(
 }
 
 static bool iree_hal_torq_command_buffer_is_zero_copy_binding(
-    iree_hal_executable_t* executable, iree_host_size_t binding_index,
+    iree_hal_executable_t* executable, iree_host_size_t binding_id,
     iree_hal_buffer_t* binding_buffer, iree_device_size_t effective_offset) {
   const iree_hal_torq_native_executable_t* native_executable =
       iree_hal_torq_native_executable_cast(executable);
@@ -206,16 +206,19 @@ static bool iree_hal_torq_command_buffer_is_zero_copy_binding(
 
   iree_hal_torq_Binding_vec_t bindings =
       iree_hal_torq_ExecutableDef_bindings_get(executable_def);
-  if (binding_index >= iree_hal_torq_Binding_vec_len(bindings)) {
-    return false;
+  // The executable can omit unused HAL bindings, so IDs are not table indices.
+  for (size_t i = 0; i < iree_hal_torq_Binding_vec_len(bindings); ++i) {
+    iree_hal_torq_Binding_table_t binding =
+        iree_hal_torq_Binding_vec_at(bindings, i);
+    if (iree_hal_torq_Binding_id_get(binding) != binding_id) {
+      continue;
+    }
+    uint32_t xram_addr = iree_hal_torq_Binding_address_get(binding);
+    iree_device_size_t final_offset =
+        effective_offset + iree_hal_torq_Binding_offset_get(binding);
+    return ((xram_addr & 0xFFFu) == 0) && ((final_offset & 0xFFFu) == 0);
   }
-
-  iree_hal_torq_Binding_table_t binding =
-      iree_hal_torq_Binding_vec_at(bindings, binding_index);
-  uint32_t xram_addr = iree_hal_torq_Binding_address_get(binding);
-  iree_device_size_t final_offset =
-      effective_offset + iree_hal_torq_Binding_offset_get(binding);
-  return ((xram_addr & 0xFFFu) == 0) && ((final_offset & 0xFFFu) == 0);
+  return false;
 }
 
 static iree_status_t iree_hal_torq_command_buffer_begin(
