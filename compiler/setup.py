@@ -405,6 +405,10 @@ setup(
             "XlsxWriter",
             "protobuf",
         ],
+        # Optional serial-port dependency for the torq-lab burn API/CLI.
+        "burn": [
+            "pyserial>=3.0.0",
+        ],
         # Installs all of the individual extras above in one go.
         "all": [
             "torq-compiler[onnx]",

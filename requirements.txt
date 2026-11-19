@@ -89,3 +89,6 @@ packaging>=24.2
 
 # JAX frontend 
 jax[cpu]==0.10.1
+
+# for torq.lab burn (serial console support)
+pyserial>=3.0.0

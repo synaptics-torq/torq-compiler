@@ -1,0 +1,181 @@
+name: Run SYNA U-Boot image flash
+
+on:
+  workflow_dispatch:
+    inputs:
+      astra_version:
+        description: Astra version used to build TFTPPATH; defaults to scripts/astra_build_version.txt when omitted
+        required: false
+        default: ''
+        type: string
+      profile:
+        description: Profile name used to build TFTPPATH; defaults to sl2619_oobe_scarthgap when omitted
+        required: false
+        default: ''
+        type: string
+      image_url:
+        description: Full URL of the firmware archive (.zip or .tar.gz) to download before flashing
+        required: false
+        default: ''
+        type: string
+      board:
+        description: INI board section, 'all' for every section; set '' to the first active board
+        required: false
+        default: 'all'
+        type: string
+      section:
+        description: Legacy explicit INI section selection
+        required: false
+        default: ''
+        type: string
+      force_flash:
+        description: Flash even if the running U-Boot version is not older than Astra version
+        required: false
+        default: false
+        type: boolean
+      use_pdu_ac:
+        description: Use the PDU for AC power cycling
+        required: false
+        default: true
+        type: boolean
+      output_dir:
+        description: Directory for burn logs and artifacts; defaults to <runner temp>/torq-burn-output when omitted
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+    inputs:
+      astra_version:
+        required: false
+        default: ''
+        type: string
+      profile:
+        required: false
+        default: ''
+        type: string
+      image_url:
+        description: Full URL of the firmware archive (.zip or .tar.gz) to download before flashing
+        required: false
+        default: ''
+        type: string
+      board:
+        description: INI board section, 'all' for every section; set '' to the first active board
+        required: false
+        default: 'all'
+        type: string
+      section:
+        description: Legacy explicit INI section selection
+        required: false
+        default: ''
+        type: string
+      force_flash:
+        required: false
+        default: false
+        type: boolean
+      use_pdu_ac:
+        description: Use the PDU for AC power cycling
+        required: false
+        default: true
+        type: boolean
+      output_dir:
+        description: Directory for burn logs and artifacts; defaults to <runner temp>/torq-burn-output when omitted
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: torq-compiler-dev ref to check out; defaults to the default branch for cross-repo callers
+        required: false
+        default: ''
+        type: string
+    secrets:
+      COMPILER_DEV_TOKEN:
+        description: Token with read access to synaptics-torq/torq-compiler-dev; required for cross-repo callers
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: syna-uboot-burn-astra-sh
+  cancel-in-progress: false
+
+jobs:
+  syna-uboot-flash:
+    runs-on: astra-machina-sl-sh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          repository: synaptics-torq/torq-compiler-dev
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.COMPILER_DEV_TOKEN || github.token }}
+          clean: true
+
+      - name: Run SYNA U-Boot image flash
+        env:
+          INPUT_ASTRA_VERSION: ${{ inputs.astra_version }}
+          INPUT_PROFILE: ${{ inputs.profile != '' && inputs.profile || 'sl2619_oobe_scarthgap' }}
+          INPUT_FORCE_FLASH: ${{ inputs.force_flash }}
+          INPUT_OUTPUT_DIR: ${{ inputs.output_dir }}
+          IMAGE_URL: ${{ inputs.image_url }}
+          BOARD: ${{ inputs.board }}
+          SECTION: ${{ inputs.section }}
+          IMAGE_BASE_URL: ${{ vars.ASTRA_SDK_BASE_URL }}
+          USE_PDU_AC: ${{ inputs.use_pdu_ac }}
+          LOG_LEVEL: INFO  # Set to "DEBUG" to see detailed logs
+        run: |
+          set -eu
+          python -m venv "$RUNNER_TEMP/torq-burn-venv"
+          . "$RUNNER_TEMP/torq-burn-venv/bin/activate"
+          python -m pip install -r "$GITHUB_WORKSPACE/requirements.txt"
+          export PYTHONPATH="$GITHUB_WORKSPACE/python${PYTHONPATH:+:$PYTHONPATH}"
+
+          if [ -n "${INPUT_OUTPUT_DIR:-}" ]; then
+            OUTPUT_DIR="$INPUT_OUTPUT_DIR"
+          else
+            OUTPUT_DIR="$RUNNER_TEMP/torq-burn-output"
+          fi
+          export OUTPUT_DIR
+          echo "OUTPUT_DIR=$OUTPUT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$OUTPUT_DIR"
+
+          BURN_ARGS=()
+          if [ -n "${IMAGE_URL:-}" ]; then
+            BURN_ARGS+=(--image-url "$IMAGE_URL")
+          else
+            BUILD_VERSION="${INPUT_ASTRA_VERSION:-}"
+            if [ -z "$BUILD_VERSION" ]; then
+              BUILD_VERSION="$(cat "$GITHUB_WORKSPACE/scripts/astra_build_version.txt" 2>/dev/null || true)"
+              BUILD_VERSION="$(printf '%s' "$BUILD_VERSION" | tr -d '[:space:]')"
+            fi
+            if [ -z "$BUILD_VERSION" ]; then
+              echo "Astra version is required: pass astra_version or provide scripts/astra_build_version.txt" >&2
+              exit 1
+            fi
+            BURN_ARGS+=(--astra-version "$BUILD_VERSION" --profile "$INPUT_PROFILE")
+          fi
+          if [ "${INPUT_FORCE_FLASH:-}" = "true" ]; then
+            BURN_ARGS+=(--force-flash)
+          fi
+          set -o pipefail
+
+          python -m torq.lab burn "${BURN_ARGS[@]}" 2>&1 | tee "$OUTPUT_DIR/upgrade-syna.workflow.log"
+
+      - name: Upload SYNA U-Boot artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: syna-uboot-burn-${{ github.run_id }}
+          path: |
+            ${{ env.OUTPUT_DIR }}/platforminfo.json
+          if-no-files-found: warn
+
+      - name: Upload SYNA U-Boot diagnostic logs
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: syna-uboot-burn-diagnostics-${{ github.run_id }}
+          path: |
+            ${{ env.OUTPUT_DIR }}/log/**
+            ${{ env.OUTPUT_DIR }}/upgrade-syna.*.log
+          if-no-files-found: warn
