@@ -188,6 +188,34 @@ static bool needsBroadcastMaterialization(Value input, RankedTensorType outType)
     return inShape != outShape.drop_front(leadingPad);
 }
 
+// True when alignInputToOutputShape can bring `input` to the output shape: the shapes match, the
+// element counts match (a reshape), or, right-aligned, each input dim is the output dim or 1 (a
+// broadcast). Peeling a broadcast off an operand drops which output dims it maps to, so the
+// right alignment can fail: in NCHW, a 1xHxW LayerNorm mean broadcast over the channels can peel
+// to 1xHxWx1, which doesn't align with 1xCxHxW.
+static bool canAlignToOutputShape(Value input, RankedTensorType outType) {
+    auto inType = dyn_cast<RankedTensorType>(input.getType());
+    if (!inType || !inType.hasStaticShape() || !outType.hasStaticShape()) {
+        return true;
+    }
+    ArrayRef<int64_t> inShape = inType.getShape();
+    ArrayRef<int64_t> outShape = outType.getShape();
+    if (llvm::all_of(inShape, [](int64_t dim) { return dim == 1; }) ||
+        mlir::computeProduct(inShape) == mlir::computeProduct(outShape)) {
+        return true;
+    }
+    if (inShape.size() > outShape.size()) {
+        return false;
+    }
+    const size_t leadingPad = outShape.size() - inShape.size();
+    for (auto [inDim, outDim] : llvm::zip_equal(inShape, outShape.drop_front(leadingPad))) {
+        if (inDim != outDim && inDim != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The collapse_shape reassociation that removes the broadcast unit dims of an input. The input is
 // right-aligned with an output of rank `outRank`, so its first `leadingPad` output dims are
 // missing. `broadcastDims` holds output dims. A broadcast dim joins the previous kept dim. A
@@ -648,6 +676,14 @@ struct EltwiseBinaryConvert : public OpRewritePattern<linalg::GenericOp> {
             return rewriter.notifyMatchFailure(
                 eltOp, "i32 operand: keep i32 op and requantization separate"
             );
+        }
+
+        // The fused op needs both operands at the output shape. Leave an operand that can't be
+        // aligned to the unfused lowering, which keeps its broadcast.
+        auto outputType = cast<RankedTensorType>(output.getType());
+        if (!canAlignToOutputShape(input0, outputType) ||
+            !canAlignToOutputShape(input1, outputType)) {
+            return rewriter.notifyMatchFailure(eltOp, "operand can't be aligned to the output");
         }
 
         // Fusing approximates both input scales with i16 weights and materializes any

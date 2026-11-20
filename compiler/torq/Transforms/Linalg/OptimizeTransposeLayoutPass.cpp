@@ -737,6 +737,14 @@ static Value transformInsertSliceOp(
 }
 
 /// Transform expand_shape to work in permuted layout.
+///
+/// Returns null if the permuted types cannot be connected by an expand_shape.
+/// This can happen when a lower-rank source is missing a non-leading dimension,
+/// such as the channel in 1xHxW -> 1xHxWx1. adaptPermToRank assumes leading batch
+/// dimensions, so it cannot represent that source permutation. In this case,
+/// leave the op in its original layout. Successful rewrites preserve the original
+/// layout at their boundaries; skipping this rewrite preserves that same contract
+/// and simply stops transpose propagation here.
 static Value transformExpandShapeOp(
     tensor::ExpandShapeOp expandOp, ArrayRef<int64_t> perm4D, IRRewriter &rewriter
 ) {
@@ -746,27 +754,27 @@ static Value transformExpandShapeOp(
     auto resultType = cast<RankedTensorType>(expandOp.getResult().getType());
     auto inversePerm4D = Permutation(perm4D.begin(), perm4D.end()).reverse();
 
-    // Adapt inverse perm to source rank for the transpose on the source
+    // Compute the permuted types before creating IR. If reshape is incompatible,
+    // the transformation can be rejected without leaving an unused transpose.
     auto srcInversePerm = adaptPermToRank(inversePerm4D, sourceType.getRank());
+    auto resInversePerm = adaptPermToRank(inversePerm4D, resultType.getRank());
+    auto permutedSourceType = transposeType(sourceType, srcInversePerm);
+    auto permutedResultType = transposeType(resultType, resInversePerm);
+
+    auto newReassociation =
+        mlir::getReassociationIndicesForReshape(permutedSourceType, permutedResultType);
+    if (!newReassociation) {
+        LLVM_DEBUG({
+            llvm::dbgs() << "transformExpandShapeOp: skipping incompatible reshape "
+                         << permutedSourceType << " -> " << permutedResultType << "\n";
+        });
+        return nullptr;
+    }
+
     source = transposeValue(source, srcInversePerm, loc, rewriter);
 
-    // Adapt inverse perm to result rank for the new expand_shape output type
-    auto resInversePerm = adaptPermToRank(inversePerm4D, resultType.getRank());
-    SmallVector<int64_t> newOutputShape;
-    for (auto dim : resInversePerm)
-        newOutputShape.push_back(resultType.getDimSize(dim));
-
-    auto newResultType = RankedTensorType::get(newOutputShape, resultType.getElementType());
-
-    auto newSourceType = cast<RankedTensorType>(source.getType());
-    auto newReassociation = mlir::getReassociationIndicesForReshape(newSourceType, newResultType);
-    assert(
-        newReassociation && "transformExpandShapeOp: failed to recompute reassociation "
-                            "after permutation — incompatible shapes"
-    );
-
     auto newExpand =
-        tensor::ExpandShapeOp::create(rewriter, loc, newResultType, source, *newReassociation);
+        tensor::ExpandShapeOp::create(rewriter, loc, permutedResultType, source, *newReassociation);
     return newExpand.getResult();
 }
 
