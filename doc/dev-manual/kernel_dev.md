@@ -541,7 +541,7 @@ now use `fuse()`:
 
 ```{code} C++
 // Count how many dense inner dimensions we have in input and output
-int inDenseDims = std::min(input1.denseDims(), input1.denseDims());
+int inDenseDims = std::min(input1.denseDims(), input2.denseDims());
 int outDenseDims = output.denseDims();
 
 // Fuse dense dimensions in all the tensors
@@ -579,6 +579,9 @@ With the above code we can remove the requirement that the two inputs must have 
 Of course the input and output tensors must be compatible for broadcast, otherwise we will get a
 compile error.
 
+For a tensor loaded with `wram.load()`, broadcast innermost dimensions can be fused like dense
+ones: a single value is read and the *ALU* repeats it (see `SelectPattern.cpp`).
+
 Here is the final version of our mul kernel (we have combined fusion and vectorization).
 This doesn't look very different from the basic version we have shown at the beginning,
 but it can support tensors of any element type, any rank, dense or not dense, broadcasting without
@@ -590,7 +593,7 @@ input1.broadcastAs(output);
 input2.broadcastAs(output);
 
 // Count how many dense inner dimensions we have in input and output
-int inDenseDims = std::min(input1.denseDims(), input1.denseDims());
+int inDenseDims = std::min(input1.denseDims(), input2.denseDims());
 int outDenseDims = output.denseDims();
 int denseDims = std::min(inDenseDims, outDenseDims);
 
@@ -919,11 +922,10 @@ int32 partials as two halves, the values in the first half and the shift amounts
 both packed at the element size (4 int8, 2 int16 or 1 int32 per partial).
 
 To build such a row, stack the two inputs with `LData::stack()` and load them with
-`iram.load()`. When the *outer* dimension of the loaded data has 2 or 4 rows (up to `gather()`),
-at any stride, and each row fits in 64 / rows bytes (32 or 16), `iram.load()` gathers them in one
-transfer, and the *ALU* reads the rows one after the other: with 2 rows of 8 int32 words,
+`iram.load()`. The *ALU* reads the rows one after the other: with 2 rows of 8 int32 words,
 `alu.load()` returns the 8 words of the first row then the 8 words of the second one.
-Other rows are loaded one transfer per row.
+Up to 4 rows are loaded in a single transfer when each fits in 32 bytes (2 rows) or 16 bytes
+(3 or 4 rows).
 The stacked dimension must be the outermost one, so index the other dimensions after it:
 
 ```{code} C++
