@@ -7,8 +7,6 @@ test_mlir_files_torq[dw_f32x32_o21_i8.mlir-aws_fpga-sr200-v1] synaptics-torq/tor
 test_mlir_files_torq[dw_f32x32_o21_i8.mlir-sim-sr200-v1] synaptics-torq/torq-compiler-dev#996
 test_mlir_files_torq[fc.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#1413
 test_mlir_files_torq[fc.mlir-sim-sr200-v1] synaptics-torq/torq-compiler-dev#1413
-test_mlir_files_torq[conv2d-matmul-wzp.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#1462
-test_mlir_files_torq[conv2d-matmul-wzp.mlir-sim-sr200-v1] synaptics-torq/torq-compiler-dev#1462
 # llvmcpu reference-compile gaps: same pre-existing testdata issues as the
 # torq variants above (fc: tosa.fully_connected removed upstream; dw_f32x32:
 # old 3-operand tosa.depthwise_conv2d), erroring at fixture setup on 3.12.

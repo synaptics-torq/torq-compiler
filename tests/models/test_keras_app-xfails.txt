@@ -1,2 +1,0 @@
-test_keras_app_tflite_torq[layer_vgg16_block2_conv2-sim-sr200-v1] synaptics-torq/torq-compiler-dev#1300
-test_keras_app_tflite_torq[layer_vgg16_block4_conv2-sim-sr200-v1] synaptics-torq/torq-compiler-dev#1300
