@@ -103,13 +103,11 @@
 # ONNXRuntime extrapolates (ONNX semantics).
 
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_full_model-sim-sl2610-v1]
-test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Where_2152-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_508-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_560-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_569-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_769-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_778-sim-sl2610-v1]
-test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_LayerNormalization_1148-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_TopK_1200-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_TopK_2137-sim-sl2610-v1]
 test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Gather_1202-sim-sl2610-v1]
