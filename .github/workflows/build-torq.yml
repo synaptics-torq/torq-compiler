@@ -95,9 +95,14 @@ jobs:
 
   docker_image_fpga_tests:
     name: Build FPGA test docker
+    needs: [build_qemu, build_astra_image]
     uses: ./.github/workflows/build-docker-image-fpga-tests.yml
     with:
       push: ${{ inputs.push }}
+      qemu_key: ${{ needs.build_qemu.outputs.cache_key }}
+      qemu_path: ${{ needs.build_qemu.outputs.path }}
+      astra_image_key: ${{ needs.build_astra_image.outputs.cache_key }}
+      astra_image_path: ${{ needs.build_astra_image.outputs.path }}
 
   build_docs:
     name: Build documentation

@@ -85,6 +85,21 @@ inputs:
     required: false
     default: ''
 
+  start_emulators:
+    description: 'Start emulated Astra SL boards for the ADB bench'
+    required: false
+    default: 'false'
+
+  emulator_count:
+    description: 'Number of emulated boards to start when start_emulators is true (positive integer)'
+    required: false
+    default: '1'
+
+  aws_fpga_chip:
+    description: 'Chip configuration for the FPGA backend when start_emulators is true'
+    required: false
+    default: ''
+
   jenkins_user:
     description: 'Jenkins user for boards management'
     required: false
@@ -222,6 +237,27 @@ runs:
         mkdir -p release
         tar -C release -xzf astra-release.tar.gz
 
+    - name: Start emulated Astra SL boards
+      id: start_emulators
+      if: ${{ inputs.start_emulators == 'true' }}
+      shell: bash
+      env:
+        AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
+        EMULATOR_COUNT: ${{ inputs.emulator_count }}
+        PYTHONPATH: ${{ github.workspace }}/python
+      run: |
+        if [[ -n "$AWS_FPGA_CHIP" ]]; then
+          time_scale=$(python3 -m torq.testing.aws_fpga get-timescale --chip-name "$AWS_FPGA_CHIP")
+          fpga-clear-local-image -S 0
+          python3 -m torq.testing.aws_fpga load --chip-name "$AWS_FPGA_CHIP"
+          echo "Starting FPGA-backed emulators with time scale $time_scale"
+          export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
+        fi
+        output=$(timeout 15m python3 -m torq.lab emulator start \
+            --num-instances "$EMULATOR_COUNT" \
+            --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build)
+        printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
+
     - name: Setup bench
       if: ${{ inputs.use_bench == 'true' }}
       shell: bash
@@ -232,7 +268,7 @@ runs:
         JENKINS_URL: ${{ inputs.jenkins_url }}
         JENKINS_JOB: ${{ inputs.jenkins_job }}
         BENCH_BACKEND: ${{ inputs.bench_backend }}
-        ADB_DEVICE: ${{ inputs.adb_device }}
+        ADB_DEVICE: ${{ steps.start_emulators.outputs.adb_devices || inputs.adb_device }}
       run: |
         if [[ "$BENCH_BACKEND" == 'adb' ]]; then
           BACKEND_ARGS=(--backend adb)
@@ -261,6 +297,7 @@ runs:
         S3_HF_CACHE_BUCKET_NAME: ${{ inputs.s3_hf_cache_bucket }}
         S3_HF_CACHE_DIR: ${{ inputs.s3_hf_cache_dir }}
         TORQ_RT_CM: ${{ github.workspace }}/torq_rt_cm
+        TORQ_TEST_AWS_FPGA_EMULATED: ${{ inputs.start_emulators == 'true' && inputs.aws_fpga_chip != '' && '1' || '' }}
         JENKINS_USER: ${{ inputs.jenkins_user }}
         JENKINS_API_TOKEN: ${{ inputs.jenkins_api_token }}
         JENKINS_URL: ${{ inputs.jenkins_url }}

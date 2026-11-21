@@ -90,7 +90,7 @@ def pytest_addoption(parser):
     parser.addoption("--debug-torq-compiler", type=int, default=0, help="Run torq compiler under gdb")
     parser.addoption("--torq-verify-ir", action="store_true", default=False, help="Verify the IR after each pass when compiling with the torq backend (torq-compile doesn't by default)")
     parser.addoption("--trace-buffers", action="store_true", default=False, help="Enable tracing of buffers in the torq runtime")
-    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (host_sim, sim, aws_fpga, astra_machina)")
+    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (host_sim, sim, host_aws_fpga, aws_fpga, astra_machina)")
     parser.addoption("--torq-chips", action="store", default="sl2610-v1", help="Comma-separated list of chips to compile models for, or all")
     parser.addoption("--torq-compiler-timeout", type=int, default=60*5, help="Timeout in seconds for torq compiler invocations")
     parser.addoption("--torq-runtime-timeout", type=int, default=60*4, help="Timeout in seconds for torq runtime invocations")
@@ -232,7 +232,7 @@ def get_latest_chips():
 
 
 def _is_emulated_sr200(chip_config, runtime_hw_type):
-    return chip_config.get("chip_name") == "sr200-v1" and runtime_hw_type in [ "sim" ]
+    return chip_config.get("chip_name") == "sr200-v1" and runtime_hw_type in [ "sim", "aws_fpga" ]
 
 
 @versioned_hashable_object_fixture
@@ -760,9 +760,9 @@ def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
         ]
         return VersionedUncachedData(options, "torq_target_host_options" + _hash_data(options))
 
-    # when the runtime is host_sim, we need to compile host binaries for host, and the
+    # when the runtime is host_sim or host_aws_fpga, we need to compile host binaries for host, and the
     # compile depends on its CPU
-    if runtime_hw_type.data in ('host_sim', 'aws_fpga'):
+    if runtime_hw_type.data in ('host_sim', 'host_aws_fpga'):
         options = ['--torq-target-host-triple=native']
         return VersionedUncachedData(options, "torq_target_host_options" + _hash_data([options, host_cpu.version]))
 
@@ -1164,7 +1164,7 @@ def benchmark_output_dir(request):
 def get_bench_control_file(request, runtime_hw_type):
 
     # host simulator and fpga tests never run on remote boards
-    if runtime_hw_type in [ 'host_sim', 'aws_fpga' ]:
+    if runtime_hw_type in [ 'host_sim', 'host_aws_fpga' ]:
         return None
 
     # the user specified a bench control file, use that instead of the default one
@@ -1224,7 +1224,7 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         all_runtime_opts = (
             list(torq_runtime_options)
             + list(extra_runtime_opts)
-            + ['--torq_hw_type=' + ('aws_fpga' if runtime_hw_type == 'aws_fpga' else 'astra_machina')]
+            + ['--torq_hw_type=' + ('aws_fpga' if runtime_hw_type == 'host_aws_fpga' else 'astra_machina')]
         )
 
         print("Running for TORQ remotely with torq-run-module at " + remote_addr + ":" + str(remote_port))
@@ -1243,12 +1243,12 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
             private_key=private_key
         )
         if torq_runtime_runs > 1:
-            if runtime_hw_type == 'aws_fpga':
+            if runtime_hw_type == 'host_aws_fpga':
                 raise ValueError("--torq-runtime-runs > 1 is only supported on boards")
             # e2e_inference_time is taken from the host profile of each run (see below)
             with step(request, 'board: copy files and run'):
                 wall_time = runner.run(timeout=torq_runtime_timeout, runs=torq_runtime_runs, after_run=after_run)
-        elif runtime_hw_type == 'aws_fpga':
+        elif runtime_hw_type == 'host_aws_fpga':
             port = request.config.getoption("--torq-port")
             with RemoteFpgaSession(chip_config['aws_fpga'], remote_addr, port) as _:
                 with measure_time(versioned_dir, 'e2e_inference_time'):
@@ -1266,8 +1266,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         cmds = ['--module=' + str(torq_compiled_model),
                 '--function=' + torq_mlir_func_name,
                 *output_args,
-                # the host runtime calls its C model "sim"
-                '--torq_hw_type=' + ('sim' if runtime_hw_type == 'host_sim' else runtime_hw_type),
+                # the host runtime calls its C model "sim" and its FPGA "aws_fpga"
+                '--torq_hw_type=' + {'host_sim': 'sim', 'host_aws_fpga': 'aws_fpga'}.get(runtime_hw_type, runtime_hw_type),
                 *torq_runtime_options,
                 *torq_input_data_args]
 
@@ -1309,7 +1309,7 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
                               update_runtime=False, private_key=private_key)
     else:       
 
-        if runtime_hw_type == 'aws_fpga':            
+        if runtime_hw_type == 'host_aws_fpga':
             with FpgaSession(chip_config['aws_fpga']) as fpga_session:
                 run_module()
         else:
@@ -1344,8 +1344,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         logger.debug("Starting profile annotation...")
 
         target_frequency_mhz = chip_config.get("npu_frequency_mhz")
-
-        if runtime_hw_type == 'aws_fpga':
+        
+        if runtime_hw_type == 'host_aws_fpga':
             measured_frequency_mhz = chip_config.get("aws_fpga", {}).get("frequency_mhz", target_frequency_mhz)
         else:
             measured_frequency_mhz = target_frequency_mhz

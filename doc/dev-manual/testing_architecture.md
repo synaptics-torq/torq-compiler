@@ -238,7 +238,8 @@ chips. The plugin adds them: every test that uses the ``runtime_hw_type`` fixtur
 compile-and-run fixtures do, is parametrized over
 
 - the runtimes of ``--torq-runtime-hw-type``: ``sim`` (the default, the C model on an emulated
-  Astra SL board), ``host_sim`` (the C model in the host runtime), ``aws_fpga`` or
+  Astra SL board), ``host_sim`` (the C model in the host runtime), ``aws_fpga`` (the FPGA
+  behind an emulated Astra SL board), ``host_aws_fpga`` (the FPGA in the host runtime) or
   ``astra_machina``;
 - the chips of ``--torq-chips``.
 

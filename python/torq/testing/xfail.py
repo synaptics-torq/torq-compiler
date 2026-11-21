@@ -12,7 +12,7 @@ TOPDIR = Path(__file__).parent.parent.parent.parent
 
 # The runtime and chip ids at the end of a test id: test_x[case-sim-sl2610-v1]
 _RUNTIME_CHIP_IDS = re.compile(
-    r"-(?:host_sim|sim|aws_fpga|soc_fpga|astra_machina)-[a-z0-9_]+-(?:v\d+|latest)\]$")
+    r"-(?:host_sim|sim|host_aws_fpga|aws_fpga|soc_fpga|astra_machina)-[a-z0-9_]+-(?:v\d+|latest)\]$")
 
 
 def _case_key(test_name: str) -> str:

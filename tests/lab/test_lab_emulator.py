@@ -327,7 +327,11 @@ def test_astra_launcher_configures_native_serial(tmp_path, monkeypatch):
     log_dir.mkdir()
     monkeypatch.setenv("QEMU_SERIAL_SOCKET", str(log_dir / "0.sock"))
     monkeypatch.setenv("QEMU_SERIAL_LOG", str(log_dir / "0.log"))
+    monkeypatch.setenv("TORQ_BACKEND", "aws-fpga")
+    monkeypatch.setenv("TORQ_TIME_SCALE", "0.125")
     args = run()
+    assert "torq.backend=aws-fpga" in args
+    assert "torq.time-scale=0.125" in args
     assert "-nographic" not in args
     assert args[args.index("-serial") + 1] == "chardev:guestserial"
     assert args[args.index("-chardev") + 1] == (

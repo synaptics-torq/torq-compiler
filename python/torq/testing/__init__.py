@@ -32,6 +32,7 @@ pytest_plugins = [
 # and don't conflict with TensorFlow's subsequent RTLD_GLOBAL load.
 from importlib import metadata
 import os
+import sys
 from packaging.version import Version
 
 # check if the iree package is available, if so add plugins that depend on it
@@ -45,14 +46,14 @@ try:
     pytest_plugins.append("torq.testing.iree")
 
 except ImportError:
-    print("Warning: iree not available, skipping iree test support")
+    print("Warning: iree not available, skipping iree test support", file=sys.stderr)
 
 # Add Torq Turbine (fork of iree-turbine) plugin only if iree.turbine is available
 try:
     import iree.turbine
     pytest_plugins.append("torq.testing.torch_turbine")
 except ImportError:
-    print("Warning: torq-turbine not available, skipping torch_turbine test support")
+    print("Warning: torq-turbine not available, skipping torch_turbine test support", file=sys.stderr)
 
 # Add tensorflow plugin only if the right tensorflow version is available
 try:
@@ -60,11 +61,11 @@ try:
     pytest_plugins.append("torq.testing.tensorflow")
     pytest_plugins.append("torq.testing.tflite_layer_tests")
 except ImportError:
-    print("Warning: tensorflow not available")
+    print("Warning: tensorflow not available", file=sys.stderr)
 
 
 try:
     import jax
     pytest_plugins.append("torq.testing.jax")    
 except ImportError:
-    print("Warning: jax not available, skipping jax test support")
+    print("Warning: jax not available, skipping jax test support", file=sys.stderr)

@@ -8,6 +8,18 @@ on:
         required: false
         default: 'false'
         type: string
+      qemu_key:
+        type: string
+        required: true
+      qemu_path:
+        type: string
+        required: true
+      astra_image_key:
+        type: string
+        required: true
+      astra_image_path:
+        type: string
+        required: true
     outputs:
       image_name:
         description: Name of the built Docker image
@@ -23,6 +35,10 @@ jobs:
     uses: ./.github/workflows/build-docker-ecr.yml
     with:
       docker_file: scripts/Dockerfile.ci-fpga-tests
+      cache_1_key: ${{ inputs.qemu_key }}
+      cache_1_path: ${{ inputs.qemu_path }}
+      cache_2_key: ${{ inputs.astra_image_key }}
+      cache_2_path: ${{ inputs.astra_image_path }}
       sources: >-
         scripts/install_dependencies.sh
         scripts/configure_python.sh

@@ -37,6 +37,9 @@ jobs:
     env:      
       RUNTIME_PROFILING_OUTPUT_DIR: ${{ github.workspace }}/aws_fpga_profiling_logs_${{ matrix.chip }}
       TEST_STATUS_REPORT_PATH: ${{ github.workspace }}/aws_fpga_test_status_${{ matrix.chip }}.json
+      QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
+      # one emulated board: its device model server drives the only FPGA slot
+      QEMU_COUNT: 1
 
     steps:
     
@@ -54,9 +57,14 @@ jobs:
           protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
           non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
 
-      - name: Clear FPGA slot
+      # the RAM of each emulated board is shared memory in /dev/shm (memory-backend-shm), which
+      # Docker limits to 64 MB by default: make room for QEMU_COUNT boards of 2 GB
+      - name: Size /dev/shm for the emulated boards
         run: |
-          fpga-clear-local-image -S 0
+          df -h /dev/shm
+          SUDO=$([[ $(id -u) == 0 ]] || echo sudo)
+          $SUDO mount -o remount,size=$(( QEMU_COUNT * 2 + 1 ))G /dev/shm
+          df -h /dev/shm
 
       - name: Run AWS FPGA model tests
         uses: ./.github/actions/tests
@@ -65,6 +73,11 @@ jobs:
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}
           hf_token: ${{ secrets.HF_TOKEN }}
+          use_bench: true
+          bench_backend: adb
+          start_emulators: true
+          emulator_count: ${{ env.QEMU_COUNT }}
+          aws_fpga_chip: ${{ matrix.chip }}
 
           pytest_args: >-
             -m "fpga_ci and not not_fpga_ci" -n auto --dist worksteal --slow-tests-first
@@ -80,6 +93,22 @@ jobs:
           s3_hf_cache_bucket: ${{ vars.SCCACHE_BUCKET }}
           s3_hf_cache_dir: hf_cache
       
+      - name: Stop emulated boards
+        if: always()
+        env:
+          PYTHONPATH: "${{ github.workspace }}/python"
+        run: |
+          python3 -m torq.lab emulator stop
+
+      - name: Upload qemu logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fpga_qemu_log_${{ matrix.chip }}
+          path: ${{ env.QEMU_LOG_DIR }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload AWS FPGA profiling logs
         uses: actions/upload-artifact@v7
         with:

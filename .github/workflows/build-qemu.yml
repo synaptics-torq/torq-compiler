@@ -125,6 +125,16 @@ jobs:
           bash scripts/build_qemu.sh
           echo "QEMU_DIR=third_party/qemu-prebuilt/$(uname -m)-$(uname -s)" >> "$GITHUB_ENV"
 
+      # the FPGA backend of the server on a fake FPGA (third_party/qemu/tests/unit/fake-fpga): its
+      # job durations and time limit, on any host and without an FPGA. It runs before the smoke
+      # test, which moves the mpact library away
+      - name: Test the TORQ server's FPGA backend on a fake FPGA
+        run: |
+          ninja -C qemu-build hw/misc/torq-device-model-server-fake-fpga
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/$MPACT_DIR" python3 \
+            third_party/qemu/tests/unit/test-torq-server-fpga.py \
+            "$GITHUB_WORKSPACE/qemu-build/hw/misc/torq-device-model-server-fake-fpga"
+
       - name: Smoke test qemu and TORQ server
         run: |
           mv "$MPACT_DIR" "$MPACT_DIR-build-only"

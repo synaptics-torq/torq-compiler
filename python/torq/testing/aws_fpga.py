@@ -3,6 +3,7 @@ import subprocess
 from contextlib import contextmanager
 from torq.lab.pipeline.remote import SSHCommandRunner
 import argparse
+import math
 from .utils import get_chip_config
 
 def load_bitstream(agfi, bandwidth, force=False, runner: SSHCommandRunner | None = None):
@@ -77,16 +78,38 @@ def RemoteFpgaSession(fpga_configuration, remote_address, remote_port):
             pass
 
 def main():
-    parser = argparse.ArgumentParser(help="Load FPGA bitstream for a specific chip")
+    parser = argparse.ArgumentParser(description="Configure AWS FPGA testing for a specific chip")
 
-    parser.add_argument("--chip-name", required=True)
-    parser.add_argument("--force", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    load = commands.add_parser("load", help="Load the chip's FPGA bitstream and configure its clock")
+    load.add_argument("--chip-name", required=True)
+    load.add_argument("--force", action="store_true")
+    timescale = commands.add_parser("get-timescale", help="Print the FPGA-to-target timing multiplier")
+    timescale.add_argument("--chip-name", required=True)
 
     args = parser.parse_args()
 
-    fpga_configuration = get_chip_config(args.chip_name)
+    chip_config = get_chip_config(args.chip_name)
+    try:
+        fpga_configuration = chip_config["aws_fpga"]
+        if args.command == "load":
+            agfi, bandwidth = fpga_configuration["agfi"], fpga_configuration["bandwidth"]
+        else:
+            fpga_mhz = fpga_configuration["frequency_mhz"]
+            npu_mhz = chip_config["npu_frequency_mhz"]
+            for value in (fpga_mhz, npu_mhz):
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise ValueError("clock frequencies must be positive finite numbers")
+            scale = fpga_mhz / npu_mhz
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError("time scale must be positive and finite")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        parser.error(f"Invalid AWS FPGA configuration for {args.chip_name}: {exc}")
 
-    load_bitstream(fpga_configuration["agfi"], fpga_configuration["bandwidth"], force=args.force)
+    if args.command == "load":
+        load_bitstream(agfi, bandwidth, force=args.force)
+    else:
+        print(scale)
 
 
 if __name__ == "__main__":

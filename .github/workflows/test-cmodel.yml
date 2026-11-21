@@ -72,16 +72,6 @@ jobs:
           $SUDO mount -o remount,size=$(( QEMU_COUNT * 2 + 1 ))G /dev/shm
           df -h /dev/shm
 
-      - name: Start emulated Astra SL boards
-        id: start_emulators
-        timeout-minutes: 15
-        env:
-          PYTHONPATH: "${{ github.workspace }}/python"
-        run: |
-          output=$(python3 -m torq.lab emulator start \
-              --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build) || exit $?
-          printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
-
       - name: Run C model tests
         id: run_cmodel_tests
         uses: ./.github/actions/tests
@@ -101,7 +91,8 @@ jobs:
           hf_token: ${{ secrets.HF_TOKEN }}
           use_bench: true
           bench_backend: adb
-          adb_device: ${{ steps.start_emulators.outputs.adb_devices }}
+          start_emulators: true
+          emulator_count: ${{ env.QEMU_COUNT }}
           pytest_args: >-
             -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
             -n 18 --dist worksteal --slow-tests-first --durations=30

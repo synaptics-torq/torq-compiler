@@ -35,7 +35,7 @@ tests/ops/test_tosa_ops.py::test_mlir_files_torq[add-single-rescale.mlir-sim-sl2
 
 - **Case:** the name of a ``Case``, e.g. a file name or a Keras case name with its quantization
   (``avgpool_k3x3_s3x3_valid_10x10x4_int8``).
-- **Runtime:** ``sim``, ``aws_fpga`` or ``astra_machina``.
+- **Runtime:** ``sim``, ``host_sim``, ``aws_fpga``, ``host_aws_fpga`` or ``astra_machina``.
 - **Chip:** a chip name, e.g. ``sl2610-v1``.
 
 The ``-xfails.txt`` files and the ``-k`` option use these names.
@@ -66,7 +66,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | Option | What for |
 |---|---|
 | ``--torq-chips CHIPS`` | The chips to compile for: chip names, comma-separated, or ``all``. Default ``sl2610-v1`` |
-| ``--torq-runtime-hw-type TYPES`` | The runtimes: ``sim`` (default, the emulated Astra SL board), ``host_sim`` (the C model on the host), ``aws_fpga``, ``astra_machina`` |
+| ``--torq-runtime-hw-type TYPES`` | The runtimes: ``sim`` (default, the emulated Astra SL board), ``host_sim`` (the C model on the host), ``aws_fpga`` (the FPGA behind an emulated Astra SL board), ``host_aws_fpga`` (the FPGA in the host runtime), ``astra_machina`` |
 | ``--recompute-cache`` | Redo every step, ignoring the cache |
 | ``--debug-cache`` | Print why each cached step is reused or redone |
 | ``--remote-cache-read STORES``, ``--remote-cache-write STORE`` | Read cached results from stores (directories or ``s3://bucket/prefix``, comma-separated), and write the computed ones to a store. Default ``$TORQ_REMOTE_CACHE_READ``, ``$TORQ_REMOTE_CACHE_WRITE`` |
@@ -183,6 +183,14 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 - **When:** the C model and torq-lab jobs run on every pull request. The FPGA and board jobs run
   in the merge queue and on pushes, and on a pull request only with their label. They start after
   the C model jobs pass (or are skipped).
+- **Emulated boards:** The shared test action starts the Astra SL emulators for both the C model
+  and AWS FPGA jobs and passes their ADB device IDs to bench setup.
+- **AWS FPGA timing:** The emulated boards multiply FPGA job durations by
+  ``aws_fpga.frequency_mhz / npu_frequency_mhz`` from the selected chip configuration.
+  After checking out extras, the test action reads this factor with
+  ``python3 -m torq.testing.aws_fpga get-timescale --chip-name CHIP``,
+  then programs the slot with ``python3 -m torq.testing.aws_fpga load --chip-name CHIP``.
+  It passes the factor to the emulator launcher as ``TORQ_TIME_SCALE``.
 - **C model options:** ``--check-xfails``, ``--durations=30``, ``--torq-step-timings``, and
   compile-time profiles. The step timings and profiles are in the artifact
   ``cmodel_compile_profiling_logs_<chip>``.
