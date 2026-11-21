@@ -4,6 +4,12 @@ on:
   
   workflow_call:
     inputs:
+      docker_image_tests_name:
+        required: true
+        type: string
+      docker_image_fpga_tests_name:
+        required: true
+        type: string
       test_cmodel:
         required: false
         default: true
@@ -19,10 +25,6 @@ on:
       test_torq_lab:
         required: false
         default: true
-        type: boolean
-      push_images:
-        required: false
-        default: false
         type: boolean
 
     secrets:      
@@ -41,49 +43,36 @@ permissions:
   
 jobs:
 
-  docker_image_tests:
-    name: Build test docker
-    uses: ./.github/workflows/build-docker-image-tests.yml
-    with:
-      push: ${{ inputs.push_images }}
-
-  docker_image_fpga_tests:
-    name: Build FPGA test docker
-    uses: ./.github/workflows/build-docker-image-fpga-tests.yml
-    with:
-      push: ${{ inputs.push_images }}
-
   test_cmodel:
-    needs: docker_image_tests
     name: Test with C model
     if: ${{ inputs.test_cmodel }}
     uses: ./.github/workflows/test-cmodel.yml
     with:
-      docker_image_tests_name: ${{ needs.docker_image_tests.outputs.image_name }}
+      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   test_aws_fpga:
-    needs: [docker_image_fpga_tests, test_cmodel]
+    needs: test_cmodel
     name: Test with AWS FPGA
     # run also when the C model tests are skipped (skip-test-cmodel label), but not when they fail
     if: ${{ !failure() && !cancelled() && inputs.test_aws_fpga }}
     uses: ./.github/workflows/test-aws-fpga.yml
     with:
-      docker_image_fpga_tests_name: ${{ needs.docker_image_fpga_tests.outputs.image_name }}
+      docker_image_fpga_tests_name: ${{ inputs.docker_image_fpga_tests_name }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   test_astra_machina_sl:
-    needs: [docker_image_tests, test_cmodel]
+    needs: test_cmodel
     name: Test with Astra Machina SL
     # run also when the C model tests are skipped (skip-test-cmodel label), but not when they fail
     if: ${{ !failure() && !cancelled() && inputs.test_astra_machina_sl }}
     uses: ./.github/workflows/test-astra-machina-sl.yml
     with:
-      docker_image_tests_name: ${{ needs.docker_image_tests.outputs.image_name }}
+      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}

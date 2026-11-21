@@ -17,4 +17,7 @@ apt-get install -y cmake ninja-build clang lld llvm wget curl git git-lfs gh cla
                          libstdc++-13-dev-arm64-cross \
                          gcc-aarch64-linux-gnu flex bison bc \
                          file ccache vim adb gdb iputils-ping \
-                         graphviz imagemagick
+                         graphviz imagemagick \
+                         meson python3 pkgconf patchelf libglib2.0-dev libpixman-1-dev \
+                         libcap-dev libcap-ng-dev libslirp-dev libfdt-dev \
+                         libattr1-dev libusb-1.0-0-dev

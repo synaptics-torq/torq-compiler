@@ -30,6 +30,7 @@ bool        FLAG_torq_step_by_step = false;
 const char* FLAG_torq_fill_memory  = "";
 bool        FLAG_torq_explicit_dmabuf_sync = false;
 bool        FLAG_torq_enable_css_logs = false;
+bool        FLAG_torq_skip_hardware_compatibility_check = false;
 
 #if IREE_FLAGS_ENABLE_CLI == 1
 IREE_STATIC_INITIALIZER(iree_flag_register_torq_hw_type) {
@@ -63,6 +64,14 @@ IREE_STATIC_INITIALIZER(iree_flag_register_torq_enable_css_logs) {
                      iree_make_cstring_view("torq_enable_css_logs"),
                      iree_make_cstring_view("Enable reading of CSS logs"));
 }
+
+IREE_STATIC_INITIALIZER(iree_flag_register_torq_skip_hardware_compatibility_check) {
+  iree_flag_register(__FILE__, __LINE__, IREE_FLAG_TYPE_bool,
+                     (void*)&FLAG_torq_skip_hardware_compatibility_check, NULL, NULL,
+                     iree_make_cstring_view("torq_skip_hardware_compatibility_check"),
+                     iree_make_cstring_view("Skip hardware compatibility check"));
+}
+
 #endif  // IREE_FLAGS_ENABLE_CLI
 
 #else  // !IREE_FILE_IO_ENABLE
@@ -72,6 +81,7 @@ bool        FLAG_torq_step_by_step = false;
 const char* FLAG_torq_fill_memory  = "";
 bool        FLAG_torq_explicit_dmabuf_sync = false;
 bool        FLAG_torq_enable_css_logs = false;
+bool        FLAG_torq_skip_hardware_compatibility_check = false;
 
 #endif  // IREE_FILE_IO_ENABLE
 

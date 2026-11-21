@@ -75,6 +75,16 @@ inputs:
     required: false
     default: "false"
 
+  bench_backend:
+    description: 'Board control backend used when use_bench is true (jenkins or adb)'
+    required: false
+    default: 'jenkins'
+
+  adb_device:
+    description: 'Space-separated ADB device IDs of the boards when bench_backend is adb'
+    required: false
+    default: ''
+
   jenkins_user:
     description: 'Jenkins user for boards management'
     required: false
@@ -95,11 +105,6 @@ inputs:
     description: 'Whether to ignore test failures and continue the workflow'
     required: false
     default: "false"
-
-outputs:
-  s3_cache_path:
-    description: 'S3 path of the uploaded test data cache artifact'
-    value: ${{ steps.upload_s3.outputs.s3_cache_path }}
 
 runs:
   using: "composite"
@@ -203,37 +208,6 @@ runs:
         $(pwd)/extras/python
         EOF
 
-        # workaround while FPGA image is being re-built
-        pip install huggingface_hub==1.33.0 transformers==5.17.0 tokenizers==0.23.2
-
-
-    - name: Download precomputed test cache
-      if: ${{ inputs.precomputed_cache != '' }}
-      shell: bash
-      env:
-        PRECOMPUTED_CACHE: ${{ inputs.precomputed_cache }}
-      run: |        
-        set -x
-
-        mkdir -p .pytest_cache/d/
-        cd .pytest_cache/d/
-
-        python3 - <<EOF
-        import boto3        
-        import os
-
-        s3_path = os.environ['PRECOMPUTED_CACHE']
-        bucket, key = s3_path.replace("s3://", "").split("/", 1)
-
-        s3 = boto3.client("s3")
-
-        print("Downloading precomputed cache from", s3_path)
-        s3.download_file(bucket, key, "cache.tar.gz")
-        EOF
-        
-        tar -zxf cache.tar.gz
-        rm cache.tar.gz
-
     - name: Download astra release
       if: ${{ inputs.use_bench == 'true' }}
       uses: actions/download-artifact@v8
@@ -252,21 +226,34 @@ runs:
       if: ${{ inputs.use_bench == 'true' }}
       shell: bash
       env:
+        PYTHONUNBUFFERED: 1
         JENKINS_USER: ${{ inputs.jenkins_user }}
         JENKINS_API_TOKEN: ${{ inputs.jenkins_api_token }}
         JENKINS_URL: ${{ inputs.jenkins_url }}
         JENKINS_JOB: ${{ inputs.jenkins_job }}
+        BENCH_BACKEND: ${{ inputs.bench_backend }}
+        ADB_DEVICE: ${{ inputs.adb_device }}
       run: |
+        if [[ "$BENCH_BACKEND" == 'adb' ]]; then
+          BACKEND_ARGS=(--backend adb)
+          read -r -a ADB_DEVICES <<< "$ADB_DEVICE"
+          for DEVICE in "${ADB_DEVICES[@]}"; do
+            BACKEND_ARGS+=(--adb-device "$DEVICE")
+          done
+        else
+          BACKEND_ARGS=(--backend "$BENCH_BACKEND" --build-version "$(cat scripts/astra_build_version.txt)")
+        fi
+
         torq-lab boards setup-for-ci \
-            --backend jenkins \
+            "${BACKEND_ARGS[@]}" \
             --control-file bench-control.json \
             --local-runner-path release/tools/astra-sl-torq-run-module \
-            --build-version $(cat scripts/astra_build_version.txt) \
             --local-ko-path release/lib/syna_npu.ko
 
     - name: Run pytest
       shell: bash
       env:
+        PYTHONUNBUFFERED: 1
         HF_TOKEN: ${{ inputs.hf_token }}
         TORQ_PERF_SERVER: ${{ inputs.torq_perf_server }}
         TORQ_PERF_SERVER_TOKEN: ${{ inputs.torq_perf_server_token }}
@@ -280,10 +267,12 @@ runs:
         JENKINS_JOB: ${{ inputs.jenkins_job }}        
       run: |            
 
-        set -x
+        set -x        
 
         if [[ ${{ inputs.use_bench }} == 'true' ]]; then
           CONTROL_PARAMS="--torq-bench-control-file bench-control.json"
+        else
+          CONTROL_PARAMS=""
         fi
 
         # torq-compile doesn't verify the IR by default: verify it on main, and on PRs with the
@@ -313,12 +302,14 @@ runs:
       if: ${{ inputs.use_bench == 'true'  && always() }}
       shell: bash
       env:
+        PYTHONUNBUFFERED: 1
         JENKINS_USER: ${{ inputs.jenkins_user }}
         JENKINS_API_TOKEN: ${{ inputs.jenkins_api_token }}
         JENKINS_URL: ${{ inputs.jenkins_url }}
         JENKINS_JOB: ${{ inputs.jenkins_job }}
+        BENCH_BACKEND: ${{ inputs.bench_backend }}
       run: |
-        torq-lab boards release --control-file bench-control.json
+        torq-lab boards release --backend "$BENCH_BACKEND" --control-file bench-control.json
 
     - name: Create compressed test data cache artifact
       if: ${{ inputs.test_data_cache_artifact != '' || inputs.s3_artifact_bucket != '' }}
@@ -333,46 +324,3 @@ runs:
         name: ${{ inputs.test_data_cache_artifact }}
         path: cache.tar.gz
         retention-days: 7 # delete quickly because these are very large
-
-    - name: Upload cache to S3
-      if: ${{ inputs.s3_artifact_bucket != '' }}
-      id: upload_s3
-      shell: bash
-      env:        
-        S3_BUCKET: ${{ inputs.s3_artifact_bucket }}
-        CACHE_FILE: 
-      run: |
-
-        set -x
-
-        python3 - <<EOF
-        import os
-        import uuid
-        import boto3
-
-        artifact_name = f"artifact-{uuid.uuid4()}.tar.gz"
-
-        s3_bucket = os.environ['S3_BUCKET']
-
-        s3 = boto3.client("s3")
-
-        # we need to monkey patch boto3 because the ifnonematch header is not yet supported
-        # (see https://github.com/boto/boto3/issues/4366)
-        import s3transfer
-        boto3.s3.transfer.S3Transfer.ALLOWED_UPLOAD_ARGS.append("IfNoneMatch")
-        s3transfer.upload.UploadSubmissionTask.CREATE_MULTIPART_BLOCKLIST.append("IfNoneMatch")
-        s3transfer.upload.UploadSubmissionTask.PUT_OBJECT_BLOCKLIST.append("IfNoneMatch")
-        s3transfer.upload.UploadSubmissionTask.COMPLETE_MULTIPART_ARGS.append("IfNoneMatch")
-        
-        print(f"Uploading cache to s3://{s3_bucket}/{artifact_name}")
-
-        # force to use multipart to ensure the above monkey patch is used
-        config = boto3.s3.transfer.TransferConfig(multipart_threshold=1)
-
-        # Add If-None-Match header to avoid overwriting if the object exists (required by policy)
-        s3.upload_file("cache.tar.gz", s3_bucket, artifact_name, ExtraArgs={"IfNoneMatch": "*"}, Config=config)
-
-        # Output the S3 path for GitHub Actions        
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-          out.write(f"s3_cache_path=s3://{s3_bucket}/{artifact_name}\n")
-        EOF

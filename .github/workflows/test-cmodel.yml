@@ -41,12 +41,11 @@ jobs:
         image:custom-linux-${{ inputs.docker_image_tests_name }}
         instance-size:xlarge
 
-    outputs:
-      s3_cache_path: ${{ steps.run_cmodel_tests.outputs.s3_cache_path }}
-
     env:      
       TEST_STATUS_REPORT_PATH: ${{ github.workspace }}/host_test_status_${{ matrix.chip }}.json
       CMODEL_PROFILING_LOGS_PATH: ${{ github.workspace }}/cmodel_compile_profiling_logs_${{ matrix.chip }}
+      QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
+      QEMU_COUNT: 4
 
     steps:
       
@@ -63,6 +62,25 @@ jobs:
           aws_region: ${{ vars.AWS_REGION }}
           protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
           non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
+
+      # the RAM of each emulated board is shared memory in /dev/shm (memory-backend-shm), which
+      # Docker limits to 64 MB by default: make room for QEMU_COUNT boards of 2 GB
+      - name: Size /dev/shm for the emulated boards
+        run: |
+          df -h /dev/shm
+          SUDO=$([[ $(id -u) == 0 ]] || echo sudo)
+          $SUDO mount -o remount,size=$(( QEMU_COUNT * 2 + 1 ))G /dev/shm
+          df -h /dev/shm
+
+      - name: Start emulated Astra SL boards
+        id: start_emulators
+        timeout-minutes: 15
+        env:
+          PYTHONPATH: "${{ github.workspace }}/python"
+        run: |
+          output=$(python3 -m torq.lab emulator start \
+              --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build) || exit $?
+          printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
 
       - name: Run C model tests
         id: run_cmodel_tests
@@ -81,11 +99,15 @@ jobs:
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}
           hf_token: ${{ secrets.HF_TOKEN }}
+          use_bench: true
+          bench_backend: adb
+          adb_device: ${{ steps.start_emulators.outputs.adb_devices }}
           pytest_args: >-
             -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
             -n 18 --dist worksteal --slow-tests-first --durations=30
             --show-capture=no --tb=short --check-xfails
-            --torq-chips ${{ matrix.chip }}
+            --torq-runtime-hw-type sim
+            --torq-chips ${{ matrix.chip }}            
             --tflite-layer-test-generate-full-model-only
             --torq-compile-time-profiling-output-dir=${{ env.CMODEL_PROFILING_LOGS_PATH }}
             --torq-step-timings=${{ env.CMODEL_PROFILING_LOGS_PATH }}/step_timings.json
@@ -97,6 +119,22 @@ jobs:
           batch_name: cmodel-${{ matrix.chip }}
           s3_hf_cache_bucket: ${{ vars.SCCACHE_BUCKET }}
           s3_hf_cache_dir: hf_cache
+
+      - name: Stop emulated boards
+        if: always()
+        env:
+          PYTHONPATH: "${{ github.workspace }}/python"
+        run: |
+          python3 -m torq.lab emulator stop
+
+      - name: Upload qemu logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cmodel_qemu_log_${{ matrix.chip }}
+          path: ${{ env.QEMU_LOG_DIR }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload host test status report
         if: env.GENERATE_STATUS_REPORT == 'true'

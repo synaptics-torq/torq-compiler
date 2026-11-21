@@ -36,8 +36,9 @@ jobs:
     needs: build
     if: ${{ vars.DISABLE_TESTS != 'true' }}
     uses: ./.github/workflows/test-build.yml
-    with:      
-      push_images: ${{ github.ref == 'refs/heads/main' }}
+    with:
+      docker_image_tests_name: ${{ needs.build.outputs.docker_image_tests_name }}
+      docker_image_fpga_tests_name: ${{ needs.build.outputs.docker_image_fpga_tests_name }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -114,6 +115,24 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: mpact-macos
+          path: dist
+
+      - name: Download qemu for macOS
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-macos
+          path: dist
+
+      - name: Download qemu for Linux
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu
+          path: dist
+
+      - name: Download Astra SL qemu image
+        uses: actions/download-artifact@v8
+        with:
+          name: astra-sl-image
           path: dist
 
       - name: Docker meta (generate tags & labels)
@@ -210,6 +229,18 @@ jobs:
 
           # remove old wheel assets since we will change their name
           gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name | endswith(".whl")) | .name' |
+          while IFS= read -r asset; do
+            echo "Deleting asset: $asset"
+            gh release delete-asset "$TAG_NAME" "$asset" --yes
+          done
+
+          gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name | startswith("astra-sl-image-")) | .name' |
+          while IFS= read -r asset; do
+            echo "Deleting asset: $asset"
+            gh release delete-asset "$TAG_NAME" "$asset" --yes
+          done
+
+          gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name | startswith("qemu-ubuntu-") or startswith("qemu-macos-")) | .name' |
           while IFS= read -r asset; do
             echo "Deleting asset: $asset"
             gh release delete-asset "$TAG_NAME" "$asset" --yes

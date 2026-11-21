@@ -237,8 +237,9 @@ The test name ends with ``-sim-sl2610-v1``, but ``test_tosa_ops.py`` never menti
 chips. The plugin adds them: every test that uses the ``runtime_hw_type`` fixture, which all the
 compile-and-run fixtures do, is parametrized over
 
-- the runtimes of ``--torq-runtime-hw-type``: ``sim`` (the default, the C model simulator),
-  ``aws_fpga`` or ``astra_machina``;
+- the runtimes of ``--torq-runtime-hw-type``: ``sim`` (the default, the C model on an emulated
+  Astra SL board), ``host_sim`` (the C model in the host runtime), ``aws_fpga`` or
+  ``astra_machina``;
 - the chips of ``--torq-chips``.
 
 Each chip is described by a JSON file in ``tests/testdata/chips`` (and in ``extras/chips`` for

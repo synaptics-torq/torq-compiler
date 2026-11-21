@@ -2,6 +2,8 @@ from filelock import FileLock
 import subprocess
 from contextlib import contextmanager
 from torq.lab.pipeline.remote import SSHCommandRunner
+import argparse
+from .utils import get_chip_config
 
 def load_bitstream(agfi, bandwidth, force=False, runner: SSHCommandRunner | None = None):
 
@@ -73,3 +75,19 @@ def RemoteFpgaSession(fpga_configuration, remote_address, remote_port):
             raise
         finally:
             pass
+
+def main():
+    parser = argparse.ArgumentParser(help="Load FPGA bitstream for a specific chip")
+
+    parser.add_argument("--chip-name", required=True)
+    parser.add_argument("--force", action="store_true")
+
+    args = parser.parse_args()
+
+    fpga_configuration = get_chip_config(args.chip_name)
+
+    load_bitstream(fpga_configuration["agfi"], fpga_configuration["bandwidth"], force=args.force)
+
+
+if __name__ == "__main__":
+    main()

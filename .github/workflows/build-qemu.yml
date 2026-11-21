@@ -1,0 +1,152 @@
+name: Build qemu
+
+on:
+  workflow_call:
+    outputs:
+      cache_key:
+        description: Cache key of the built artifact
+        value: ${{ jobs.check_cache.outputs.cache-key }}
+
+      path:
+        description: Path to the built artifact
+        value: ${{ jobs.check_cache.outputs.path }}
+
+    inputs:
+      image_name:
+        type: string
+        description: Builder Docker image
+        required: false
+        default: ''
+      mpact_key:
+        type: string
+        description: Cache key for the mpact library
+        required: true
+      mpact_path:
+        type: string
+        description: Path to the mpact library
+        required: true
+      target:
+        type: string
+        description: Target platform for the build
+        required: true
+        default: ubuntu-24.04
+
+jobs:
+
+  check_cache:
+    name: Check qemu ${{ inputs.target }}
+    runs-on: ubuntu-24.04
+
+    outputs:
+      cache-key: ${{ steps.cache_key.outputs.cache_key }}
+      cache-hit: ${{ steps.lookup_cache.outputs.cache-hit }}
+      path: ${{ steps.gen_vars.outputs.path }}
+
+    steps:      
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Generate cache key and paths
+        id: gen_vars
+        env:
+          MPACT_KEY: ${{ inputs.mpact_key }}
+        run: |
+          QEMU_REF=$(git rev-parse HEAD:third_party/qemu)
+          printf '%s\n' "$QEMU_REF" "$MPACT_KEY" > qemu-key
+          git rev-parse HEAD:third_party/torq-hw >> qemu-key
+          echo "path=qemu-${{ inputs.target }}-${QEMU_REF}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Hash build inputs
+        id: cache_key
+        run: |
+          echo "cache_key=qemu-${{ inputs.target }}-${{ hashFiles('.github/workflows/build-qemu.yml', 'scripts/build_fpga_lib.sh', 'scripts/configure_qemu.sh', 'scripts/build_qemu.sh', 'scripts/install_dependencies_qemu_macos.sh', 'scripts/Dockerfile.ci', 'scripts/install_dependencies.sh', 'qemu-key') }}" >> "$GITHUB_OUTPUT"
+
+      - id: lookup_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.gen_vars.outputs.path }}
+          key: ${{ steps.cache_key.outputs.cache_key }}
+          lookup-only: true
+          enableCrossOsArchive: ${{ startsWith(inputs.target, 'macos-') }}
+
+  build:
+    name: Build qemu ${{ inputs.target }}
+    runs-on: ${{ startsWith(inputs.target, 'macos-') && inputs.target || format('codebuild-{0}-{1}-{2} image:custom-linux-{3} instance-size:xlarge', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt, inputs.image_name) }}
+    needs: check_cache
+
+    if: needs.check_cache.outputs.cache-hit != 'true'
+    timeout-minutes: 50
+
+    steps:
+
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - name: Checkout qemu
+        run: |
+          git submodule update --init --depth=1 third_party/qemu
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: bash scripts/install_dependencies_qemu_macos.sh
+
+      - name: Build AWS FPGA SDK
+        if: runner.os == 'Linux'
+        run: bash scripts/build_fpga_lib.sh
+
+      - name: Download mpact simulation library from cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ inputs.mpact_path }}
+          key: ${{ inputs.mpact_key }}
+          fail-on-cache-miss: true
+          enableCrossOsArchive: ${{ startsWith(inputs.target, 'macos-') }}
+
+      - name: Uncompress mpact simulation library
+        run: |
+          MPACT_DIR="third_party/coralnpu-mpact/$(uname -m)-$(uname -s)"
+          echo "MPACT_DIR=$MPACT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$MPACT_DIR"
+          tar -xzf "${{ inputs.mpact_path }}" -C "$MPACT_DIR"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            install_name_tool -id "$GITHUB_WORKSPACE/$MPACT_DIR/libcoralnpu_simulator_mpact.so" "$MPACT_DIR/libcoralnpu_simulator_mpact.so"
+          else
+            patchelf --set-soname libcoralnpu_simulator_mpact.so "$MPACT_DIR/libcoralnpu_simulator_mpact.so"
+          fi
+
+      - name: Configure qemu
+        run: bash scripts/configure_qemu.sh
+
+      - name: Build and install QEMU binaries
+        shell: bash
+        run: |
+          bash scripts/build_qemu.sh
+          echo "QEMU_DIR=third_party/qemu-prebuilt/$(uname -m)-$(uname -s)" >> "$GITHUB_ENV"
+
+      - name: Smoke test qemu and TORQ server
+        run: |
+          mv "$MPACT_DIR" "$MPACT_DIR-build-only"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            file "$QEMU_DIR/bin/qemu-system-aarch64" | grep 'arm64'
+            file "$QEMU_DIR/bin/torq-device-model-server" | grep 'arm64'
+          else
+            mv aws-fpga aws-fpga-build-only
+            readelf -d "$QEMU_DIR/bin/torq-device-model-server" | grep 'libfpga_mgmt.so.1'
+          fi
+          "$QEMU_DIR/bin/qemu-system-aarch64" --version
+          "$QEMU_DIR/bin/qemu-system-aarch64" -machine help | grep '^astra_sl '
+          python3 third_party/qemu/tests/unit/test-torq-server.py \
+            "$GITHUB_WORKSPACE/$QEMU_DIR/bin/torq-device-model-server"
+
+      - name: Package qemu
+        run: |
+          tar -czf "${{ needs.check_cache.outputs.path }}" -C "$(dirname "$QEMU_DIR")" "$(basename "$QEMU_DIR")"
+
+      - name: Upload to cache
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ needs.check_cache.outputs.path }}
+          key: ${{ needs.check_cache.outputs.cache-key }}
+          enableCrossOsArchive: ${{ startsWith(inputs.target, 'macos-') }}

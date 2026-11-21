@@ -426,6 +426,10 @@ def main(argv=None) -> int:
         from torq.lab.boards import main as boards_main
 
         return boards_main(argv[1:])
+    elif task == "emulator":
+        from torq.lab.emulator import main as emulator_main
+
+        return emulator_main(argv[1:])
 
     parser = _build_parser()
     args = parser.parse_args(argv)

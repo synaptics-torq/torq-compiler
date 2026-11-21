@@ -25,25 +25,43 @@ To see the tests a command would run, add ``--collect-only -q``.
 
 ## Run test cases on a board
 
-To run tests on a board (physical or emulated), first ensure adb is working. Then acquire
-a connection to the board (this is persistent across reboots as long as the board name 
-doesn't change):
+To run tests on a board (physical or emulated), first ensure adb is working: `adb devices`
+lists the board. To start emulated boards, see the
+[Astra SL emulator](../user-manual/torq_lab.md#astra-sl-emulator). Then acquire a connection
+to the board, once (this is persistent across reboots as long as the board name doesn't
+change):
 
 ```
 $ torq-lab boards acquire
 ```
 
-Then, optionally, update the runtime and kernel binary on the board with a local build:
+This writes `~/.config/torq-control.json`, which pytest then uses to find the boards.
+
+Then install the runtime and kernel driver on the board, from a local SoC build:
 
 ```
-$ torq-lab boards setup --soc-build-tree <path/to/soc/build/tree>
+$ torq-lab boards setup-boards --soc-build-tree <path/to/soc/build/tree>
 ```
 
-Finally, run the tests with the following extra parameter:
+Without a SoC build, use the files of the `astra-sl-release` artifact of a CI run
+(`tools/astra-sl-torq-run-module` and `lib/syna_npu.ko` in `astra-release.tar.gz`):
 
 ```
-$ pytest --torq-runtime-hw="astra_machina"
+$ torq-lab boards setup-boards --local-runner-path release/tools/astra-sl-torq-run-module \
+    --local-ko-path release/lib/syna_npu.ko
 ```
+
+On a physical board this step is optional. On an emulated board it is needed: the driver
+of the guest image doesn't start, so there is no `/dev/torq` until `setup-boards` loads one.
+Run it again after each restart of the emulator.
+
+Finally, run the tests. On emulated boards, the default runtime (`sim`) runs on them:
+
+```
+$ pytest tests/ops/test_tosa_ops.py -m ci -k add
+```
+
+On a physical board, add `--torq-runtime-hw-type astra_machina`.
 
 ## Add a test case
 

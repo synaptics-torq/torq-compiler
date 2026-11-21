@@ -59,6 +59,8 @@ from torq.testing.performance import (
     record_measurements,
 )
 
+from .utils import get_chip_config
+
 logger = logging.getLogger("torq.testing.iree")
 
 TOPDIR = Path(__file__).parent.parent.parent.parent
@@ -88,7 +90,7 @@ def pytest_addoption(parser):
     parser.addoption("--debug-torq-compiler", type=int, default=0, help="Run torq compiler under gdb")
     parser.addoption("--torq-verify-ir", action="store_true", default=False, help="Verify the IR after each pass when compiling with the torq backend (torq-compile doesn't by default)")
     parser.addoption("--trace-buffers", action="store_true", default=False, help="Enable tracing of buffers in the torq runtime")
-    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (sim, aws_fpga)")
+    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (host_sim, sim, aws_fpga, astra_machina)")
     parser.addoption("--torq-chips", action="store", default="sl2610-v1", help="Comma-separated list of chips to compile models for, or all")
     parser.addoption("--torq-compiler-timeout", type=int, default=60*5, help="Timeout in seconds for torq compiler invocations")
     parser.addoption("--torq-runtime-timeout", type=int, default=60*4, help="Timeout in seconds for torq runtime invocations")
@@ -229,26 +231,14 @@ def get_latest_chips():
     return sorted(chips)
 
 
+def _is_emulated_sr200(chip_config, runtime_hw_type):
+    return chip_config.get("chip_name") == "sr200-v1" and runtime_hw_type in [ "sim" ]
+
+
 @versioned_hashable_object_fixture
 def chip_config(request):
 
-    config = {"chip_name": request.param, 
-              "target": request.param}
-    
-    if request.param == 'default':
-        config["target"] = "SL2610"
-
-    for root_dir in [TOPDIR / 'tests' / 'testdata' / 'chips', TOPDIR / 'extras' / 'chips']:
-
-        config_file = root_dir / f'{request.param}.json'
-
-        if not config_file.exists():
-            continue
-
-        with open(config_file, 'r') as f:
-            file_config = json.load(f)
-            config.update(file_config)
-
+    config = get_chip_config(request.param)
     record_property = request.getfixturevalue("record_property")    
     record_property("chip_config", request.param)
 
@@ -757,14 +747,22 @@ def host_cpu():
 
 
 @pytest.fixture
-def torq_target_host_options(runtime_hw_type, host_cpu):
+def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
     """
     This fixture returns the --torq-target-host-triple compiler options for the runtime hw type.
     """
 
-    # when the runtime is sim or aws_fpga, we need to compile host binaries for host, and the
+    if _is_emulated_sr200(chip_config.data, runtime_hw_type.data):
+        options = [
+            "--torq-target-host-triple=aarch64-unknown-linux-gnu",
+            "--torq-target-host-cpu=generic",
+            "--torq-target-host-cpu-features=+neon",
+        ]
+        return VersionedUncachedData(options, "torq_target_host_options" + _hash_data(options))
+
+    # when the runtime is host_sim, we need to compile host binaries for host, and the
     # compile depends on its CPU
-    if runtime_hw_type.data in ('sim', 'aws_fpga'):
+    if runtime_hw_type.data in ('host_sim', 'aws_fpga'):
         options = ['--torq-target-host-triple=native']
         return VersionedUncachedData(options, "torq_target_host_options" + _hash_data([options, host_cpu.version]))
 
@@ -1089,11 +1087,14 @@ def torq_compiled_model_phases(torq_compiled_model_dir):
 
 
 @versioned_hashable_object_fixture
-def torq_runtime_options(request, case_config):
-    cmds = case_config.get("torq_runtime_options", [])
+def torq_runtime_options(request, case_config, chip_config, runtime_hw_type):
+    cmds = list(case_config.get("torq_runtime_options", []))
 
     if request.config.getoption("--extra-torq-runtime-options"):
         cmds.extend(request.config.getoption("--extra-torq-runtime-options").split())
+
+    if _is_emulated_sr200(chip_config.data, runtime_hw_type.data):
+        cmds.append("--torq_skip_hardware_compatibility_check")
 
     return cmds
 
@@ -1162,8 +1163,8 @@ def benchmark_output_dir(request):
 
 def get_bench_control_file(request, runtime_hw_type):
 
-    # simulator and fpga tests never run on remote boards
-    if runtime_hw_type in [ 'sim', 'aws_fpga' ]:
+    # host simulator and fpga tests never run on remote boards
+    if runtime_hw_type in [ 'host_sim', 'aws_fpga' ]:
         return None
 
     # the user specified a bench control file, use that instead of the default one
@@ -1191,7 +1192,7 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
     # runs on hardware measure the hardware: they are not shared with other sessions. A run on an
     # emulated board (QEMU) could be, once its version has what runs it: the emulator, the board
     # image, and the runner and driver loaded on the board (it has only the host runtime today)
-    if runtime_hw_type != 'sim':
+    if runtime_hw_type != 'host_sim':
         (versioned_dir / NO_REMOTE_CACHE_MARKER).touch()
 
     output_args = create_output_args(versioned_dir, mlir_io_spec.outputs)
@@ -1223,7 +1224,7 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         all_runtime_opts = (
             list(torq_runtime_options)
             + list(extra_runtime_opts)
-            + ['--torq_hw_type=' + runtime_hw_type]
+            + ['--torq_hw_type=' + ('aws_fpga' if runtime_hw_type == 'aws_fpga' else 'astra_machina')]
         )
 
         print("Running for TORQ remotely with torq-run-module at " + remote_addr + ":" + str(remote_port))
@@ -1265,7 +1266,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         cmds = ['--module=' + str(torq_compiled_model),
                 '--function=' + torq_mlir_func_name,
                 *output_args,
-                '--torq_hw_type=' + runtime_hw_type,
+                # the host runtime calls its C model "sim"
+                '--torq_hw_type=' + ('sim' if runtime_hw_type == 'host_sim' else runtime_hw_type),
                 *torq_runtime_options,
                 *torq_input_data_args]
 

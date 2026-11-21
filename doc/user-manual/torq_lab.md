@@ -41,6 +41,60 @@ $ pip install "torq-compiler[all]"
 
 Without an extra, the features that need it raise a clear error naming the missing package.
 
+## Astra SL emulator
+
+Use `torq-lab emulator` to run an emulated Astra SL board on Linux or macOS.
+Install `adb` (Android SDK Platform-Tools) and make sure it is on `PATH`.
+
+```bash
+torq-lab emulator install
+torq-lab emulator image pull astra-sl
+torq-lab emulator start --num-instances 2
+torq-lab emulator status
+torq-lab emulator logs 1 -f
+torq-lab emulator serial 1
+adb -s 127.0.0.1:5555 shell
+torq-lab emulator stop
+```
+
+By default, `install` and `image pull` download the files 
+and extract them into `$XDG_CACHE_HOME/torq/emulator` (or `~/.cache/torq/emulator` if
+`XDG_CACHE_HOME` is unset). Both commands accept `--release TAG`, `--repo OWNER/REPO`,
+`--archive PATH` (a local `.tar.gz` or CI artifact `.zip` instead of a download),
+and `--output-dir DIR`. Private release downloads need a token with read access
+to the repository's contents. Set `GITHUB_TOKEN` or authenticate with `gh auth
+login`. If `GITHUB_TOKEN` is set, `gh` is not needed.
+
+`start` uses the cached `astra-sl` image by default. Pull it first with
+`emulator image pull astra-sl`, or pass `--image DIR` to use an extracted image
+directory. Use `--qemu-bin-dir DIR` for a custom QEMU build or
+if you installed QEMU to a different directory (pass its `bin` subdirectory).
+The command starts one instance by default. ADB and SSH ports start at `5555`
+and `2222` and increment by one per guest; override them with `--adb-port-base`
+and `--ssh-port-base`. The command waits for ADB readiness for up to 600 seconds
+(`--timeout SECONDS`). On success it prints the device list as `adb_devices=...`
+to stdout.
+
+`status` lists each instance by its zero-based ID and shows its QEMU process
+state, PID, and forwarded ADB and SSH ports while running. `logs [INSTANCE]`
+prints the QEMU and guest serial console log, even after an instance stops.
+The default instance is `0`. Add `-f` (or `--follow`) to show the last 10 lines
+and stream new output until you press Ctrl-C.
+
+`serial [INSTANCE]` attaches your terminal to a running guest's live serial
+console, even if ADB or SSH is not available. The default instance is `0`.
+Press Enter to wake the guest prompt and **Ctrl+]** to detach without stopping
+the emulator. Only one terminal can attach to an instance at a time; console
+output continues to go to the log whether or not a terminal is attached. QEMU
+serves the local serial socket directly, with no background relay.
+
+Logs and process state are stored in `~/.cache/qemu_logs` by default. With a
+custom `--log-dir DIR`, pass the same directory to `start`, `status`, `logs`,
+`serial`, and `stop`. The corresponding environment variables are `QEMU_LOG_DIR`, `QEMU_COUNT`,
+`ADB_PORT_BASE`, `SSH_PORT_BASE`, and `QEMU_BUILD_DIR`; CLI options take priority.
+If startup fails, check the guest logs and run `stop` to clean up any remaining
+instances before retrying.
+
 ---
 
 ## Command line

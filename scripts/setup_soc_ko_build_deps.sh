@@ -37,8 +37,8 @@ done
 
 # we reference commit ids so that we can ensure we don't need to change the reference
 # when we switch from pulling from private gerrit to public github.
-KERNEL_COMMIT=822c418972646f73b3771a92fb78ab09a343897b
-DRIVER_COMMIT=bb8b58e4b342f23efc6bc4a3fe931388ef811efe
+KERNEL_COMMIT=$(cat "${BASE_DIR}/scripts/kernel.gitlink")
+DRIVER_COMMIT=$(cat "${BASE_DIR}/scripts/driver.gitlink")
 
 if [[ -n ${LINUX_KERNEL_SSH_KEY:-} ]]; then
   echo "Using provided SSH key for Linux kernel checkout."

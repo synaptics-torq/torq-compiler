@@ -50,6 +50,8 @@ jobs:
     needs: build
     uses: ./.github/workflows/test-build.yml
     with:
+      docker_image_tests_name: ${{ needs.build.outputs.docker_image_tests_name }}
+      docker_image_fpga_tests_name: ${{ needs.build.outputs.docker_image_fpga_tests_name }}
       test_cmodel: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-cmodel')) }}
       test_torq_lab: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-torq-lab')) }}
       test_astra_machina_sl: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sl')) }}

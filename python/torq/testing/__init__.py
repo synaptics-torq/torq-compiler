@@ -13,6 +13,7 @@ pytest_plugins = [
     "torq.testing.torch",
     "torq.testing.comparison",
     "torq.testing.reporting",
+    "torq.testing.running_tests",
     "torq.testing.step_timings",
     "torq.testing.collection_timings",
     "torq.testing.issues",

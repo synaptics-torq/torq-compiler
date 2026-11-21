@@ -23,3 +23,6 @@ MANIFEST
 __pypackages__/
 runtime/build
 compiler/build
+/third_party/qemu-prebuilt/
+/qemu-build
+/aws-fpga

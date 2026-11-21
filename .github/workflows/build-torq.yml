@@ -9,6 +9,14 @@ on:
         default: 'false'
         type: string
 
+    outputs:
+      docker_image_tests_name:
+        description: Docker image for C model and Astra tests
+        value: ${{ jobs.docker_image_tests.outputs.image_name }}
+      docker_image_fpga_tests_name:
+        description: Docker image for FPGA tests
+        value: ${{ jobs.docker_image_fpga_tests.outputs.image_name }}
+
     secrets:
       HF_TOKEN:
         required: true
@@ -34,12 +42,33 @@ jobs:
     uses: ./.github/workflows/build-mpact.yml
     with:
       target: ubuntu-24.04
+
+  build_qemu:
+    name: Build QEMU
+    needs: [docker_image_builder, build_mpact]
+    uses: ./.github/workflows/build-qemu.yml
+    with:
+      target: ubuntu-24.04
+      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
+      mpact_key: ${{ needs.build_mpact.outputs.cache_key }}
+      mpact_path: ${{ needs.build_mpact.outputs.path }}
   
   build_mpact_macos:
     name: Build Mpact for macOS
+    #if: ${{ inputs.push == 'true' }}
     uses: ./.github/workflows/build-mpact.yml
     with:
       target: macos-26
+
+  build_qemu_macos:
+    name: Build QEMU for ARM macOS
+    needs: build_mpact_macos
+    #if: ${{ inputs.push == 'true' }}
+    uses: ./.github/workflows/build-qemu.yml
+    with:
+      target: macos-26
+      mpact_key: ${{ needs.build_mpact_macos.outputs.cache_key }}
+      mpact_path: ${{ needs.build_mpact_macos.outputs.path }}
    
   build_ko_dependencies:
     name: Build KO dependencies
@@ -47,14 +76,37 @@ jobs:
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
+  build_astra_image:
+    name: Build Astra SL qemu image
+    uses: ./.github/workflows/build-astra-image.yml
+    secrets:
+      LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+
+  docker_image_tests:
+    name: Build test docker
+    needs: [build_qemu, build_astra_image]
+    uses: ./.github/workflows/build-docker-image-tests.yml
+    with:
+      push: ${{ inputs.push }}
+      qemu_key: ${{ needs.build_qemu.outputs.cache_key }}
+      qemu_path: ${{ needs.build_qemu.outputs.path }}
+      astra_image_key: ${{ needs.build_astra_image.outputs.cache_key }}
+      astra_image_path: ${{ needs.build_astra_image.outputs.path }}
+
+  docker_image_fpga_tests:
+    name: Build FPGA test docker
+    uses: ./.github/workflows/build-docker-image-fpga-tests.yml
+    with:
+      push: ${{ inputs.push }}
+
   build_docs:
     name: Build documentation
     uses: ./.github/workflows/build-docs.yml
 
   upload_macos_libs:
     name: Upload macOS libs
-    needs: [build_mpact_macos]
-    if: ${{ inputs.push == 'true' }}
+    #if: ${{ inputs.push == 'true' }}
+    needs: [build_mpact_macos, build_qemu_macos]
     runs-on: ubuntu-24.04
 
     steps:
@@ -71,11 +123,26 @@ jobs:
         with:
           name: mpact-macos
           path: ${{ needs.build_mpact_macos.outputs.path }}
-          retention-days: 10
+          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
+
+      - name: Download qemu for macOS from cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ needs.build_qemu_macos.outputs.path }}
+          key: ${{ needs.build_qemu_macos.outputs.cache_key }}
+          fail-on-cache-miss: true
+          enableCrossOsArchive: true
+
+      - name: Upload qemu for macOS
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-macos
+          path: ${{ needs.build_qemu_macos.outputs.path }}
+          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
 
   build:
     name: Build compiler and runtime
-    needs: [docker_image_builder, build_mpact]
+    needs: [docker_image_builder, build_mpact, build_qemu, build_astra_image]
 
     runs-on:
       - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -114,6 +181,21 @@ jobs:
         run: |
           bash scripts/checkout_submodules.sh
 
+      - name: Download Astra SL image from cache        
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ needs.build_astra_image.outputs.path }}
+          key: ${{ needs.build_astra_image.outputs.cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Upload Astra SL image
+        uses: actions/upload-artifact@v7
+        with:
+          name: astra-sl-image
+          path: ${{ needs.build_astra_image.outputs.path }}
+          compression-level: 0
+          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
+
       - name: Configure AWS credentials
         uses: ./code/.github/actions/configure-aws-credentials
         id: configure-aws-credentials
@@ -134,6 +216,18 @@ jobs:
         run: |
           mkdir -p /workspace/code/third_party/coralnpu-mpact/x86_64-Linux
           tar -xzf ${{ needs.build_mpact.outputs.path }} --strip-components=1 -C /workspace/code/third_party/coralnpu-mpact/x86_64-Linux
+
+      - name: Download qemu from cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ needs.build_qemu.outputs.path }}
+          key: ${{ needs.build_qemu.outputs.cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Uncompress qemu
+        run: |
+          tar -xzf "${{ needs.build_qemu.outputs.path }}" -C /workspace
+          echo "/workspace/qemu/bin" >> "$GITHUB_PATH"
 
       - name: Configure build for host
         working-directory: /workspace/code
@@ -208,6 +302,13 @@ jobs:
         with:
           name: mpact-libs
           path: ${{ needs.build_mpact.outputs.path }}
+          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
+
+      - name: Upload qemu
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu
+          path: ${{ needs.build_qemu.outputs.path }}
           retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
 
       - name: Upload torq_rt_cm

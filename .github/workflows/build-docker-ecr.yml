@@ -15,6 +15,26 @@ on:
         description: Paths to the submodules that are required for the Docker build, used to generate the cache key
         required: false
         type: string
+      cache_1_key:
+        description: Key of the first cache to stage in docker-artifacts
+        required: false
+        default: ''
+        type: string
+      cache_1_path:
+        description: File or directory stored in the first cache
+        required: false
+        default: ''
+        type: string
+      cache_2_key:
+        description: Key of the second cache to stage in docker-artifacts
+        required: false
+        default: ''
+        type: string
+      cache_2_path:
+        description: File or directory stored in the second cache
+        required: false
+        default: ''
+        type: string
       extra_tags:
         description: Extra tags to apply to the built Docker image
         required: false
@@ -55,7 +75,20 @@ jobs:
 
       - name: Generate cache key
         id: gen_vars
+        env:
+          CACHE_1_KEY: ${{ inputs.cache_1_key }}
+          CACHE_1_PATH: ${{ inputs.cache_1_path }}
+          CACHE_2_KEY: ${{ inputs.cache_2_key }}
+          CACHE_2_PATH: ${{ inputs.cache_2_path }}
         run: |        
+          CACHE_KEYS=("$CACHE_1_KEY" "$CACHE_2_KEY")
+          CACHE_PATHS=("$CACHE_1_PATH" "$CACHE_2_PATH")
+          for index in 0 1; do
+            if [[ -n "${CACHE_KEYS[$index]}" && -z "${CACHE_PATHS[$index]}" || -z "${CACHE_KEYS[$index]}" && -n "${CACHE_PATHS[$index]}" ]]; then
+              echo "Cache slot $((index + 1)) requires both a key and a path" >&2
+              exit 1
+            fi
+          done
           
           # get the hashes of the files that are relevant for the Docker image build to generate the cache key
           FILE_HASHES=$(
@@ -70,7 +103,7 @@ jobs:
           done
 
           # combine the file hashes and the submodule commit id to generate the cache key
-          CACHE_KEY="image-$(echo "$FILE_HASHES" | sha256sum | awk '{print $1}' | cut -c1-8)"
+          CACHE_KEY="image-$(printf '%s\n' "$FILE_HASHES" "$CACHE_1_KEY" "$CACHE_1_PATH" "$CACHE_2_KEY" "$CACHE_2_PATH" | sha256sum | awk '{print $1}' | cut -c1-8)"
 
           echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
 
@@ -109,6 +142,41 @@ jobs:
           echo "image_found=false" >> $GITHUB_OUTPUT
           echo "image_name=${{ vars.ECR_REGISTRY }}/${SCOPE_ECR_REPOSITORY}:${CACHE_KEY}" >> $GITHUB_OUTPUT
           echo "Cache miss: image with digest $CACHE_KEY not found on ECR"
+
+      - name: Restore first Docker build cache
+        if: steps.check-image.outputs.image_found != 'true' && inputs.cache_1_key != ''
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ inputs.cache_1_key }}
+          path: ${{ inputs.cache_1_path }}
+          fail-on-cache-miss: true
+
+      - name: Restore second Docker build cache
+        if: steps.check-image.outputs.image_found != 'true' && inputs.cache_2_key != ''
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ inputs.cache_2_key }}
+          path: ${{ inputs.cache_2_path }}
+          fail-on-cache-miss: true
+
+      - name: Stage Docker build caches
+        if: steps.check-image.outputs.image_found != 'true'
+        env:
+          CACHE_1_PATH: ${{ inputs.cache_1_path }}
+          CACHE_2_PATH: ${{ inputs.cache_2_path }}
+        run: |
+          mkdir -p docker-artifacts
+          for cache_path in "$CACHE_1_PATH" "$CACHE_2_PATH"; do
+            if [[ -z "$cache_path" ]]; then
+              continue
+            fi
+            destination="docker-artifacts/$(basename -- "$cache_path")"
+            if [[ -e "$destination" || -L "$destination" ]]; then
+              echo "Duplicate cache destination: $destination" >&2
+              exit 1
+            fi
+            cp -a -- "$cache_path" "$destination"
+          done
 
       - name: Log in to ECR
         if: steps.check-image.outputs.image_found != 'true'

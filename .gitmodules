@@ -16,3 +16,6 @@
 [submodule "third_party/coralnpu/mpact"]
 	path = third_party/coralnpu/mpact
 	url = ../coralnpu-mpact.git
+[submodule "third_party/qemu"]
+	path = third_party/qemu
+	url = ../qemu.git

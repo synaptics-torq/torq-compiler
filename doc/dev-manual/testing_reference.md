@@ -66,7 +66,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | Option | What for |
 |---|---|
 | ``--torq-chips CHIPS`` | The chips to compile for: chip names, comma-separated, or ``all``. Default ``sl2610-v1`` |
-| ``--torq-runtime-hw-type TYPES`` | The runtimes: ``sim`` (default), ``aws_fpga``, ``astra_machina`` |
+| ``--torq-runtime-hw-type TYPES`` | The runtimes: ``sim`` (default, the emulated Astra SL board), ``host_sim`` (the C model on the host), ``aws_fpga``, ``astra_machina`` |
 | ``--recompute-cache`` | Redo every step, ignoring the cache |
 | ``--debug-cache`` | Print why each cached step is reused or redone |
 | ``--remote-cache-read STORES``, ``--remote-cache-write STORE`` | Read cached results from stores (directories or ``s3://bucket/prefix``, comma-separated), and write the computed ones to a store. Default ``$TORQ_REMOTE_CACHE_READ``, ``$TORQ_REMOTE_CACHE_WRITE`` |

@@ -205,6 +205,7 @@ Delegated command groups (see `{PROG} <group> --help`):
   convert_dtype Convert model to Torq compatible dtypes
   convert_static Convert a dynamic TFLite model to static (default) shapes
   boards        Manage and interact with board benches
+  emulator      Install QEMU, pull images, and manage emulated boards
 """
     parser = argparse.ArgumentParser(
         prog=PROG,

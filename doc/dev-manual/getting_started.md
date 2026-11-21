@@ -152,6 +152,43 @@ TORQ_MPACT_SIMULATOR_INC_DIR:PATH=YOUR_TORQ_DIR/third_party/coralnpu/mpact/sim/h
 TORQ_MPACT_SIMULATOR_LIB:FILEPATH=YOUR_TORQ_DIR/third_party/coralnpu/mpact/bazel-bin/sim/hw_sim/libcoralnpu_simulator_mpact.so
 ```
 
+## Download pre-built QEMU and Astra SL image
+
+To run the Astra SL QEMU machine, download the pre-built QEMU binary and prepared
+Astra SL image. From the repository root:
+
+```{code} shell
+$ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+$ python3 -m torq.lab emulator install
+$ python3 -m torq.lab emulator image pull astra-sl
+```
+ For a private fork, set `GITHUB_TOKEN` to a token with read access to the 
+ repository's contents, orauthenticate with `gh auth login`.
+
+To use QEMU and the guest image from a specific GitHub Actions run, pass
+`--run RUN_ID` to both commands.
+
+To build QEMU from sources instead, use the following steps:
+
+```{code} shell
+
+$ sudo ./scripts/install_dependencies.sh
+
+$ git submodule update --init --depth=1 third_party/qemu
+
+$ ./scripts/build_fpga_lib.sh  # Only on Linux
+
+$ ./scripts/setup_mpact.sh
+
+$ ./scripts/configure_qemu.sh
+
+$ ./scripts/build_qemu.sh
+
+```
+
+See the [emulator user guide](../user-manual/torq_lab.md#astra-sl-emulator)
+for local archives, custom ports, and other options.
+
 ## Build compiler and runtime for host
 
 1. Setup a python virtual environment with the packages required for development:

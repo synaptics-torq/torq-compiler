@@ -1,0 +1,107 @@
+name: Build Astra SL qemu image
+
+on:
+  workflow_call:
+    secrets:
+      LINUX_KERNEL_SSH_KEY:
+        required: true
+    outputs:
+      cache_key:
+        description: Cache key of the prepared image
+        value: ${{ jobs.check_cache.outputs.cache-key }}
+
+      path:
+        description: Path to the prepared image archive (extract into third_party/qemu/tests/astra_sl_linux)
+        value: ${{ jobs.check_cache.outputs.path }}
+
+env:
+  ASTRA_SDK_BASE_URL: ${{ vars.ASTRA_SDK_BASE_URL }}
+  ASTRA_SDK_IMAGE_SUBDIR: ${{ vars.ASTRA_SDK_IMAGE_SUBDIR }}
+
+jobs:
+
+  check_cache:
+    name: Check Astra SL image
+    runs-on: ubuntu-24.04
+
+    outputs:
+      cache-key: ${{ steps.cache_key.outputs.cache_key }}
+      cache-hit: ${{ steps.lookup_cache.outputs.cache-hit }}
+      path: ${{ steps.gen_vars.outputs.path }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Generate cache key and paths
+        id: gen_vars
+        run: |
+          BUILD_ID=$(tr -d '[:space:]' < scripts/astra_build_version.txt)
+          # the preparation scripts live in the qemu submodule
+          git rev-parse HEAD:third_party/qemu > astra-image-key
+          echo "path=astra-sl-image-${BUILD_ID}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Hash build inputs
+        id: cache_key
+        run: |
+          echo "cache_key=astra-sl-image-${{ hashFiles('.github/workflows/build-astra-image.yml', 'scripts/build_astra_image.sh', 'scripts/astra_sdk_version.txt', 'scripts/astra_build_version.txt', 'scripts/kernel.gitlink', 'scripts/driver.gitlink', 'astra-image-key') }}" >> "$GITHUB_OUTPUT"
+
+      - id: lookup_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.gen_vars.outputs.path }}
+          key: ${{ steps.cache_key.outputs.cache_key }}
+          lookup-only: true
+
+  build:
+    name: Build Astra SL image
+    needs: check_cache
+    if: needs.check_cache.outputs.cache-hit != 'true'
+
+    # we build on AWS to ensure we can access internal resources
+    runs-on:
+      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
+        image:ubuntu-7.0
+
+    steps:
+
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Checkout qemu
+        run: |
+          git submodule update --init --depth=1 third_party/qemu
+
+      - name: Install dependencies
+        run: |
+          # zstd keeps GitHub cache compression consistent between lookup and build runners
+          sudo apt-get update
+          sudo apt-get install -y zstd gcc-aarch64-linux-gnu flex bison bc \
+            e2fsprogs android-sdk-libsparse-utils lz4 cpio python3
+
+      - name: Build virtio kernel modules
+        working-directory: third_party/qemu/tests/astra_sl_linux
+        env:
+          LINUX_REPO_URL: ${{ vars.LINUX_REPO_URL }}
+          LINUX_DRIVER_REPO_URL: ${{ vars.LINUX_DRIVER_REPO_URL }}
+          LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+          LINUX_KERNEL_SSH_OPTIONS: ${{ vars.LINUX_KERNEL_SSH_OPTIONS }}
+          LINUX_KERNEL_SSH_HOST_KEY: ${{ vars.LINUX_KERNEL_SSH_HOST_KEY }}
+        run: |
+          export KERNEL_COMMIT=$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/scripts/kernel.gitlink")
+          export DRIVER_COMMIT=$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/scripts/driver.gitlink")
+          ./build_modules.sh
+
+      - name: Set up Astra SL image
+        run: scripts/build_astra_image.sh
+
+      - name: Package image
+        run: |
+          tar -C third_party/qemu/tests/astra_sl_linux -czf "${{ needs.check_cache.outputs.path }}" \
+            run.sh linux kernel_cmdline.txt initramfs.cpio.gz astra_sl_image/eMMCimg/rootfs.subimg
+
+      - name: Upload to cache
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ needs.check_cache.outputs.path }}
+          key: ${{ needs.check_cache.outputs.cache-key }}

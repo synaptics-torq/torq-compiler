@@ -21,6 +21,7 @@ using synaptics::io::FLAG_torq_fill_memory;
 using synaptics::dump::FLAG_torq_dump_bus_logs;
 using synaptics::io::FLAG_torq_explicit_dmabuf_sync;
 using synaptics::io::FLAG_torq_enable_css_logs;
+using synaptics::io::FLAG_torq_skip_hardware_compatibility_check;
 
 
 namespace synaptics {
@@ -782,8 +783,10 @@ iree_status_t TorqExecutable::initialize() {
 
   auto hwId = ns(ExecutableDef_hw_id_get(executableDef));
 
-  if (!torq_->isHwCompatible(hwId)) {
-      return iree_make_status(IREE_STATUS_UNAVAILABLE, "incompatible hardware, executable requires hw id %d", hwId);
+  if (!FLAG_torq_skip_hardware_compatibility_check) {
+    if (!torq_->isHwCompatible(hwId)) {
+        return iree_make_status(IREE_STATUS_UNAVAILABLE, "incompatible hardware, executable requires hw id %d", hwId);
+    }
   }
 
   TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_HW_OPEN);

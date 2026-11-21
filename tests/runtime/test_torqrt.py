@@ -162,13 +162,13 @@ def check_rt_output(test_vector_dir, rt_output_path: Path):
 
 
 @pytest.mark.ci
-def test_test_vectors(request, case_config, torq_test_vectors, torq_rt_cm, tmpdir):
+def test_test_vectors(request, case_config, torq_test_vectors, torq_rt_cm, tmp_path):
 
     for dispatch_dir in torq_test_vectors.data.iterdir():
         for invocation_dir in dispatch_dir.iterdir():
             print(f"Running test vector in {invocation_dir}")
 
-            out_dir = Path(tmpdir) / "rt"
+            out_dir = tmp_path / "rt" / dispatch_dir.name / invocation_dir.name
 
             run_rt(torq_rt_cm.data, invocation_dir, out_dir)
 

@@ -35,7 +35,7 @@ This has several drawbacks:
 ## Decision
 
 We introduce a new QEMU machine, `astra_sl`, targeting the Astra SL platform. It boots the standard
-Astra SDK rootfs and kernel, and runs standard IREE runtime deliverables, emulating the target AArch64
+Astra SDK rootfs and kernel, and runs standard Torq runtime deliverables, emulating the target AArch64
 host processor so that LLVMCPU dispatches execute with the same code path as on the board.
 
 The TORQ device itself is emulated by a separate host process, a device model server, which owns a
@@ -73,12 +73,11 @@ This emulator also enables testing bare-metal workloads by booting into them dir
 
 To assess the performance overhead, we ran several tests on a prototype:
 
-- Running a full MBv2 model on the emulated board adds minimal overhead compared with running it on
+- Running a full MBv2 model on the emulated board adds negligible overhead compared with running it on
   the host-based C model.
 
-- Running the full C model test suite on a single emulated board increases test time by 30%
-  relative to the host-based C model. Sharding the suite across a bounded number of parallel
-  emulated boards therefore keeps CI wall time within budget.
+- Running the full C model test suite on multiple emulated boards allows to complete the test suite
+  within the same timeframe as on the host-based C model.
 
 ## Weaknesses
 
@@ -87,10 +86,9 @@ noted mitigations.
 
 - **IOMMU behaviour diverges from the real SMMUv3.** QEMU snapshots stage-1 tables at job
   boundaries instead of consuming `MAP`/`UNMAP` notifications, does not model nested (stage-2)
-  translation, and on the C model backend turns unmapped or prohibited accesses into a VM-stop
-  rather than a guest-visible fault-queue entry. Test cases that depend on these real-IOMMU
-  behaviours will not transfer to the emulated board and must still be exercised on the target
-  hardware.
+  translation, and on the C model backend turns unmapped or prohibited accesses into console warnings
+  rather than a guest-visible fault-queue entry. We don't have test cases that depend on these 
+  real-IOMMU behaviours.
 
 - **IOMMU traffic is not fully modeled.** Since the TORQ model does not call into the QEMU
   IOMMU emulation for all memory transactions, traffic will not be accurately represented. For the
@@ -98,7 +96,7 @@ noted mitigations.
   represented by the QEMU model in any case.
 
 - **IOMMU bypass requires special handling.** When the IOMMU is bypassed, the whole
-  guest memory needs to be synchronized to the server. In FPGA mode this means that the
+  guest memory needs to be synchronized to the device server. In FPGA mode this means that the
   entire guest memory must be transferred to the FPGA device and written back. This may create
   problems when the guest main CPU is concurrently modifying memory. This can be solved by 
   restricting the memory areas that are synchronized to the server using parameters of the server
@@ -112,12 +110,17 @@ noted mitigations.
   accurately reflect real hardware. Since we do not have a cycle-accurate C model for TORQ,
   this does not change much. For FPGA testing, timing behavior could be more accurate with
   another emulator, but it would add significantly higher overhead and measure properties that are
-  less important for the current testing goals.
+  less important for the current testing goals. In order to obtain more useful timing qemu is
+  executed in emulated time based on instruction counts rather than real wall-clock time. This
+  is not accurate but allows to use the same timeouts as on real hardware since it hides the 
+  the time spent to emulate the NPU.
 
 - **State leakage between tests is possible.** Reusing the same emulator instance across tests 
   may introduce state leakage, potentially affecting test isolation and reliability. To mitigate 
   this, the emulator provides mechanisms to reset the TORQ IP state between tests. This problem is
-  already present in FPGA tests and has been shown to have limited impact.
+  already present in FPGA tests and has been shown to have limited impact. Moreover testing uses high 
+  concurrency and therefore it is unlikely that two tests are consistently scheduled concurrently 
+  on the same emulator instance at each CI run.
 
 ## Alternatives
 
@@ -130,12 +133,13 @@ noted mitigations.
 - Emulate only LLVMCPU dispatches (the current host-based C model approach). Rejected: it cannot
   run bare-metal builds, cannot exercise the Linux kernel module, and forces three separate
   TORQ HALs to remain in the tree.
-- Use QEMU native vfio-user. Rejected: this is only available for PCI devices and does not
-  cover non-PCI peripherals like the TORQ device.
-- Maintain C model testing for fast unit tests. Rejected: while it is fast, it adds significant
+- Use QEMU native vfio-user instead of a custom protocol. Rejected: this is only available for PCI
+  devices and does not cover non-PCI peripherals like the TORQ device.
+- Maintain C model testing for faster unit tests. Rejected: while it is fast, it adds significant
   complexity, and since the QEMU emulator does not need to be restarted between tests, unit tests
-  can still be scheduled efficiently.
-- Use QEMU plus a SystemC bridge. Rejected: the SystemC bridge depends on the AMD/Xilinx QEMU fork, 
+  can still be scheduled efficiently. This approach also doesn't exercise the full runtime and 
+  many bugs have been found only when running the full runtime.
+- Use QEMU plus the SystemC bridge. Rejected: the SystemC bridge depends on the AMD/Xilinx QEMU fork, 
   which would have to be merged with our own board changes. Given the server’s limited complexity, 
   a small custom protocol on top of our own QEMU patch set is simpler to maintain.
 
@@ -151,7 +155,7 @@ noted mitigations.
 
 ### Negative
 
-- Additional compute overhead compared with running on real hardware.
+- Small additional compute overhead compared with running on real hardware.
 - Higher memory requirements for CI because it must run full emulated boards with shared RAM.
 - The emulated board does not cover all real-hardware IOMMU and driver paths; the physical board
   remains the source of truth for those.

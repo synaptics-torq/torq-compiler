@@ -19,7 +19,8 @@ def mbv2_model(request, cache):
 
 @versioned_unhashable_object_fixture
 def heterogeneous_extra_compiler_options(request, runtime_hw_type):
-    if runtime_hw_type == "astra_machina":
+    # The QEMU simulator runs the Astra Machina guest runtime on AArch64.
+    if runtime_hw_type in ("astra_machina", "sim"):
         return ["--iree-llvmcpu-target-triple=aarch64-unknown-linux-gnu", "--iree-llvmcpu-target-cpu=generic", "--iree-llvmcpu-target-cpu-features=+neon,+crypto,+crc,+dotprod,+rdm,+rcpc,+lse,+sve"]
     else:
         return ["--iree-llvmcpu-target-cpu=host"]

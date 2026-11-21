@@ -13,20 +13,28 @@ permissions:
 
 jobs:
 
-  docker_image_tests:
-    name: Build test image
-    uses: ./.github/workflows/build-docker-image-tests.yml
-  
+  build:
+    name: Build compiler and emulator
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    uses: ./.github/workflows/build-torq.yml
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+
   test:    
     name: Test with external engines
 
     timeout-minutes: 50
 
-    needs: [docker_image_tests]
+    needs: build
 
     runs-on:
       - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ needs.docker_image_tests.outputs.image_name }}
+        image:custom-linux-${{ needs.build.outputs.docker_image_tests_name }}
 
     steps:
       
