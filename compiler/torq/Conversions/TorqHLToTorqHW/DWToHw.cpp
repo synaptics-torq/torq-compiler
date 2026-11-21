@@ -63,6 +63,18 @@ getSubview(LData &input, LData &output, LData &weight, LData &biasScale, int chO
 static Operation *lowerDw1dStride1ToHw(
     torq_hl::DepthwiseConv2DOp op, PatternRewriter &rewriter, int chOffset, int chCount
 ) {
+    // Layout of the in/out/weight tensors for processing (NHWC, unlike the 2D kernels)
+    struct In {
+        // OutCols x KernelCols: the input columns read by each output column
+        enum { N, H, OutCols, KernelCols, CVectors, CItems };
+    };
+    struct Out {
+        enum { N, H, W, CVectors, CItems };
+    };
+    struct Weight {
+        enum { CVectors, KernelCols, CItems };
+    };
+
     if (!hasEkLoweringConv(op)) {
         return {};
     }
@@ -77,13 +89,12 @@ static Operation *lowerDw1dStride1ToHw(
     int sbWidth = biasScaleWidth(output.elementType());
     // Get the inner tile size from packed weights: 16 for BF16, 32 for INT8
     int outChVectSize = weight.dim(weight.shape().size() - 1);
-    const int channelDim = 3; // NHWC: channels at last dimension
 
     assert(chOffset % outChVectSize == 0);
 
     // Apply channel subviews
-    input.subviewDim(channelDim, chOffset, chCount);
-    output.subviewDim(channelDim, chOffset, chCount);
+    input.subviewDim(NHWC::C, chOffset, chCount);
+    output.subviewDim(NHWC::C, chOffset, chCount);
     weight.subviewDim(0, chOffset / outChVectSize, div_ceil(chCount, outChVectSize));
     biasScale.subviewDim(0, chOffset * sbWidth, chCount * sbWidth);
 
@@ -93,39 +104,53 @@ static Operation *lowerDw1dStride1ToHw(
     weight.fuse(4);
     weight.reshapeDim(1, {kw, outChVectSize});
 
+    // The padding and the dilation are already in the input and in the weights
+    int outWidth = output.dim(NHWC::W);
+    if (input.dim(NHWC::W) != outWidth + kw - 1) {
+        return {};
+    }
+
+    // Split the input width into [OutCols, KernelCols]: output column ow reads the input columns
+    // ow .. ow + kw - 1. Both dims step by one input column.
+    Stride columnStride = input.shape()[NHWC::W].stride;
+    input.getShape()[In::OutCols].count = outWidth;
+    input.insertDim(In::KernelCols, ShapeItem(kw, columnStride));
+
     Slice slice("DepthwiseConv1dStride1");
 
     // Calculate activation block parameters
     const int32_t actBlockSize = slice.act.width(input.elementType(), weight.elementType(), true);
     const int32_t actBlockCount = div_ceil(outChVectSize, actBlockSize);
 
-    // Reshape tensors to split channels into [Ch_outer, outChVectSize]
-    input.forceReshapeDim(channelDim, {-1, outChVectSize});
-    output.reshapeDim(channelDim, {-1, outChVectSize});
+    // Reshape tensors to split channels into [CVectors, CItems]
+    input.forceReshapeDim(In::CVectors, {-1, outChVectSize});
+    output.reshapeDim(Out::CVectors, {-1, outChVectSize});
     biasScale.reshapeDim(0, {-1, actBlockCount, actBlockSize, sbWidth});
 
-    int chOuterCount = weight.dim(0);
+    int chOuterCount = weight.dim(Weight::CVectors);
 
     // Main processing loop
-    For(auto batch = slice.iterate(input.dim(0))) {
+    For(auto batch = slice.iterate(input.dim(In::N))) {
         For(auto ch_block = slice.iterate(chOuterCount)) {
-            PData pdata;
+            For(auto ow = slice.iterate(outWidth)) {
+                PData pdata;
 
-            // Accumulate across kernel width
-            For(auto kw_pos = slice.iterate(kw)) {
-                WData wdata = slice.wram.load(weight[ch_block][kw_pos]);
-                IData idata = slice.iram.load(input[batch][0][kw_pos][ch_block]);
-                pdata = slice.alu.elementwiseProductAccumulate(idata, wdata);
-            }
+                // Accumulate across kernel width
+                For(auto kw_pos = slice.iterate(kw)) {
+                    WData wdata = slice.wram.load(weight[ch_block][kw_pos]);
+                    IData idata = slice.iram.load(input[batch][0][ow][kw_pos][ch_block]);
+                    pdata = slice.alu.elementwiseProductAccumulate(idata, wdata);
+                }
 
-            // Process through activation in blocks
-            For(auto a = slice.iterate(actBlockCount)) {
-                BData bdata = slice.bram.load(biasScale[ch_block][a]);
-                QData res = slice.act.rescaleClamp(
-                    pdata[a], bdata, op.getShiftFactor(), op.getOutputZp(), op.getOutputMin(),
-                    op.getOutputMax()
-                );
-                slice.append(output[batch][0][0][ch_block], res);
+                // Process through activation in blocks
+                For(auto a = slice.iterate(actBlockCount)) {
+                    BData bdata = slice.bram.load(biasScale[ch_block][a]);
+                    QData res = slice.act.rescaleClamp(
+                        pdata[a], bdata, op.getShiftFactor(), op.getOutputZp(), op.getOutputMin(),
+                        op.getOutputMax()
+                    );
+                    slice.append(output[batch][0][ow][ch_block], res);
+                }
             }
         }
     }

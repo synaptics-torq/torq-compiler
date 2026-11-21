@@ -101,6 +101,9 @@ CASES = {
         (9, 41, 6), ((0, 0), (1, 1)),
         lambda: tf.keras.layers.DepthwiseConv2D((5, 3), strides=2, **_BIAS)
     ),
+    # Kernel wider than 7 on a 1D input: these take the 1D depthwise kernel.
+    "dw_1x31_stride1_valid_1x46x64": _depthwise((1, 46, 64), (1, 31), 1),
+    "dw_1x31_stride1_same_1x46x64": _depthwise((1, 46, 64), (1, 31), 1, "same"),
     "dw_4x4_stride2_valid_12x12x8": _depthwise((12, 12, 8), 4, 2),
     "dw_4x6_stride2_valid_12x12x8": _depthwise((12, 12, 8), (4, 6), 2),
     "dw_6x6_stride2_valid_12x12x8": _depthwise((12, 12, 8), 6, 2),

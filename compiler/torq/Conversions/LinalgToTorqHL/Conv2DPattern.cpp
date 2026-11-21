@@ -639,7 +639,9 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         auto shape = inputType.getShape();
         // Layout: NHWC → height is dim 1,  NCHW → height is dim 2
         const int heightDim = (_channelDim == 3) ? 1 : 2;
-        bool isConv1D = (inputType.getElementType().isBF16()) &&
+        // The 1D depthwise kernel packs bf16 weights by 16 channels and int8 weights by 32.
+        Type inputElementType = inputType.getElementType();
+        bool isConv1D = (inputElementType.isBF16() || inputElementType.isInteger(8)) &&
                         (inputType.getRank() == 4 && shape[heightDim] == 1);
 
         bool isDW1DStride1 = false;

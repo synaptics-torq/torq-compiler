@@ -531,6 +531,18 @@ CASES = {
         weight_range=(-0.4453125, 0.4453125), bias_range=(-0.4375, 0.44140625),
         dilations=[1, 16], group=64, kernel_shape=[1, 5], pads=[0, 0, 0, 0], strides=[1, 1],
     ),
+    # The next two cases have an output width above 1: the 1D depthwise kernel must compute each
+    # output column.
+    "dw1d_k31_s1_valid_w16": partial(
+        _make_conv, [1, 64, 1, 46], [64, 1, 1, 31], [1, 64, 1, 16],
+        weight_range=(-0.4453125, 0.4453125), bias_range=(-0.4375, 0.44140625),
+        dilations=[1, 1], group=64, kernel_shape=[1, 31], pads=[0, 0, 0, 0], strides=[1, 1],
+    ),
+    "dw1d_k5_d8_s1_w4": partial(
+        _make_conv, [1, 64, 1, 36], [64, 1, 1, 5], [1, 64, 1, 4],
+        weight_range=(-0.447265625, 0.44140625), bias_range=(-0.4375, 0.392578125),
+        dilations=[1, 8], group=64, kernel_shape=[1, 5], pads=[0, 0, 0, 0], strides=[1, 1],
+    ),
     "dw_1x4_dilation_1x2_expanded_1x7": partial(
         _make_conv, [1, 64, 1, 10], [64, 1, 1, 4], [1, 64, 1, 4],
         weight_range=(-0.8984375, 0.8984375), bias_range=(-0.2001953125, 0.30078125),
