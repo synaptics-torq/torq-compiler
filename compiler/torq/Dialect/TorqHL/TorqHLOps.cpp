@@ -160,6 +160,38 @@ LogicalResult AvgPool2DOp::verify() {
     return verifySlidingPoolRegions(*this);
 }
 
+LogicalResult ResizeNearestNeighborOp::verify() {
+    auto inputType = getInput().getType();
+    auto outputType = getInit().getType();
+    if (inputType.getRank() != 4 || outputType.getRank() != 4 || !inputType.hasStaticShape() ||
+        !outputType.hasStaticShape()) {
+        return emitOpError("expected static rank-four input and init");
+    }
+    if (inputType.getElementType() != outputType.getElementType()) {
+        return emitOpError("expected matching input and init element types");
+    }
+    if (getOutput() && getOutput().getType() != outputType) {
+        return emitOpError("expected result type to match init type");
+    }
+    int64_t scaleH = getScaleH();
+    int64_t scaleW = getScaleW();
+    if (scaleH <= 0 || scaleW <= 0 || (scaleH == 1 && scaleW == 1)) {
+        return emitOpError("expected positive, non-identity integer resize factors");
+    }
+    if (!torq::matchesResizeShape(
+            inputType.getShape(), outputType.getShape(), scaleH, scaleW, getNhwc(),
+            /*downsample=*/true
+        ) &&
+        !torq::matchesResizeShape(
+            inputType.getShape(), outputType.getShape(), scaleH, scaleW, getNhwc(),
+            /*downsample=*/false
+        )) {
+        return emitOpError("expected integer upsample or downsample shapes for the specified layout"
+        );
+    }
+    return success();
+}
+
 /// Pattern to fuse a load/store op with MemRefCast arguments.
 ///
 /// Example:

@@ -3716,13 +3716,18 @@ struct ResizeNearestNeighborOpConversion : public OpRewritePattern<linalg::Gener
     matchAndRewrite(linalg::GenericOp genericOp, PatternRewriter &rewriter) const override {
 
         auto indexingMaps = genericOp.getIndexingMapsArray();
-        if (indexingMaps.size() != 2) {
+        if (indexingMaps.size() != 2 || genericOp.getNumDpsInputs() != 1 ||
+            genericOp.getNumDpsInits() != 1 || genericOp.getNumResults() != 1 ||
+            genericOp.getNumLoops() != 4 || genericOp.getNumParallelLoops() != 4 ||
+            !indexingMaps[1].isIdentity()) {
             return rewriter.notifyMatchFailure(
-                genericOp, "Expected exactly 2 indexing maps for ResizeNearestNeighborOpConversion"
+                genericOp, "expected a single-input/output copy with four parallel loops and "
+                           "identity output indexing"
             );
         }
         auto inputMap = indexingMaps[0];
-        if (inputMap.getNumResults() != 4) {
+        if (inputMap.getNumResults() != 4 || inputMap.getNumDims() != 4 ||
+            inputMap.getNumSymbols() != 0) {
             return rewriter.notifyMatchFailure(
                 genericOp,
                 "Expected affine map with 4 results for ResizeNearestNeighborOpConversion"
@@ -3731,21 +3736,25 @@ struct ResizeNearestNeighborOpConversion : public OpRewritePattern<linalg::Gener
         // NCHW
         auto dim0 = dyn_cast<AffineDimExpr>(inputMap.getResult(0));
         auto dim1 = dyn_cast<AffineDimExpr>(inputMap.getResult(1));
-        auto dim2 = dyn_cast<AffineBinaryOpExpr>(inputMap.getResult(2));
-        auto dim3 = dyn_cast<AffineBinaryOpExpr>(inputMap.getResult(3));
-        if (!dim0 || !dim1 || !dim2 || !dim3 || dim0.getPosition() != 0 ||
-            dim1.getPosition() != 1) {
+        auto dim2 = inputMap.getResult(2);
+        auto dim3 = inputMap.getResult(3);
+        if (!dim0 || !dim1 || dim0.getPosition() != 0 || dim1.getPosition() != 1) {
             return rewriter.notifyMatchFailure(
                 genericOp, "expected NCHW nearest-neighbor input indexing"
             );
         }
 
-        auto getScale = [](AffineBinaryOpExpr expr, unsigned position) -> std::optional<int64_t> {
-            if (expr.getKind() != AffineExprKind::FloorDiv) {
+        auto getScale = [](AffineExpr expr, unsigned position) -> std::optional<int64_t> {
+            if (auto dim = dyn_cast<AffineDimExpr>(expr)) {
+                return dim.getPosition() == position ? std::optional<int64_t>(1) : std::nullopt;
+            }
+            auto binary = dyn_cast<AffineBinaryOpExpr>(expr);
+            if (!binary || (expr.getKind() != AffineExprKind::FloorDiv &&
+                            expr.getKind() != AffineExprKind::Mul)) {
                 return std::nullopt;
             }
-            auto dim = dyn_cast<AffineDimExpr>(expr.getLHS());
-            auto scale = dyn_cast<AffineConstantExpr>(expr.getRHS());
+            auto dim = dyn_cast<AffineDimExpr>(binary.getLHS());
+            auto scale = dyn_cast<AffineConstantExpr>(binary.getRHS());
             if (!dim || dim.getPosition() != position || !scale || scale.getValue() < 1) {
                 return std::nullopt;
             }
@@ -3755,16 +3764,72 @@ struct ResizeNearestNeighborOpConversion : public OpRewritePattern<linalg::Gener
         std::optional<int64_t> scaleW = getScale(dim3, 3);
         if (!scaleH || !scaleW) {
             return rewriter.notifyMatchFailure(
-                genericOp, "expected h floordiv scale_h and w floordiv scale_w indexing"
+                genericOp, "expected integer nearest-neighbor spatial indexing"
             );
+        }
+
+        bool downsample =
+            dim2.getKind() == AffineExprKind::Mul || dim3.getKind() == AffineExprKind::Mul;
+        if (downsample && (dim2.getKind() == AffineExprKind::FloorDiv ||
+                           dim3.getKind() == AffineExprKind::FloorDiv)) {
+            return rewriter.notifyMatchFailure(genericOp, "mixed resize directions");
+        }
+        if (*scaleH == 1 && *scaleW == 1) {
+            return rewriter.notifyMatchFailure(genericOp, "identity resize");
+        }
+        // The body must contain only a single-value yield.
+        auto yieldOp = dyn_cast<linalg::YieldOp>(genericOp.getBody()->getTerminator());
+        if (!yieldOp || genericOp.getBody()->getOperations().size() != 1 ||
+            yieldOp.getNumOperands() != 1) {
+            return rewriter.notifyMatchFailure(genericOp, "expected a direct input copy");
+        }
+        // Yield the sampled input directly, without modifying its value.
+        if (yieldOp.getOperand(0) != genericOp.getBody()->getArgument(0)) {
+            return rewriter.notifyMatchFailure(genericOp, "expected a direct input copy");
         }
 
         auto resizeType = genericOp.getResult(0).getType();
         Value resizeInput = genericOp.getDpsInputs()[0];
+        auto inputType = dyn_cast<RankedTensorType>(resizeInput.getType());
+        auto outputType = dyn_cast<RankedTensorType>(resizeType);
+        // Shape validation requires ranked tensors.
+        if (!inputType || !outputType) {
+            return rewriter.notifyMatchFailure(genericOp, "expected ranked resize tensors");
+        }
+        // This pattern expects four-dimensional NCHW tensors.
+        if (inputType.getRank() != 4 || outputType.getRank() != 4) {
+            return rewriter.notifyMatchFailure(genericOp, "expected rank-four resize tensors");
+        }
+        // The hardware lowering requires known dimension sizes.
+        if (!inputType.hasStaticShape() || !outputType.hasStaticShape()) {
+            return rewriter.notifyMatchFailure(genericOp, "expected static resize shapes");
+        }
+        // Resize copies values without changing their element type.
+        if (inputType.getElementType() != outputType.getElementType()) {
+            return rewriter.notifyMatchFailure(genericOp, "expected matching resize element types");
+        }
+
+        // Only the spatial dimensions may change.
+        const bool batchMatches = inputType.getDimSize(0) == outputType.getDimSize(0);
+        const bool channelsMatch = inputType.getDimSize(1) == outputType.getDimSize(1);
+        if (!batchMatches || !channelsMatch) {
+            return rewriter.notifyMatchFailure(
+                genericOp, "expected unchanged resize batch and channel dimensions"
+            );
+        }
+
+        // H and W must match the integer sampling factors, including minimal tiled spans.
+        if (!matchesResizeShape(
+                inputType.getShape(), outputType.getShape(), *scaleH, *scaleW,
+                /*nhwc=*/false, downsample
+            )) {
+            return rewriter.notifyMatchFailure(genericOp, "inconsistent resize shapes");
+        }
         Value resizeInit =
             createInitTensor(genericOp, rewriter, mlir::cast<RankedTensorType>(resizeType));
         auto resizeOp = syna::torq_hl::ResizeNearestNeighborOp::create(
-            rewriter, genericOp.getLoc(), resizeType, resizeInit, *scaleH, *scaleW, resizeInput
+            rewriter, genericOp.getLoc(), resizeType, resizeInit, *scaleH, *scaleW, resizeInput,
+            /*nhwc=*/false
         );
 
         rewriter.replaceOp(genericOp, resizeOp.getOutput());

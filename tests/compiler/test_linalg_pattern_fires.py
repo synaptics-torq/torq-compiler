@@ -957,6 +957,121 @@ PATTERN_FIRES_DIR = Path(__file__).parent.parent / "testdata" / "linalg_pattern_
 HARDSIGMOID = Path(__file__).parent.parent / "testdata" / "linalg_ops" / "hardsigmoid-bf16.mlir"
 
 
+def dump_integer_resize_lowering(torq_compiler, tmp_path, text):
+    mlir = tmp_path / "resize.mlir"
+    mlir.write_text(text)
+    proc = subprocess.run([
+        str(torq_compiler.file_path), str(mlir),
+        "--compile-to=input", "--torq-hw=SL2610", "--mlir-disable-threading",
+        "--mlir-print-ir-after-all",
+        "-o", str(tmp_path / "input.mlir"),
+    ], capture_output=True, text=True)
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+    dumps = re.split(r"// -----// IR Dump After TosaToLinalgConversion[^\n]*", proc.stderr)
+    assert len(dumps) == 2, f"resize lowering did not run:\n{proc.stderr}"
+    return dumps[1].split("// -----// IR Dump ", 1)[0]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case", [
+    "resize-downsample-2x2-i8.mlir",
+    "resize-downsample-2x3-i16.mlir",
+])
+def test_integer_resize_fires(torq_compiler, tmp_path, case):
+    text = (PATTERN_FIRES_DIR.parent / "tosa_ops" / case).read_text()
+    linalg = dump_integer_resize_lowering(torq_compiler, tmp_path, text)
+    assert "tosa.resize" not in linalg, linalg
+    assert "linalg.generic" in linalg, linalg
+    out = run_optimize_pass_standalone(torq_compiler, tmp_path, linalg, LINALG_TO_TORQHL)
+    assert count_ops(out, "torq_hl.ResizeNearestNeighbor") == 1, out
+    assert count_ops(out, "linalg.generic") == 0, out
+
+
+@pytest.mark.ci
+def test_integer_downsample_rejects_shifted_offset(torq_compiler, tmp_path):
+    text = (PATTERN_FIRES_DIR.parent / "tosa_ops" / "resize-downsample-2x2-i8.mlir").read_text()
+    text = text.replace("dense<0>", "dense<1>").replace("dense<-2>", "dense<-1>")
+    out = dump_integer_resize_lowering(torq_compiler, tmp_path, text)
+    assert "tosa.resize" in out and "linalg.generic" not in out, out
+
+
+# Upsample with scale [4, 2] per axis: (input, output, offset, border, floor indexing applies).
+# Offset 0 is the TFLite converter's half_pixel_centers=false form, kept to match TFLite; -1 is
+# the half-pixel form, where TOSA's rounding gives the floor row; offset 1 rounds up and the
+# align_corners resize (5 -> 9) rounds, so both must keep the tosa.resize.
+@pytest.mark.ci
+@pytest.mark.parametrize("size_in, size_out, offset, border, floor_indexing", [
+    (8, 16, 0, 2, True),
+    (8, 16, -1, 1, True),
+    (8, 16, 1, 3, False),
+    (5, 9, 0, 0, False),
+])
+def test_integer_upsample_offset(
+        torq_compiler, tmp_path, size_in, size_out, offset, border, floor_indexing):
+    input_type = f"tensor<1x{size_in}x{size_in}x8xi8>"
+    output_type = f"tensor<1x{size_out}x{size_out}x8xi8>"
+    text = f"""module {{
+  func.func @main(%input: {input_type}) -> {output_type} {{
+    %scale = tosa.const_shape values(dense<[4, 2, 4, 2]> : tensor<4xindex>) : () -> !tosa.shape<4>
+    %offset = tosa.const_shape values(dense<{offset}> : tensor<2xindex>) : () -> !tosa.shape<2>
+    %border = tosa.const_shape values(dense<{border}> : tensor<2xindex>) : () -> !tosa.shape<2>
+    %result = tosa.resize %input, %scale, %offset, %border mode<NEAREST_NEIGHBOR> : ({input_type}, !tosa.shape<4>, !tosa.shape<2>, !tosa.shape<2>) -> {output_type}
+    return %result : {output_type}
+  }}
+}}
+"""
+    out = dump_integer_resize_lowering(torq_compiler, tmp_path, text)
+    if floor_indexing:
+        assert "tosa.resize" not in out and "floordiv 2" in out, out
+    else:
+        assert "tosa.resize" in out and "floordiv" not in out, out
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("nhwc", [False, True])
+@pytest.mark.parametrize("input_shape, output_shape, scale_h, scale_w, valid", [
+    ("1x3x8x24", "1x3x4x8", 2, 3, True),
+    ("1x8x24x3", "1x4x8x3", 2, 3, True),
+    ("1x3x11x11", "1x3x5x5", 2, 2, True),
+    ("1x3x8x8", "1x3x5x5", 2, 2, False),
+    ("1x3x7x22", "1x3x4x8", 2, 3, True),
+    ("1x7x22x3", "1x4x8x3", 2, 3, True),
+    ("1x3x7x22", "1x3x5x8", 2, 3, False),
+    ("1x7x22x3", "1x5x8x3", 2, 3, False),
+    ("1x3x8x24", "1x3x4x9", 2, 3, False),
+    ("1x3x8x24", "1x4x4x8", 2, 3, False),
+    ("1x3x8x24", "2x3x4x8", 2, 3, False),
+    ("1x3x8x24", "1x3x4x72", 2, 3, False),
+    ("1x3x8x24", "1x3x8x24", 1, 1, False),
+    ("1x3x8x24", "1x3x4x8", 0, 3, False),
+    ("1x3x8", "1x3x4", 2, 1, False),
+])
+def test_integer_resize_verifier(
+    torq_compiler, tmp_path, input_shape, output_shape, scale_h, scale_w, valid, nhwc):
+    if valid:
+        valid = nhwc == (input_shape in {"1x8x24x3", "1x7x22x3"})
+    input_type = f"tensor<{input_shape}xi8>"
+    output_type = f"tensor<{output_shape}xi8>"
+    module = f"""
+module {{
+  func.func @main(%input: {input_type}, %init: {output_type}) -> {output_type} {{
+    %out = "torq_hl.ResizeNearestNeighbor"(%init, %input) {{
+    scale_h = {scale_h} : i64, scale_w = {scale_w} : i64, nhwc = {str(nhwc).lower()}
+    }} : ({output_type}, {input_type}) -> {output_type}
+    return %out : {output_type}
+  }}
+}}
+"""
+    mlir = tmp_path / "resize.mlir"
+    mlir.write_text(module)
+    proc = subprocess.run(
+        [str(Path(torq_compiler.file_path).parent / "iree-opt"), str(mlir)],
+        capture_output=True, text=True)
+    assert (proc.returncode == 0) == valid, proc.stderr
+    if not valid:
+        assert "'torq_hl.ResizeNearestNeighbor' op" in proc.stderr, proc.stderr
+
+
 def count_ops(ir_text, op):
     # torq_hl ops print in generic form ("torq_hl.mul"); linalg.generic in
     # pretty form.

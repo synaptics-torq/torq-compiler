@@ -1,9 +1,62 @@
 import re
 import subprocess
 
+import numpy as np
 import pytest
 
 from torq.testing.iree import MODELS_DIR
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("input_size, dtype, scale_w, output_width", [
+    (512, "i8", 2, 256),
+    (511, "i16", 3, 255),
+])
+def test_large_integer_downsample_is_tiled(
+    input_size, dtype, scale_w, output_width, torq_compiler, torq_runtime, tmp_path
+):
+    input_width = output_width * scale_w - (input_size % 2) * (scale_w - 1)
+    module = f"""module {{
+    func.func @main(%input: tensor<1x8x{input_size}x{input_width}x{dtype}>) -> tensor<1x8x256x{output_width}x{dtype}> {{
+        %init = tensor.empty() : tensor<1x8x256x{output_width}x{dtype}>
+        %result = linalg.generic {{
+            indexing_maps = [
+                affine_map<(n, c, h, w) -> (n, c, h * 2, w * {scale_w})>,
+                affine_map<(n, c, h, w) -> (n, c, h, w)>],
+            iterator_types = ["parallel", "parallel", "parallel", "parallel"]
+        }} ins(%input : tensor<1x8x{input_size}x{input_width}x{dtype}>) outs(%init : tensor<1x8x256x{output_width}x{dtype}>) {{
+        ^bb0(%in: {dtype}, %out: {dtype}):
+            linalg.yield %in : {dtype}
+        }} -> tensor<1x8x256x{output_width}x{dtype}>
+        return %result : tensor<1x8x256x{output_width}x{dtype}>
+    }}
+}}"""
+    source = tmp_path / "downsample.mlir"
+    source.write_text(module)
+    proc = subprocess.run([
+        str(torq_compiler.file_path), str(source), "-o", str(tmp_path / "model.vmfb"),
+        "--torq-hw=SL2610", "--torq-target-host-triple=native",
+        "--torq-disable-host", "--torq-disable-css", "--mlir-disable-threading",
+        "--mlir-print-ir-after=torq-tile-and-fuse",
+    ], capture_output=True, text=True)
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+    assert re.search(r"scf\.(for|forall)\b", proc.stderr), proc.stderr
+
+    numpy_dtype = np.int8 if dtype == "i8" else np.int16
+    limits = np.iinfo(numpy_dtype)
+    input_data = np.random.default_rng(0).integers(
+        limits.min, limits.max + 1, size=(1, 8, input_size, input_width), dtype=numpy_dtype)
+    input_path = tmp_path / "input.npy"
+    output_path = tmp_path / "output.npy"
+    np.save(input_path, input_data)
+    proc = subprocess.run([
+        str(torq_runtime.file_path), f"--module={tmp_path / 'model.vmfb'}",
+        "--function=main", "--torq_hw_type=sim",
+        f"--input=@{input_path}", f"--output=@{output_path}",
+    ], capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"execution failed:\n{proc.stderr}"
+    np.testing.assert_array_equal(np.load(output_path), input_data[:, :, ::2, ::scale_w])
+
 
 # The tile-fit probe is stricter than the real pipeline, so it can answer "no
 # tile fits" for a block the real pipeline places fine. Reaching that answer

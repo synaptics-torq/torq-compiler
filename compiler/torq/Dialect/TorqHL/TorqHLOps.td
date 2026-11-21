@@ -1230,8 +1230,10 @@ def TorqHL_ResizeNearestNeighborOp: TorqHL_LayerOp<"ResizeNearestNeighbor"> {
   let arguments = !con(commonArgs, (ins
     I64Attr:$scale_h,
     I64Attr:$scale_w,
-    TensorOrMemref: $input
+    TensorOrMemref: $input,
+    DefaultValuedAttr<BoolAttr, "false">:$nhwc
   ));
+  let hasVerifier = 1;
 }
 
 def TorqHL_InterleavedInsertOp: TorqHL_LayerOp<"interleaved_insert"> {

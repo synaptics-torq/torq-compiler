@@ -13,8 +13,11 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
+
+#include <optional>
 
 #ifndef TORQ_EXPERIMENTAL_LINALG_CONV_TILING
 // If != 0 enable experimental linalg conv tiling (1: per channel tiling, 2: y-axis tiling)
@@ -50,6 +53,38 @@ template <typename IntegerT> IntegerT doubleToInt(double value) {
 
 std::pair<bool, LogicalResult>
 setTargetExecutorIfForced(Operation *op, PatternRewriter &rewriter, std::string opName);
+
+/// True if the rank-4 shapes describe integer sampling with unchanged batch
+/// and channels. A downsample is valid when its last sampled input coordinate
+/// is in bounds. Upsample output sizes are exactly input * scale. `nhwc`
+/// selects the channel axis.
+inline bool matchesResizeShape(
+    llvm::ArrayRef<int64_t> input, llvm::ArrayRef<int64_t> output, int64_t scaleH, int64_t scaleW,
+    bool nhwc, bool downsample
+) {
+    if (input.size() != 4 || output.size() != 4 || scaleH <= 0 || scaleW <= 0) {
+        return false;
+    }
+    int channelDim = nhwc ? 3 : 1;
+    int heightDim = nhwc ? 1 : 2;
+    int widthDim = nhwc ? 2 : 3;
+    if (input[0] != output[0] || input[channelDim] != output[channelDim]) {
+        return false;
+    }
+    int64_t largerH = downsample ? input[heightDim] : output[heightDim];
+    int64_t smallerH = downsample ? output[heightDim] : input[heightDim];
+    int64_t largerW = downsample ? input[widthDim] : output[widthDim];
+    int64_t smallerW = downsample ? output[widthDim] : input[widthDim];
+    if (downsample) {
+        bool heightInBounds =
+            smallerH == 0 || (largerH > 0 && smallerH - 1 <= (largerH - 1) / scaleH);
+        bool widthInBounds =
+            smallerW == 0 || (largerW > 0 && smallerW - 1 <= (largerW - 1) / scaleW);
+        return heightInBounds && widthInBounds;
+    }
+    return largerH % scaleH == 0 && largerH / scaleH == smallerH && largerW % scaleW == 0 &&
+           largerW / scaleW == smallerW;
+}
 
 } // namespace torq
 
