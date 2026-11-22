@@ -246,13 +246,15 @@ def _wait_for_guest(process, device, log, deadline):
         attempt += 1
         print(f"Trying to connect to {device} (attempt {attempt})...", file=sys.stderr, flush=True)
         adb("connect", device, timeout=15)
-        state = adb("-s", device, "get-state", timeout=10)
+        # short waits: the boards boot in parallel, and each second a ready board waits for its
+        # next attempt delays the tests (attempts were 20 s apart, with a 10 s wait and 10 s timeout)
+        state = adb("-s", device, "get-state", timeout=5)
         if state.returncode == 0 and state.stdout.strip() == "device":
             if adb("-s", device, "shell", "true", timeout=30).returncode == 0:
                 print(f"Emulated board ready at {device}; QEMU and guest serial logs: {log}", file=sys.stderr, flush=True)
                 return
         adb("disconnect", device, timeout=10)
-        time.sleep(max(0, min(10, deadline - time.monotonic())))
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
     else:
         reason = "Timed out waiting for ADB"
 

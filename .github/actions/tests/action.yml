@@ -121,9 +121,48 @@ inputs:
     required: false
     default: "false"
 
+  wheels_stores:
+    description: >-
+      S3 prefixes, separated by spaces, where the build job copied the torq wheels of a run, under
+      <prefix>/<run id>/ (see build-torq.yml), tried in order. The wheels are downloaded from the
+      GitHub artifacts when none has them (or the AWS CLI is missing).
+    required: false
+    default: ''
+
 runs:
   using: "composite"
   steps:
+
+    - name: Start emulated Astra SL boards
+      if: ${{ inputs.start_emulators == 'true' }}
+      shell: bash
+      env:
+        AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
+        EMULATOR_COUNT: ${{ inputs.emulator_count }}
+        PYTHONPATH: ${{ github.workspace }}/python
+      run: |
+        # in the background, while the next steps download and install the wheels: "Wait for the
+        # emulated Astra SL boards" waits for them and gives their ADB devices to the bench
+        rm -f "$RUNNER_TEMP"/emulators.*
+        (
+          nohup bash -eo pipefail -c '
+            if [[ -n "$AWS_FPGA_CHIP" ]]; then
+              {
+                time_scale=$(python3 -m torq.testing.aws_fpga get-timescale --chip-name "$AWS_FPGA_CHIP")
+                fpga-clear-local-image -S 0
+                python3 -m torq.testing.aws_fpga load --chip-name "$AWS_FPGA_CHIP"
+                echo "Starting FPGA-backed emulators with time scale $time_scale"
+              } >&2
+              touch "$RUNNER_TEMP/emulators.fpga-loaded"
+              export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
+            fi
+            # its output (adb_devices=...) is the step output of "Wait for the emulated Astra SL boards"
+            timeout 15m python3 -m torq.lab emulator start \
+                --num-instances "$EMULATOR_COUNT" \
+                --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build
+          ' > "$RUNNER_TEMP/emulators.out" 2> "$RUNNER_TEMP/emulators.err" < /dev/null
+          echo $? > "$RUNNER_TEMP/emulators.rc"
+        ) &
 
     - name: Generate GitHub token
       id: generate_token
@@ -171,9 +210,31 @@ runs:
 
         python -m pip install -r "$REQ_FILE"
 
+    - name: Download the wheels from S3
+      id: wheels_s3
+      if: ${{ inputs.release_run_id != 'none' && inputs.wheels_stores != '' }}
+      shell: bash
+      env:
+        WHEELS_STORES: ${{ inputs.wheels_stores }}
+        RUN_ID: ${{ inputs.release_run_id }}
+      run: |
+        # the same wheels as the GitHub artifacts below, in the AWS region of the runners: faster
+        command -v aws > /dev/null || { echo "No AWS CLI: the wheels come from the GitHub artifacts"; exit 0; }
+        for store in $WHEELS_STORES; do
+          rm -rf wheels
+          if aws s3 cp --recursive --only-show-errors "$store/$RUN_ID/" wheels/ &&
+             ls wheels/torq_compiler-*.whl wheels/torq_runtime-*.whl wheels/torq_turbine-*.whl > /dev/null 2>&1; then
+            echo "Wheels from $store/$RUN_ID:"; ls -l wheels
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        rm -rf wheels
+        echo "The wheels of run $RUN_ID aren't in $WHEELS_STORES: they come from the GitHub artifacts"
+
     - name: Download the host compiler wheel
       uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' }}
+      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
       with:
         run-id: ${{ inputs.release_run_id }}
         name: host-compiler-wheel
@@ -182,7 +243,7 @@ runs:
 
     - name: Download the host runtime wheel
       uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' }}
+      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
       with:
         run-id: ${{ inputs.release_run_id }}
         name: host-runtime-wheel
@@ -191,7 +252,7 @@ runs:
 
     - name: Download the host turbine wheel
       uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' }}
+      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
       with:
         run-id: ${{ inputs.release_run_id }}
         name: host-turbine-wheel
@@ -213,7 +274,15 @@ runs:
 
     - name: Setup python virtualenv with release files
       shell: bash
+      env:
+        WAIT_FPGA_LOAD: ${{ inputs.start_emulators == 'true' && inputs.aws_fpga_chip != '' && 'true' || '' }}
       run: |
+        # the FPGA image is loaded at the start of the action (see "Start emulated Astra SL boards")
+        # with torq.testing, which imports the installed packages: wait before changing them
+        if [[ -n "$WAIT_FPGA_LOAD" ]]; then
+          while [[ ! -f "$RUNNER_TEMP/emulators.fpga-loaded" && ! -f "$RUNNER_TEMP/emulators.rc" ]]; do sleep 1; done
+        fi
+
         pip install wheels/*
 
         # we add the python directories from the checkout because they are not fully
@@ -237,26 +306,18 @@ runs:
         mkdir -p release
         tar -C release -xzf astra-release.tar.gz
 
-    - name: Start emulated Astra SL boards
+    - name: Wait for the emulated Astra SL boards
       id: start_emulators
       if: ${{ inputs.start_emulators == 'true' }}
       shell: bash
-      env:
-        AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
-        EMULATOR_COUNT: ${{ inputs.emulator_count }}
-        PYTHONPATH: ${{ github.workspace }}/python
       run: |
-        if [[ -n "$AWS_FPGA_CHIP" ]]; then
-          time_scale=$(python3 -m torq.testing.aws_fpga get-timescale --chip-name "$AWS_FPGA_CHIP")
-          fpga-clear-local-image -S 0
-          python3 -m torq.testing.aws_fpga load --chip-name "$AWS_FPGA_CHIP"
-          echo "Starting FPGA-backed emulators with time scale $time_scale"
-          export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
-        fi
-        output=$(timeout 15m python3 -m torq.lab emulator start \
-            --num-instances "$EMULATOR_COUNT" \
-            --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build)
-        printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
+        # started in the background at the beginning of the action (see "Start emulated Astra SL
+        # boards")
+        while [[ ! -f "$RUNNER_TEMP/emulators.rc" ]]; do sleep 1; done
+        cat "$RUNNER_TEMP/emulators.err" >&2
+        rc=$(cat "$RUNNER_TEMP/emulators.rc")
+        [[ "$rc" == 0 ]] || { echo "Starting the emulated boards failed ($rc)" >&2; exit "$rc"; }
+        cat "$RUNNER_TEMP/emulators.out" >> "$GITHUB_OUTPUT"
 
     - name: Setup bench
       if: ${{ inputs.use_bench == 'true' }}

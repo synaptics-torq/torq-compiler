@@ -99,6 +99,8 @@ jobs:
           TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && format('s3://{0}/torq-test-cache', vars.ARTIFACT_BUCKET) || '' }}
           TORQ_REMOTE_CACHE_WRITE: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && format('s3://{0}/torq-test-cache', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET) || '' }}
         with:
+          # where the build job copied the wheels (see build-torq.yml)
+          wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}
           app_id: ${{ vars.CI_APP_ID }}
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}

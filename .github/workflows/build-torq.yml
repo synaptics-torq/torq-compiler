@@ -302,6 +302,20 @@ jobs:
           path: /workspace/code/dist/torq_turbine-*.whl
           retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
 
+      # the test jobs download the wheels from S3, in the AWS region of the runners, faster than the
+      # GitHub artifacts above (87 MB of compiler wheel took them 37 to 45 s); they fall back to the
+      # artifacts (wheels_stores of .github/actions/tests). Pushes to main write to ARTIFACT_BUCKET,
+      # the others to WIP_ARTIFACT_BUCKET; both expire their objects after 7 days
+      - name: Copy the wheels to S3
+        continue-on-error: true
+        working-directory: /workspace/code/dist
+        env:
+          WHEELS_URL: s3://${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET }}/ci-wheels/${{ github.run_id }}
+        run: |
+          for wheel in torq_runtime-*.whl torq_compiler-*.whl torq_turbine-*.whl; do
+            aws s3 cp --only-show-errors "$wheel" "$WHEELS_URL/$wheel"
+          done
+
       - name: Upload mpact simulation library
         uses: actions/upload-artifact@v7
         with:
