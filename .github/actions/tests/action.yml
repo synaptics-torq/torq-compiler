@@ -134,10 +134,11 @@ runs:
   steps:
 
     - name: Start emulated Astra SL boards
-      if: ${{ inputs.start_emulators == 'true' }}
+      # the FPGA-backed boards start in "Wait for the emulated Astra SL boards", after the wheels:
+      # loading the FPGA image in the background never ended on the FPGA runner
+      if: ${{ inputs.start_emulators == 'true' && inputs.aws_fpga_chip == '' }}
       shell: bash
       env:
-        AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
         EMULATOR_COUNT: ${{ inputs.emulator_count }}
         PYTHONPATH: ${{ github.workspace }}/python
       run: |
@@ -146,16 +147,6 @@ runs:
         rm -f "$RUNNER_TEMP"/emulators.*
         (
           nohup bash -eo pipefail -c '
-            if [[ -n "$AWS_FPGA_CHIP" ]]; then
-              {
-                time_scale=$(python3 -m torq.testing.aws_fpga get-timescale --chip-name "$AWS_FPGA_CHIP")
-                fpga-clear-local-image -S 0
-                python3 -m torq.testing.aws_fpga load --chip-name "$AWS_FPGA_CHIP"
-                echo "Starting FPGA-backed emulators with time scale $time_scale"
-              } >&2
-              touch "$RUNNER_TEMP/emulators.fpga-loaded"
-              export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
-            fi
             # its output (adb_devices=...) is the step output of "Wait for the emulated Astra SL boards"
             timeout 15m python3 -m torq.lab emulator start \
                 --num-instances "$EMULATOR_COUNT" \
@@ -274,15 +265,7 @@ runs:
 
     - name: Setup python virtualenv with release files
       shell: bash
-      env:
-        WAIT_FPGA_LOAD: ${{ inputs.start_emulators == 'true' && inputs.aws_fpga_chip != '' && 'true' || '' }}
       run: |
-        # the FPGA image is loaded at the start of the action (see "Start emulated Astra SL boards")
-        # with torq.testing, which imports the installed packages: wait before changing them
-        if [[ -n "$WAIT_FPGA_LOAD" ]]; then
-          while [[ ! -f "$RUNNER_TEMP/emulators.fpga-loaded" && ! -f "$RUNNER_TEMP/emulators.rc" ]]; do sleep 1; done
-        fi
-
         pip install wheels/*
 
         # we add the python directories from the checkout because they are not fully
@@ -310,11 +293,28 @@ runs:
       id: start_emulators
       if: ${{ inputs.start_emulators == 'true' }}
       shell: bash
+      env:
+        AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
+        EMULATOR_COUNT: ${{ inputs.emulator_count }}
+        PYTHONPATH: ${{ github.workspace }}/python
       run: |
+        if [[ -n "$AWS_FPGA_CHIP" ]]; then
+          time_scale=$(python3 -m torq.testing.aws_fpga get-timescale --chip-name "$AWS_FPGA_CHIP")
+          fpga-clear-local-image -S 0
+          python3 -m torq.testing.aws_fpga load --chip-name "$AWS_FPGA_CHIP"
+          echo "Starting FPGA-backed emulators with time scale $time_scale"
+          export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
+          output=$(timeout 15m python3 -m torq.lab emulator start \
+              --num-instances "$EMULATOR_COUNT" \
+              --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build)
+          printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         # started in the background at the beginning of the action (see "Start emulated Astra SL
-        # boards")
-        while [[ ! -f "$RUNNER_TEMP/emulators.rc" ]]; do sleep 1; done
-        cat "$RUNNER_TEMP/emulators.err" >&2
+        # boards"), with a 15 min timeout: a start that writes no exit code is reported, not waited for
+        for _ in $(seq 960); do [[ -f "$RUNNER_TEMP/emulators.rc" ]] && break; sleep 1; done
+        cat "$RUNNER_TEMP/emulators.err" >&2 || true
+        [[ -f "$RUNNER_TEMP/emulators.rc" ]] || { echo "The emulated boards didn't start in 16 min" >&2; exit 1; }
         rc=$(cat "$RUNNER_TEMP/emulators.rc")
         [[ "$rc" == 0 ]] || { echo "Starting the emulated boards failed ($rc)" >&2; exit "$rc"; }
         cat "$RUNNER_TEMP/emulators.out" >> "$GITHUB_OUTPUT"
