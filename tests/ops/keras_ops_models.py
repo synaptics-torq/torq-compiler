@@ -24,9 +24,11 @@ keras_ops-not-fpga-ci.txt get the not_fpga_ci marker: the FPGA CI job doesn't ru
 import hashlib
 import importlib.util
 from functools import cache
+from pathlib import Path
 
 import pytest
 
+from torq.testing import keras_builder
 from torq.testing.cases import Case
 from torq.testing.iree import TOPDIR
 from torq.testing.versioned_fixtures import (
@@ -45,12 +47,15 @@ _CONFIG_KEYS = {"quantize", "compiler_options", "comparison", *_QUANTIZATIONS}
 
 @cache
 def _family_modules():
+    # the family modules build their models with keras_builder: its code is part of each family's
+    # src_hash (the code salt of the fixtures here doesn't follow the modules loaded below)
+    builder = Path(keras_builder.__file__).read_bytes()
     modules = {}
     for path in sorted(KERAS_OPS_DIR.glob("*.py")):
         spec = importlib.util.spec_from_file_location(f"keras_ops_{path.stem}", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.src_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        module.src_hash = hashlib.sha256(path.read_bytes() + builder).hexdigest()[:16]
         modules[path.stem] = module
     return modules
 
