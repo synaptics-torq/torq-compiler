@@ -60,14 +60,20 @@ from torq.testing.performance import (
 )
 
 from .utils import get_chip_config
+from .tools import (  # noqa: F401  (TOPDIR and BUILD_DIR are imported from here too)
+    BUILD_DIR,
+    TOPDIR,
+    CommandFailedError,
+    CommandTimeoutError,
+    _collect_stuck_process_diagnostics,
+    _find_iree_tool,
+    _kill_group,
+    _run_with_group_kill,
+)
 
 logger = logging.getLogger("torq.testing.iree")
 
-TOPDIR = Path(__file__).parent.parent.parent.parent
-
-
 MODELS_DIR = TOPDIR / 'tests/testdata/'
-BUILD_DIR = Path(os.environ.get('IREE_BUILD_DIR', str(TOPDIR.parent / 'iree-build')))
 SOC_BUILD_DIR = Path(os.environ.get('IREE_SOC_BUILD_DIR', str(TOPDIR.parent / 'iree-build-soc')))
 
 
@@ -245,177 +251,6 @@ def chip_config(request):
     return config
 
 
-class CommandFailedError(subprocess.CalledProcessError):
-    """CalledProcessError whose str() appends the captured output tail, so the
-    failure's own message is visible in the pytest traceback under any
-    --show-capture setting (plain prints can be hidden by --show-capture=no)."""
-
-    def __str__(self):
-        msg = super().__str__()
-        if self.output:
-            text = self.output if isinstance(self.output, str) else self.output.decode("utf-8", errors="replace")
-            msg += "\n----- last lines of command output -----\n" + text
-        return msg
-
-
-class CommandTimeoutError(subprocess.TimeoutExpired):
-    """TimeoutExpired whose str() appends the captured output tail and the
-    stuck process's state dump."""
-
-    def __str__(self):
-        msg = super().__str__()
-        if self.output:
-            text = self.output if isinstance(self.output, str) else self.output.decode("utf-8", errors="replace")
-            msg += "\n----- last lines of command output -----\n" + text
-        if self.stderr:
-            text = self.stderr if isinstance(self.stderr, str) else self.stderr.decode("utf-8", errors="replace")
-            msg += "\n----- stuck process state -----\n" + text
-        return msg
-
-
-def _collect_stuck_process_diagnostics(proc):
-    """Best-effort state dump of a timed-out process and its children, returned
-    as text (pure /proc reads: ptrace/gdb is blocked by yama scope for
-    non-ancestors)."""
-
-    import glob
-
-    lines = []
-
-    def dump_status(pid):
-        try:
-            with open(f"/proc/{pid}/cmdline") as f:
-                lines.append(f"pid {pid}: {f.read().replace(chr(0), ' ').strip()}")
-            with open(f"/proc/{pid}/status") as f:
-                lines.extend("  " + l.strip() for l in f if l.startswith(("State:", "Threads:", "VmRSS:")))
-            for task in glob.glob(f"/proc/{pid}/task/*"):
-                tid = task.rsplit("/", 1)[1]
-                state, wchan = "?", "?"
-                try:
-                    with open(f"{task}/stat") as f:
-                        state = f.read().rsplit(")", 1)[1].split()[0]
-                except Exception:
-                    pass
-                try:
-                    with open(f"{task}/wchan") as f:
-                        wchan = f.read().strip()
-                except Exception:
-                    pass
-                lines.append(f"  tid {tid}: state={state} wchan={wchan}")
-        except Exception:
-            pass
-
-    pids = {proc.pid}
-    try:
-        for stat_path in glob.glob("/proc/[0-9]*/stat"):
-            with open(stat_path) as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-            if int(fields[1]) == proc.pid:  # ppid -> direct children
-                pids.add(int(stat_path.split("/")[2]))
-    except Exception:
-        pass
-    for pid in sorted(pids):
-        dump_status(pid)
-    return "\n".join(lines)
-
-
-def _kill_group(proc, reap_timeout=10):
-    """SIGKILL proc's process group and reap proc. A process stuck in the kernel
-    (e.g. in the NPU driver) dies only when it leaves it: don't block on it,
-    subprocess reaps it later."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=reap_timeout)
-    except subprocess.TimeoutExpired:
-        pass
-
-
-def _run_with_group_kill(*popenargs, timeout=None, error_tail_lines=None, **kwargs):
-    """Like subprocess.check_call, but kills the process group on timeout or interrupt so
-    helpers spawned by the tool (e.g. the qemu CSS simulator) do not outlive it.
-
-    With error_tail_lines, the command's stdout/stderr is captured to a temp
-    file; on timeout or non-zero exit the raised exception's message includes
-    the last lines (and, on timeout, the stuck process's state), so a CI
-    failure shows its own cause in the traceback under any capture setting."""
-
-    import tempfile
-
-    output_file = None
-    if error_tail_lines is not None:
-        output_file = tempfile.NamedTemporaryFile(mode="w+b", prefix="torq-cmd-", delete=False)
-        kwargs["stdout"] = output_file
-        kwargs["stderr"] = subprocess.STDOUT
-
-    proc = None
-    # Set once the process group is gone; any other exit (Ctrl+C, SIGTERM,
-    # pytest-timeout, ...) kills the group in the finally block.
-    done = False
-    try:
-        proc = subprocess.Popen(*popenargs, start_new_session=True, **kwargs)
-        # The tool runs in its own session, so it never gets the SIGINT:
-        # don't let Popen.wait() wait 0.25 s for it to exit on Ctrl+C.
-        proc._sigint_wait_secs = 0
-        failure = None
-        try:
-            retcode = proc.wait(timeout=timeout)
-            done = True
-            if retcode:
-                failure = CommandFailedError(retcode, popenargs[0])
-        except subprocess.TimeoutExpired:
-            diagnostics = _collect_stuck_process_diagnostics(proc)
-            _kill_group(proc)
-            done = True
-            failure = CommandTimeoutError(popenargs[0], timeout, stderr=diagnostics)
-
-        if failure is not None and output_file is not None:
-            try:
-                output_file.flush()
-                with open(output_file.name, "rb") as f:
-                    lines = f.read().decode("utf-8", errors="replace").splitlines()
-                failure.output = "\n".join(lines[-error_tail_lines:])
-            except Exception:
-                pass
-        if failure is not None:
-            raise failure
-    finally:
-        if proc is not None and not done:
-            _kill_group(proc)
-        if output_file is not None:
-            output_file.close()
-            try:
-                os.unlink(output_file.name)
-            except OSError:
-                pass
-
-
-def _find_iree_tool(env_var, tool_name):
-    """Find IREE tool binary, checking environment variable first, then BUILD_DIR fallback."""
-
-    # Check environment variable first
-    env_path = os.getenv(env_var)
-    if env_path:
-        return env_path
-    
-    # Fall back to BUILD_DIR based path
-    fallback_paths = [BUILD_DIR / 'third_party/iree/tools' / tool_name,
-                      BUILD_DIR / 'runtime/tools' / tool_name,
-                      BUILD_DIR / 'compiler/tools' / tool_name]
-    for path in fallback_paths:
-        if path.exists():
-            return str(path)
-
-    # Check if tool is in the path
-    tool_path = shutil.which(tool_name)
-    if tool_path:
-        return tool_path
-
-    raise FileNotFoundError(f"Could not find {tool_name}.")
-
-
 # libraries of the system are left out of the binary versions, like the Python version
 _SYSTEM_LIBRARY_DIRS = ('/lib/', '/lib64/', '/usr/lib/', '/usr/lib64/', '/System/')
 
@@ -570,18 +405,6 @@ def torq_compiler(request):
 
     return VersionedFile(file_path, version)
 
-
-# this fixture is assumed to always have the same version so we don't need
-# to rebuild dependent fixtures when the compiler mtime or its path changes
-@versioned_unhashable_object_fixture
-def llvmcpu_compiler():
-    """
-    This fixture returns the path to the compiler binary.
-
-    It is not invalidated when the compiler binary mtime changes.
-    """
-
-    return _find_iree_tool('IREE_COMPILE', 'iree-compile')
 
 # this fixture is used to have a None value that is versioned
 @versioned_unhashable_object_fixture
@@ -793,11 +616,6 @@ def extra_torq_compile_option(request, case_config):
     return request.getfixturevalue(case_config.get("extra_torq_compile_option", "empty_list_fixture"))
 
 
-@versioned_unhashable_object_fixture
-def torq_compiler_options(request, base_torq_compiler_options, extra_torq_compile_option):    
-    return base_torq_compiler_options + extra_torq_compile_option
-
-
 @versioned_hashable_object_fixture
 def torq_compiler_timeout(request, case_config):
     return int(case_config.get("torq_compiler_timeout", request.config.getoption("--torq-compiler-timeout")))
@@ -818,77 +636,6 @@ def enable_affinities_dump(request):
     return request.config.getoption("--torq-dump-affinities", False)
 
 
-def compute_uninitialized_segments_size(dump_data):
-
-    # uninitialized segments may overlap, we need to compute the union of 
-    # their areas to get the total size they occupy in memory
-    segments = []
-
-    for dispatch in dump_data['dispatches']:
-        for segment in dispatch['segments']:
-            if not segment['initialized']:
-                segments.append((segment['address'], segment['size']))                
-
-    # sorted by start address 
-    sorted_areas = sorted(segments, key=lambda x: x[0])
-
-    # merge the intervals that are overlapping or contiguous
-    merged_areas = []
-    current_start, current_end = None, None
-    for start, size in sorted_areas:
-        end = start + size
-        if current_start is None:
-            current_start, current_end = start, end
-        elif start > current_end:
-            merged_areas.append((current_start, current_end))
-            current_start, current_end = start, end
-        else:
-            current_end = max(current_end, end)
-
-    if current_start is not None:
-        merged_areas.append((current_start, current_end))
-
-    total_size = 0        
-
-    # return the sum of the merged intervals
-    for start, end in merged_areas:
-        total_size += end - start
-
-    return total_size
-
-
-def compute_initialized_segments_size(dump_data):
-    total_size = 0
-
-    for dispatch in dump_data['dispatches']:
-        for segment in dispatch['segments']:
-            if segment['initialized']:
-                total_size += segment['size']
-
-    return total_size
-
-
-def compute_model_stats(model_file, versioned_dir):
-    model_stats = {}
-
-    model_stats['model_size'] = model_file.stat().st_size
-
-    tool_path = _find_iree_tool('TORQ_RUN_MODULE', 'torq-run-module')    
-        
-    dump_path = versioned_dir / 'vmfb_dump.json'
-
-    subprocess.run([tool_path, model_file, '--dump_dispatches=' + str(dump_path), '--module=' + str(model_file)], check=True)
-
-    with open(dump_path, 'r') as f:
-        dump_data = json.load(f)
-
-    model_stats['total_initialized_segments_size'] = compute_initialized_segments_size(dump_data)
-    model_stats['total_uninitialized_segments_size'] = compute_uninitialized_segments_size(dump_data)    
-    model_stats['total_segments_size'] = model_stats['total_initialized_segments_size'] + model_stats['total_uninitialized_segments_size']
-
-    return model_stats
-
-
 @versioned_hashable_object_fixture
 def affinities(request, case_config):
     return case_config.get("affinities", [])
@@ -898,124 +645,6 @@ def affinities(request, case_config):
 def affinities_file(request, versioned_file, affinities):
     with open(versioned_file, "w") as fp:
         json.dump(affinities, fp)
-
-
-@versioned_generated_directory_fixture
-def torq_compiled_model_dir(versioned_dir, torq_compiler_options, request, mlir_model_file, torq_compiler, chip_config,
-                            torq_compiler_timeout, enable_debug_ir, enable_phases_dump, enable_affinities_dump,
-                            torq_target_host_options, enable_profiling, affinities):
-        
-    clear_measurements(versioned_dir)
-
-    model_file = versioned_dir / 'model.vmfb'
-
-    target = chip_config.get("target", "SL2610")
-
-    # compile the input under a fixed name in the compile directory (the compiler's working
-    # directory): the vmfb embeds the input path, so the same input then gives the same vmfb
-    # whatever the cache or checkout directory
-    input_file = versioned_dir / 'input.mlir'
-    input_file.unlink(missing_ok=True)
-    try:
-        os.link(mlir_model_file, input_file)
-    except OSError:
-        shutil.copyfile(mlir_model_file, input_file)
-
-    cmds = [str(torq_compiler), input_file.name, '-o', str(model_file)]
-    
-    gdb_port = request.config.getoption('--debug-torq-compiler')
-
-    if gdb_port > 0:
-        cmds = ['gdbserver', 'localhost:' + str(gdb_port)] + cmds
-        torq_compiler_timeout = None # disable timeout when debugging
-
-    if target == "custom":
-        dma_tp = chip_config.get("dma_theoretical_bytes_per_cycle", 8)
-        dma_factor = chip_config.get("dma_factor", 1.0)
-        cmds.append(f'--torq-hw={chip_config["hw_id"]}:{chip_config["lram_size"]}:{chip_config["slice_count"]}:'
-                     f'{chip_config.get("css_features","")}:{chip_config.get("nss_features","")}:{dma_tp}:{dma_factor}:'
-                     f'{chip_config.get("host_triple","native")}:{chip_config.get("host_cpu","host")}:{chip_config.get("host_cpu_features","host")}')
-    else:
-        cmds.append(f'--torq-hw={target}')
-
-    if enable_debug_ir is not False:
-        if enable_debug_ir is True:            
-            dump_path = versioned_dir / 'ir'
-        else:
-            dump_path = Path(request.config.rootdir) / enable_debug_ir
-        
-        dump_path.mkdir(parents=True, exist_ok=True)
-        cmds.extend(['--mlir-print-ir-after-all', f'--mlir-print-ir-tree-dir={dump_path}', '--mlir-elide-elementsattrs-if-larger=50'])
-
-    if enable_affinities_dump:
-        cmds.extend(["--torq-enable-annotate-tensor-affinities", f'--torq-dump-operation-affinities-path={versioned_dir}/affinities_dump.json'])
-
-    if affinities:
-        affinities_file = versioned_dir / 'affinities.json'
-
-        with open(affinities_file, "w") as fp:
-            json.dump(affinities, fp)
-
-        cmds.extend(["--torq-enable-annotate-tensor-affinities", f'--torq-load-operation-affinities-path={affinities_file}'])
-
-    if enable_phases_dump:
-        cmds.append(f'--dump-compilation-phases-to={versioned_dir}/phases')
-
-    cmds += torq_target_host_options
-
-    cmds += torq_compiler_options
-
-    # not a compiler option fixture, so it stays out of the cache key: verifying doesn't change the
-    # vmfb, and sessions with and without it share their cached compiles
-    if request.config.getoption("--torq-verify-ir"):
-        cmds.append('--verify')
-    
-    compile_time_profiling_output_dir = request.config.getoption("--torq-compile-time-profiling-output-dir")
-
-    # always write debug info
-    debug_info_dir = versioned_dir / 'debug'
-    cmds.append(f'--torq-debug-info={debug_info_dir}')
-
-    # collect memory usage information
-
-    compile_profile_csv = versioned_dir / 'compile_profile.csv'
-    if enable_profiling:
-        # Enable profiling pass to generate cycle-time attributes in MLIRB,
-        # needed for combined compile+runtime trace
-        cmds.append('--torq-enable-profiling')
-
-        # --torq-dump-profiling only writes a CSV and does not affect the compiled module
-        if compile_time_profiling_output_dir:
-            cmds.append(f'--torq-dump-profiling={compile_profile_csv}')
-
-    print("Compiling for TORQ with: " + " ".join(cmds))
-
-    with measure_time(versioned_dir, 'compilation_time'):
-        error_tail_lines = None if request.config.getoption("--no-output-capture") else 120
-        _run_with_group_kill(cmds, cwd=str(versioned_dir), timeout=torq_compiler_timeout, error_tail_lines=error_tail_lines)
-
-    # save the size of the model
-    model_stats = compute_model_stats(model_file, versioned_dir)
-    append_measurements(versioned_dir, model_stats)
-
-    # Generate the Perfetto traces of the compile time profile if requested; torq_compiled_model
-    # copies them and the CSV to the output directory, for each test
-    if compile_time_profiling_output_dir:
-        from torq.lab.profiling.perfetto import convert_to_perfetto
-
-        temp_pb_dir = versioned_dir / 'profile_temp'
-        shutil.rmtree(temp_pb_dir, ignore_errors=True)
-        for old_profile in versioned_dir.glob('profile*.pb'):
-            old_profile.unlink()
-        measurements = convert_to_perfetto(str(debug_info_dir), str(temp_pb_dir), chip_config.get("npu_frequency_mhz"))
-
-        append_measurements(versioned_dir, measurements)
-
-        # profile.pb, then profile_1.pb, profile_2.pb...
-        for idx, pb_file in enumerate(sorted(temp_pb_dir.glob('*.pb'))):
-            shutil.move(str(pb_file), str(versioned_dir / (f'profile_{idx}.pb' if idx else 'profile.pb')))
-
-        shutil.rmtree(temp_pb_dir)
 
 
 def _compile_profiles(compiled_dir):
@@ -1554,24 +1183,6 @@ def llvmcpu_runtime_options(request, case_config):
         cmds.extend(request.config.getoption("--llvmcpu-runtime-options").split())
 
     return cmds
-
-@versioned_generated_file_fixture("vmfb")
-def llvmcpu_compiled_model(versioned_file, llvmcpu_compiler, request, mlir_model_file, llvmcpu_compiler_options,
-                           host_cpu):
-    # host_cpu is only in the version: the model is compiled for the CPU of this host
-
-    cmd = [str(llvmcpu_compiler),
-           '--iree-hal-target-backends=llvm-cpu',
-           '--iree-llvmcpu-target-cpu=host',
-           '--iree-hal-preprocess-executables-with=builtin.module(torq-attach-x86-cpu-objects)',
-           str(mlir_model_file),
-           *llvmcpu_compiler_options,
-           '-o', str(versioned_file)]
-
-    print("Compiling for LLVMCPU with: " + " ".join(cmd))
-
-    subprocess.check_call(cmd)
-
 
 @versioned_generated_directory_fixture
 def llvmcpu_reference_results_dir(versioned_dir, request,

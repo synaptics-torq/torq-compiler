@@ -101,7 +101,7 @@ def collection_data(metafunc, name, key, compute):
     config = metafunc.config
     root = Path(config.rootpath)
     module_path = Path(metafunc.definition.path)
-    salt = [_get_env_salt(root), _get_code_salt(root, module_path)]
+    salt = [_get_env_salt(root), _get_code_salt(root, module_path), _CACHE_FORMAT]
     if module_path.is_relative_to(root):
         salt.append(_get_module_salt(root, module_path))
     version = _hash_data([salt, key])
@@ -208,6 +208,24 @@ _module_salts = {}
 # code salt of each module file
 _code_salts = {}
 
+# torq modules that compute no fixture result: the test cache itself, the timings, the reporting,
+# the list of pytest plugins and the start and stop of the emulated boards (what emulates the boards
+# is in the board software key instead, see BoardsControl._read_board_software). The code salt
+# leaves them out (it still follows their imports), so a change to them doesn't compute every
+# result again. Change _CACHE_FORMAT instead when a change makes the results cached before
+# unusable, e.g. how they are stored.
+_NOT_IN_CODE_SALT = {
+    "torq/lab/emulator.py",
+    "torq/testing/__init__.py",
+    "torq/testing/performance.py",
+    "torq/testing/remote_cache.py",
+    "torq/testing/step_timings.py",
+    "torq/testing/versioned_fixtures.py",
+}
+
+# part of the version of every result (see _NOT_IN_CODE_SALT)
+_CACHE_FORMAT = 1
+
 
 def _files_hash(root, files):
     return _hash_data([(str(Path(f).relative_to(root)), hashlib.sha256(Path(f).read_bytes()).hexdigest())
@@ -308,7 +326,8 @@ def _get_code_salt(root, path):
                 continue
             seen.add(f)
             todo += [d for d in _torq_imports(torq_root, f) if d not in seen]
-        files = sorted(f for f in seen if f.is_relative_to(root))
+        files = sorted(f for f in seen if f.is_relative_to(root) and not (
+            f.is_relative_to(torq_root) and f.relative_to(torq_root).as_posix() in _NOT_IN_CODE_SALT))
         _code_salts[path] = _files_hash(root, files)
     return _code_salts[path]
 
@@ -465,7 +484,7 @@ def _get_fixture_params(kwargs, fun):
 
     if _salt is not None:
         code_salt = _get_code_salt(_salt_root, inspect.getsourcefile(fun))
-        input_params_versions.append("salt." + _hash_data([_salt, code_salt]))
+        input_params_versions.append("salt." + _hash_data([_salt, code_salt, _CACHE_FORMAT]))
 
     return input_params_versions, kwargs_data
 

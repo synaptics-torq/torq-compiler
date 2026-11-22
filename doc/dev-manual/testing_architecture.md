@@ -319,7 +319,13 @@ the ``conftest.py`` files above it), and the code of the module that defines the
 and the ``python/torq`` modules it imports, directly or not (found by reading the ``import``
 statements, with the ``__init__.py`` of their packages). A change in any of them recomputes the
 results of the fixtures it can affect: e.g. a change in ``torq/testing/onnx.py`` doesn't recompute
-the Keras models, and recomputes the compiles of ONNX tests only if their MLIR changes.
+the Keras models, and recomputes the compiles of ONNX tests only if their MLIR changes. The compile
+fixtures are in ``torq_compile.py``, which doesn't import the code that runs the models
+(``iree.py``, the boards, the emulator), so a change in how the tests run the models recomputes the
+runs, not the compiles. The modules that compute no result (the cache, the step timings, the
+dashboard measurements, the plugin list, the start of the emulated boards: ``_NOT_IN_CODE_SALT``
+in ``versioned_fixtures.py``) are left out; when a change makes the cached results unusable, e.g.
+how they are stored, it increments ``_CACHE_FORMAT`` there.
 
 The results can also be shared across sessions: ``--remote-cache-write STORE`` writes each result a
 session computes to a store, a directory or ``s3://bucket/prefix``, and ``--remote-cache-read
@@ -450,7 +456,9 @@ The plugin is in ``python/torq/testing/``; the modules are loaded by
 
 | Module | What it does | Start reading at |
 |---|---|---|
-| ``iree.py`` | The compile and run fixtures, runtimes and chips, most options | ``pytest_generate_tests``, ``torq_compiled_model_dir``, ``torq_results_dir`` |
+| ``iree.py`` | The run fixtures, runtimes and chips, most options | ``pytest_generate_tests``, ``torq_results_dir`` |
+| ``torq_compile.py`` | The Torq and LLVM-CPU compiles, apart from the run code (see the salt above) | ``torq_compiled_model_dir`` |
+| ``tools.py`` | Finds and runs the IREE and torq binaries | ``_run_with_group_kill`` |
 | ``versioned_fixtures.py`` | The cache | the module docstring, ``versioned_cached_data_fixture`` |
 | ``cases.py`` | ``Case`` (from ``torq.lab``), ``drop_duplicate_cases`` | the module docstring |
 | ``comparison.py`` | ``compare_test_results`` | ``compare_test_results`` |
