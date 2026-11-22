@@ -194,6 +194,9 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 - **C model options:** ``--check-xfails``, ``--durations=30``, ``--torq-step-timings``, and
   compile-time profiles. The step timings and profiles are in the artifact
   ``cmodel_compile_profiling_logs_<chip>``.
+- **Test cache:** with the ``TEST_CACHE`` repository variable, the C model jobs read and write the
+  store of shared test results (see [Testing Architecture](testing_architecture.md)); the FPGA and
+  board jobs only read it, mainly for the models the C model jobs compiled.
 - **All jobs** pass ``--tflite-layer-test-generate-full-model-only``. They check out ``extras``
   at the commit of ``scripts/extras.gitlink`` (update it with ``scripts/pin_extras.sh``), and
   upload their results to the test dashboard.

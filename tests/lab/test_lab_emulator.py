@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -205,6 +206,7 @@ def test_install_pull_start_stop(tmp_path, monkeypatch):
     adb.write_text(
         '#!/bin/sh\n'
         'if [ "$TEST_ADB_OFFLINE" = 1 ]; then exit 0; fi\n'
+        'if [ "$3" = shell ]; then echo "$1 $2 $4" >> "$QEMU_LOG_DIR/adb-shell.txt"; fi\n'
         'if [ "$3" = get-state ]; then\n'
         '    while [ ! -s "$QEMU_LOG_DIR/0.log" ] || [ ! -s "$QEMU_LOG_DIR/1.log" ]; do sleep 0.05; done\n'
         '    echo device\n'
@@ -236,6 +238,13 @@ def test_install_pull_start_stop(tmp_path, monkeypatch):
         result = run(*start)
         assert result.returncode == 0, result.stderr
         assert result.stdout == "adb_devices=127.0.0.1:6000 127.0.0.1:6001\n"
+        # each guest records the version of what emulates it, for the test result cache
+        written = [line for line in (log_dir / "adb-shell.txt").read_text().splitlines()
+                   if "/run/torq-emulator-version" in line]
+        assert [line.split()[1] for line in written] == ["127.0.0.1:6000", "127.0.0.1:6001"]
+        assert all(re.fullmatch(r"-s \S+ echo [0-9a-f]{64} > /run/torq-emulator-version", line)
+                   for line in written)
+        assert len({line.split()[3] for line in written}) == 1
         assert "Emulated board ready" in result.stderr
         assert not output.exists()
         assert (log_dir / "0.log").read_text() == "6000 3000\n"
@@ -440,6 +449,23 @@ def test_logs_follow(tmp_path):
                 proc.kill()
                 raise
         assert proc.returncode == 130
+
+
+def test_emulator_version(tmp_path, monkeypatch):
+    qemu_bin = tmp_path / "qemu/bin"
+    qemu_bin.mkdir(parents=True)
+    (qemu_bin / "qemu-system-aarch64").write_text("qemu")
+    image = tmp_path / "image"
+    image.mkdir()
+    (image / "linux").write_text("kernel")
+    monkeypatch.delenv("TORQ_TIME_SCALE", raising=False)
+    version = emulator._emulator_version(qemu_bin, image)
+    assert version == emulator._emulator_version(qemu_bin, image)
+    monkeypatch.setenv("TORQ_TIME_SCALE", "0.125")
+    assert emulator._emulator_version(qemu_bin, image) != version
+    monkeypatch.delenv("TORQ_TIME_SCALE")
+    (image / "linux").write_text("other kernel")
+    assert emulator._emulator_version(qemu_bin, image) != version
 
 
 def test_start_without_cached_image(tmp_path, monkeypatch):

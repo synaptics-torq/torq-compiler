@@ -38,6 +38,10 @@ from torq.lab.pipeline.remote import remote_command_runner_factory
 
 BOARD_USER = "root"
 
+# seconds between two looks for a free board, when all are in use (a look is a lock of the control
+# file: cheap, and a freed board doesn't stay idle)
+BOARD_POLL_INTERVAL = 0.5
+
 class BuildFailedException(Exception):
     pass
 
@@ -93,6 +97,7 @@ class BoardsControl(ABC):
 
         self.wait_boards_ready()
 
+        waiting = False
         while True:
             with open(self.control_file, "a+") as f:
                 fcntl.flock(f, fcntl.LOCK_EX)
@@ -107,8 +112,10 @@ class BoardsControl(ABC):
                         self._write_control_data_locked(f, data)
                         return data.get("board_user", BOARD_USER), ip, data.get("board_private_key_path")
 
-            print("All boards are currently in use, waiting for a board to be available...")
-            time.sleep(10)
+            if not waiting:
+                print("All boards are currently in use, waiting for a board to be available...")
+                waiting = True
+            time.sleep(BOARD_POLL_INTERVAL)
 
     def get_board(self, address):
         """
@@ -119,6 +126,7 @@ class BoardsControl(ABC):
 
         self.wait_boards_ready()
 
+        waiting = False
         while True:
             with open(self.control_file, "a+") as f:
                 fcntl.flock(f, fcntl.LOCK_EX)
@@ -133,8 +141,10 @@ class BoardsControl(ABC):
                         self._write_control_data_locked(f, data)
                         return data.get("board_user", BOARD_USER), ip, data.get("board_private_key_path")
 
-            print("Board is currently in use, waiting for a board to be available...")
-            time.sleep(10)
+            if not waiting:
+                print("Board is currently in use, waiting for a board to be available...")
+                waiting = True
+            time.sleep(BOARD_POLL_INTERVAL)
 
     def board(self, address=None):
         """
@@ -183,7 +193,8 @@ class BoardsControl(ABC):
 
     def setup_board(self, ip, local_runner_path, local_ko_path=None):
         """
-        Installs torq-runtime and kernel driver to a board
+        Installs torq-runtime and kernel driver to a board. Returns the board software (see
+        _read_board_software).
         """
 
         print(f"Setting up board at {ip}...")
@@ -217,7 +228,25 @@ class BoardsControl(ABC):
                 else:
                     print("No kernel module path provided, skipping kernel module installation")
 
+                software = self._read_board_software(r)
+
         print(f"Board at {board_ip} setup completed")
+        return software
+
+    def _read_board_software(self, runner):
+        """
+        What runs the tests on the board of *runner*: the emulator version that `torq-lab emulator
+        start` wrote into the guest, the checksum of the runner and the build id of the loaded
+        driver. None if the board isn't emulated or they can't be read.
+        """
+        from torq.lab.emulator import EMULATOR_VERSION_FILE
+
+        try:
+            return runner.run_cmd(f"cat {EMULATOR_VERSION_FILE} && md5sum {self.remote_runner_path} "
+                                  f"/sys/module/syna_npu/notes/.note.gnu.build-id")
+        except Exception as error:
+            print(f"Cannot read the board software: {error}")
+            return None
 
     def list_boards(self) -> list[str]:
         """
@@ -228,15 +257,35 @@ class BoardsControl(ABC):
             data = self._read_control_data_locked(f)
             return data.get("board_ips", [])
 
-    def setup_boards(self, local_runner_path, local_ko_path=None) -> str:
+    def setup_boards(self, local_runner_path, local_ko_path=None):
         """
-        Installs torq runtime and kernel driver to all boards
+        Installs torq runtime and kernel driver to all boards, and writes the board software to the
+        control file (see board_software).
         """
 
         self.wait_boards_ready()
 
-        for ip in self.list_boards():
-            self.setup_board(ip, local_runner_path, local_ko_path)
+        found = {self.setup_board(ip, local_runner_path, local_ko_path) for ip in self.list_boards()}
+        software = found.pop() if len(found) == 1 else None
+        if software is None:
+            print("The board software is unknown or differs between boards: runs on these boards "
+                  "are not shared through the test cache")
+
+        with open(self.control_file, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            data = self._read_control_data_locked(f)
+            data["board_software"] = software
+            self._write_control_data_locked(f, data)
+
+    def board_software(self):
+        """
+        What runs the tests on the boards, the same on every board (see _read_board_software), as
+        setup_boards found it, when no test was running yet. None if it is unknown, differs between
+        boards, or the boards weren't set up with setup_boards.
+        """
+        with open(self.control_file, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            return self._read_control_data_locked(f).get("board_software")
 
     @abstractmethod
     def wait_boards_ready(self):

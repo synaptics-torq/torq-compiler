@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 import socket
 import subprocess
 import tarfile
@@ -433,6 +434,10 @@ def setup_dev_board(
     _boards_setup.add(key)
 
 
+# seconds to wait for a runner killed after a timeout to end, see RemoteTestRunner._run_module
+RUNNER_STOP_TIMEOUT = 60
+
+
 class RemoteTestRunner:
 
     def __init__(
@@ -621,6 +626,9 @@ class RemoteTestRunner:
                     *remote_input_args,
                 ]
             self._logger.info("Running remote test: %s", " ".join(cmd))
+            self._runner_name = PurePosixPath(
+                effective_remote_runner_path if self._update_runtime
+                else self.remote_runner_path or "torq-run-module").name
             if runs > 1:
                 return self._run_repeated(runner, cmd, runs, output_files, run_output_files, output_dirs, after_run)
 
@@ -632,7 +640,7 @@ class RemoteTestRunner:
                 # full invocation, not just the first statement.
                 cmd_str = " ".join(cmd)
                 timed_cmd = [f"time {{ {cmd_str} ; }}"]
-                output = runner.run_cmd(timed_cmd)
+                output = self._run_module(runner, timed_cmd)
                 wall_time = _parse_board_wall_time(output)
                 if wall_time is not None:
                     self._logger.info("Board wall time: %.3fs", wall_time)
@@ -643,7 +651,7 @@ class RemoteTestRunner:
                     )
             else:
                 print("Running TORQ remotely with command: " + " ".join(cmd))
-                result = runner.run_cmd(cmd)
+                result = self._run_module(runner, cmd)
                 print("Command output:")
                 print(result)
                 wall_time = None
@@ -655,6 +663,36 @@ class RemoteTestRunner:
                 runner.copy_files(remote_dir, str(local_dir.parent), recursive=True, board_dst=False)
 
         return wall_time
+
+    def _run_module(self, runner, cmd):
+        """Runs the module command *cmd*; after a timeout, waits until the runner has ended.
+
+        A timeout only ends the local ssh or adb client. The runner on the board may still be
+        waiting for an NPU job: an emulated board doesn't answer before that job ends or the
+        emulator's job timeout (30 s by default) ends it, so the next test on the board would time
+        out too. The runner is killed, then waited for, up to RUNNER_STOP_TIMEOUT seconds.
+        """
+        try:
+            return runner.run_cmd(cmd)
+        except RemoteCommandError as error:
+            if not isinstance(error.__cause__, subprocess.TimeoutExpired):
+                raise
+            # [x]yz matches the runner's command line but not the one of this shell (the board's
+            # shell may be busybox, without pkill)
+            name = self._runner_name
+            pattern = shlex.quote(f"[{name[0]}]{name[1:]}")
+            timeout = runner.timeout
+            runner.timeout = max(timeout, RUNNER_STOP_TIMEOUT)
+            try:
+                runner.run_cmd([
+                    f"pids=$(pgrep -f {pattern}) ; [ -z \"$pids\" ] || kill -9 $pids ; "
+                    f"while pgrep -f {pattern} > /dev/null ; do sleep 0.2 ; done"
+                ])
+            except RemoteCommandError as stop_error:
+                self._logger.warning("Could not stop %s on the board: %s", name, stop_error)
+            finally:
+                runner.timeout = timeout
+            raise
 
     def _run_repeated(self, runner, cmd, runs, output_files, run_output_files, output_dirs, after_run):
         """Runs *cmd* *runs* times in one shell loop on the board, see run()."""
@@ -668,7 +706,7 @@ class RemoteTestRunner:
             f"{renames} i=$((i + 1)) ; done"
         )
         print(f"Running TORQ remotely {runs} times with command: " + " ".join(cmd))
-        output = runner.run_cmd([loop])
+        output = self._run_module(runner, [loop])
         print("Command output:")
         print(output)
 

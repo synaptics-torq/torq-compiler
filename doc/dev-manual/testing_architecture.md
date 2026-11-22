@@ -326,8 +326,16 @@ session computes to a store, a directory or ``s3://bucket/prefix``, and ``--remo
 STORES`` reads results from stores before computing them (both read the environment variables
 ``TORQ_REMOTE_CACHE_WRITE`` and ``TORQ_REMOTE_CACHE_READ`` by default). A store keeps one archive
 per result, under its version. Only results computed successfully are stored; not the runs on an
-FPGA or a board, nor the compiler's IR dumps, nor the inputs, which are cheap to make again
-(fixtures marked ``@local_only``). The tests still compare the outputs with the reference, so a
+FPGA or a physical board, which measure the hardware, nor the compiler's IR dumps, nor the inputs,
+which are cheap to make again (fixtures marked ``@local_only``). A run on emulated boards
+(``sim``) is stored when every board of the session has the same software: ``torq-lab emulator
+start`` writes a hash of QEMU, the board image and its settings into each guest, and the version
+of the run (``torq_board_software``) adds the checksum of the runner and the build id of the
+driver loaded on the boards. ``torq-lab boards setup-boards`` (and ``setup-for-ci``) reads them
+once, before the tests, and writes them to the bench control file: a board that runs a test may
+not answer before the test's NPU job ends. If a board differs or can't be read, the runs aren't
+stored; set the boards up again after changing their software. The tests still compare the
+outputs with the reference, so a
 change of tolerance takes effect. A result fetched from a store doesn't report the compile and
 run times measured when it was computed, and the dashboard bundle lists it in
 ``fetched_results``. ``--test-cache-summary FILE`` appends to ``FILE`` how many results each test

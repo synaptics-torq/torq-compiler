@@ -1,0 +1,1 @@
+test_mlir_files[resize-upsample-nchw-2x4-bf16.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3141

@@ -1,0 +1,4 @@
+test_onnx_model_torq[hybrid_lm_head-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3139
+test_onnx_model_torq[hybrid_int4_int8_full_model-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3139
+test_onnx_model_torq[lm_head_layer_MatMul_0-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3139
+test_onnx_model_torq[lm_head_full_model-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3139

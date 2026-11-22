@@ -8,6 +8,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import platform
@@ -33,6 +34,10 @@ _QEMU = "qemu-system-aarch64"
 _DEFAULT_REPO = "synaptics-torq/torq-compiler"
 _REPO_PATTERN = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
 _IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", "astra_sl_image/eMMCimg/rootfs.subimg")
+# the guest file that records what emulates the board (see _emulator_version)
+EMULATOR_VERSION_FILE = "/run/torq-emulator-version"
+# the settings of the image's run.sh that change what the board computes or measures
+_RUN_SETTINGS = ("TORQ_BACKEND", "TORQ_TIME_SCALE", "QEMU_ICOUNT", "QEMU_RAM_SIZE")
 
 
 def _cache_dir():
@@ -198,6 +203,30 @@ def _adb(*args, timeout, capture=False):
         return subprocess.CompletedProcess(args, 1, "timed out" if capture else None)
 
 
+def _emulator_version(qemu_bin, image):
+    """
+    A hash of what emulates the boards: the QEMU executables and the libraries next to them, the
+    image files and the run.sh settings. Test results computed on a board can be shared between
+    sessions whose boards have the same version (and the same runner and driver on them).
+    """
+    digest = hashlib.sha256()
+    files = [qemu_bin / _QEMU, qemu_bin / "torq-device-model-server"]
+    lib = qemu_bin.parent / "lib"
+    if lib.is_dir():
+        files += sorted(path for path in lib.rglob("*") if path.is_file())
+    files += [image / name for name in (*_IMAGE_FILES, "kernel_cmdline.txt")]
+    for path in files:
+        if not path.is_file():
+            continue
+        digest.update(path.name.encode() + b"\0")
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+    for name in _RUN_SETTINGS:
+        digest.update(f"{name}={os.environ.get(name, '')}\0".encode())
+    return digest.hexdigest()
+
+
 def _wait_for_guest(process, device, log, deadline):
     print(f"Waiting for QEMU emulator for {device} to be ready...", file=sys.stderr, flush=True)
     attempt = 0
@@ -298,6 +327,12 @@ def _start(args, log_dir):
                 process.terminate()
                 address.unlink(missing_ok=True)
 
+    version = _emulator_version(qemu_bin, image)
+    for _, device, *_ in guests:
+        written = _adb("-s", device, "shell", f"echo {version} > {EMULATOR_VERSION_FILE}",
+                       timeout=30, capture=True)
+        if written.returncode:
+            raise RuntimeError(f"Cannot write the emulator version to {device}: {written.stdout}")
     print("adb_devices=" + " ".join(device for _, device, *_ in guests))
 
 

@@ -182,6 +182,14 @@ def pytest_sessionfinish(session):
             f.write(_cache_use_summary())
 
 
+def pytest_terminal_summary(terminalreporter, config):
+    # the same table in the output, e.g. in a CI job's log: the step summary of $GITHUB_STEP_SUMMARY
+    # is shown only on the run's page
+    if config.getoption("--test-cache-summary") and _cache_uses and not hasattr(config, "workerinput"):
+        terminalreporter.write_sep("=", "test cache")
+        terminalreporter.write_line(_cache_use_summary())
+
+
 # What the cached results depend on beyond the inputs of the fixtures: the tools that make the
 # models and references, and the code of the tests. It is part of every version, so that a
 # cache shared across sessions is not reused by other code. Set for each test before its

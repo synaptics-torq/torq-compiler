@@ -1180,19 +1180,35 @@ def get_bench_control_file(request, runtime_hw_type):
     raise Exception("No bench control file found for runtime hardware type " + runtime_hw_type)
 
 
+@versioned_hashable_object_fixture
+def torq_board_software(request, runtime_hw_type):
+    """
+    The software that runs the tests of an emulated board (sim): the emulator, the runner and the
+    driver, as `torq-lab boards setup-boards` found them (BoardsControl.board_software), or None.
+    Its runs can be shared with other sessions only when it is known, as their results depend on it.
+    It is read at setup, not here: a board running a test may not answer before the test's NPU job
+    ends.
+    """
+    if runtime_hw_type.data != 'sim':
+        return None
+    try:
+        return create_boards_control(get_bench_control_file(request, 'sim')).board_software()
+    except Exception:
+        return None
+
+
 @versioned_generated_directory_fixture
 def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_data_args, mlir_io_spec,
                         torq_runtime, runtime_hw_type, torq_runtime_options, enable_torq_buffer_tracing, 
                         enable_hw_test_vectors, torq_runtime_timeout, chip_config, torq_mlir_func_name,
                         enable_runtime_profiling, skip_profile_annotation, torq_compiled_model_debug_info,
-                        torq_benchmark, benchmark_output_dir, torq_runtime_runs):
+                        torq_benchmark, benchmark_output_dir, torq_runtime_runs, torq_board_software):
 
     clear_measurements(versioned_dir)
 
     # runs on hardware measure the hardware: they are not shared with other sessions. A run on an
-    # emulated board (QEMU) could be, once its version has what runs it: the emulator, the board
-    # image, and the runner and driver loaded on the board (it has only the host runtime today)
-    if runtime_hw_type != 'host_sim':
+    # emulated board (sim) is, when the version of what runs it (torq_board_software) is known
+    if runtime_hw_type != 'host_sim' and not (runtime_hw_type == 'sim' and torq_board_software):
         (versioned_dir / NO_REMOTE_CACHE_MARKER).touch()
 
     output_args = create_output_args(versioned_dir, mlir_io_spec.outputs)
