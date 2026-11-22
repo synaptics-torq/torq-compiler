@@ -23,6 +23,7 @@ except ImportError:
 from torq.lab.pipeline.artifacts import atomic_write_json_manifest
 from .cases import Case
 from .versioned_fixtures import (
+    versioned_cached_data_fixture,
     versioned_unhashable_object_fixture,
     versioned_generated_file_fixture,
     VersionedUncachedData,
@@ -1817,17 +1818,48 @@ def _execute_torch_module_direct(case_config, input_data):
     return [x.detach().cpu().to(torch.float32).numpy() for x in outputs]
 
 
-@versioned_unhashable_object_fixture
-def torch_reference_results(request, input_data):
+def _fixture_or_none(request, name):
+    try:
+        return request.getfixturevalue(name)
+    except Exception:
+        return None
+
+
+@pytest.fixture
+def torch_reference_models(request):
+    """
+    The models that torch_reference_results can run: the ONNX model and the MLIR file the test has,
+    and the torch model or layer when the case names a layer (by its torch_layer_version, known
+    without loading the model). It tries them in that order and falls back to the next when one
+    can't run, so the version covers each of them.
+    """
+    case_config = _fixture_or_none(request, "case_config")
+    models = {"onnx_model_file": _fixture_or_none(request, "onnx_model_file"),
+              "mlir_model_file": _fixture_or_none(request, "mlir_model_file")}
+    versions = {name: getattr(model, "version", None) for name, model in models.items()}
+    if isinstance(case_config, dict) and "layer_name" in case_config:
+        versions["torch_layer"] = torch_layer_version(request, case_config, __file__)
+    return VersionedUncachedData(data=models,
+                                 version="torch_reference_models_" + _hash_data(versions))
+
+
+@versioned_cached_data_fixture
+def torch_reference_results(request, input_data, torch_reference_models):
     """Generate reference using PyTorch for ops that numpy/ONNXRuntime can't handle.
 
     For ONNX-based tests, an onnx_model_file fixture is used directly.
     For torch model tests, the original PyTorch model/layer is run directly.
     For torch-mlir tests without an ONNX model, the torch MLIR file is parsed
     to construct a minimal ONNX model on the fly.
+
+    The outputs are stored in the test cache (they don't depend on the compiler): the version covers
+    the models it can run (torch_reference_models) and their inputs.
     """
+    models = torch_reference_models
     try:
-        onnx_model_file = request.getfixturevalue("onnx_model_file")
+        onnx_model_file = models["onnx_model_file"]
+        if onnx_model_file is None:
+            raise LookupError("no ONNX model")
         onnx_path = onnx_model_file.file_path if hasattr(onnx_model_file, 'file_path') else Path(str(onnx_model_file))
         onnx_model = onnx.load(str(onnx_path))
         return _execute_onnx_model_torch(onnx_model, input_data)
@@ -1843,7 +1875,9 @@ def torch_reference_results(request, input_data):
     except Exception:
         pass
 
-    mlir_model_file = request.getfixturevalue("mlir_model_file")
+    mlir_model_file = models["mlir_model_file"]
+    if mlir_model_file is None:
+        mlir_model_file = request.getfixturevalue("mlir_model_file")
     mlir_path = mlir_model_file.file_path if hasattr(mlir_model_file, 'file_path') else Path(str(mlir_model_file))
 
     return _execute_torch_mlir(mlir_path, input_data)
