@@ -64,25 +64,14 @@ jobs:
           protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
           non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
 
-      # the RAM of each emulated board is shared memory in /dev/shm (memory-backend-shm), which
-      # Docker limits to 64 MB by default: make room for QEMU_COUNT boards of 2 GB
-      - name: Size /dev/shm for the emulated boards
-        run: |
-          free -g
-          df -h /dev/shm
-          SUDO=$([[ $(id -u) == 0 ]] || echo sudo)
-          $SUDO mount -o remount,size=$(( QEMU_COUNT * 2 + 1 ))G /dev/shm
-          df -h /dev/shm
-
-      # samples the load, the used memory and /dev/shm every 30 s until the end of the job, to
-      # size QEMU_COUNT (see "Show the resources used")
+      # samples the load and the used memory until the end of the job, to size QEMU_COUNT 
+      # (see "Show the resources used")
       - name: Sample the resources used
         run: |
           echo "CPUs: $(nproc)"
           nohup bash -c 'while true; do
               echo "$(date +%T) $(cut -d" " -f1 /proc/loadavg)" \
-                "$(awk "/^MemTotal/ {t=\$2} /^MemAvailable/ {a=\$2} END {print int((t-a)/1048576)}" /proc/meminfo)" \
-                "$(df -BG --output=used /dev/shm | tail -1 | tr -d " G")"
+                "$(awk "/^MemTotal/ {t=\$2} /^MemAvailable/ {a=\$2} END {print int((t-a)/1048576)}" /proc/meminfo)"
               sleep 30
             done' > "$RUNNER_TEMP/resources.txt" 2>&1 &
 
@@ -131,10 +120,10 @@ jobs:
         if: always()
         run: |
           echo "CPUs: $(nproc), boards: $QEMU_COUNT"
-          echo "time, 1-min load, used memory (GB), /dev/shm used (GB):"
+          echo "time, 1-min load, used memory (GB):"
           cat "$RUNNER_TEMP/resources.txt" || true
-          awk '{n++; l+=$2; if ($2>ml) ml=$2; if ($3>mm) mm=$3; if ($4>ms) ms=$4}
-               END {if (n) printf "peaks: load %s (mean %.1f), memory %s GB, /dev/shm %s GB\n", ml, l/n, mm, ms}' \
+          awk '{n++; l+=$2; if ($2>ml) ml=$2; if ($3>mm) mm=$3}
+               END {if (n) printf "peaks: load %s (mean %.1f), memory %s GB\n", ml, l/n, mm}' \
               "$RUNNER_TEMP/resources.txt" || true
 
       - name: Stop emulated boards

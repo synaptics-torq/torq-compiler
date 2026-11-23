@@ -57,15 +57,6 @@ jobs:
           protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
           non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
 
-      # the RAM of each emulated board is shared memory in /dev/shm (memory-backend-shm), which
-      # Docker limits to 64 MB by default: make room for QEMU_COUNT boards of 2 GB
-      - name: Size /dev/shm for the emulated boards
-        run: |
-          df -h /dev/shm
-          SUDO=$([[ $(id -u) == 0 ]] || echo sudo)
-          $SUDO mount -o remount,size=$(( QEMU_COUNT * 2 + 1 ))G /dev/shm
-          df -h /dev/shm
-
       - name: Run AWS FPGA model tests
         uses: ./.github/actions/tests
         env:
