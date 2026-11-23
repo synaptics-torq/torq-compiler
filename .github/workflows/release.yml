@@ -332,7 +332,7 @@ jobs:
 
     environment:
         name: github-pages
-        url: ${{ steps.deployment.outputs.page_url }}v/${{ needs.release_assets.outputs.tag_name }}
+        url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}v/${{ needs.release_assets.outputs.tag_name }}
  
     concurrency:
         group: publish-site
@@ -365,4 +365,17 @@ jobs:
         # the deploy-pages action will not update the site when the current main is tagged
         - name: Deploy website
           id: deployment
+          # The artifact list deploy-pages reads right after the upload sometimes doesn't show the
+          # new github-pages artifact yet ("No artifacts named "github-pages" were found"), and
+          # deploy-pages doesn't retry: retry it once below.
+          continue-on-error: true
+          uses: actions/deploy-pages@v5
+
+        - name: Wait before retrying the deployment
+          if: steps.deployment.outcome == 'failure'
+          run: sleep 30
+
+        - name: Deploy website (retry)
+          id: deployment_retry
+          if: steps.deployment.outcome == 'failure'
           uses: actions/deploy-pages@v5
