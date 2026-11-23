@@ -337,7 +337,7 @@ which are cheap to make again (fixtures marked ``@local_only``). A run on emulat
 (``sim``) is stored when every board of the session has the same software: ``torq-lab emulator
 start`` writes a hash of QEMU, the board image and its settings into each guest, and the version
 of the run (``torq_board_software``) adds the checksum of the runner and the build id of the
-driver loaded on the boards. ``torq-lab boards setup-boards`` (and ``setup-for-ci``) reads them
+driver loaded on the boards. ``torq-lab boards setup`` (and ``setup-for-ci``) reads them
 once, before the tests, and writes them to the bench control file: a board that runs a test may
 not answer before the test's NPU job ends. If a board differs or can't be read, the runs aren't
 stored; set the boards up again after changing their software. The tests still compare the

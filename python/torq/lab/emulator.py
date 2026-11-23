@@ -13,7 +13,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -23,7 +22,6 @@ import tempfile
 import time
 import zipfile
 from collections import deque
-from fnmatch import fnmatch
 from pathlib import Path
 
 from torq.lab import _download_artifact, _emulator_serial
@@ -31,8 +29,8 @@ from torq.lab import _download_artifact, _emulator_serial
 
 _IMAGE = "astra-sl"
 _QEMU = "qemu-system-aarch64"
-_DEFAULT_REPO = "synaptics-torq/torq-compiler"
-_REPO_PATTERN = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
+_DEFAULT_REPO = _download_artifact.DEFAULT_REPO
+_REPO_PATTERN = _download_artifact.REPO_PATTERN
 _IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", "astra_sl_image/eMMCimg/rootfs.subimg")
 # the guest file that records what emulates the board (see _emulator_version)
 EMULATOR_VERSION_FILE = "/run/torq-emulator-version"
@@ -50,22 +48,6 @@ def _qemu_dir():
 
 def _image_dir():
     return _cache_dir() / "images" / _IMAGE
-
-
-def _archive(source, staging, pattern):
-    if source.suffix.lower() != ".zip":
-        return source
-    with zipfile.ZipFile(source) as bundle:
-        matches = [
-            member for member in bundle.infolist()
-            if not member.is_dir() and fnmatch(Path(member.filename).name, pattern)
-        ]
-        if len(matches) != 1:
-            raise RuntimeError(f"Expected one {pattern} in {source}, found {len(matches)}")
-        archive = staging / Path(matches[0].filename).name
-        with bundle.open(matches[0]) as stream, archive.open("wb") as target:
-            shutil.copyfileobj(stream, target)
-        return archive
 
 
 def _strip_top_level(member, destination):
@@ -126,10 +108,10 @@ def _install(args, *, qemu):
     with tempfile.TemporaryDirectory() as temp_dir:
         staging = Path(temp_dir)
         if args.archive is not None:
-            archive = _archive(args.archive.expanduser(), staging, pattern)
+            archive = _download_artifact.archive_from_bundle(args.archive.expanduser(), staging, pattern)
         elif args.run:
             bundle = _download_artifact.download_run_artifact(args.repo, args.run, artifact, staging)
-            archive = _archive(bundle, staging, pattern)
+            archive = _download_artifact.archive_from_bundle(bundle, staging, pattern)
         else:
             print(f"Downloading {pattern} from {args.repo} ({args.release})...")
             token = _download_artifact.get_token(args.repo)
@@ -430,11 +412,7 @@ def _build_id(value):
 
 
 def _default_repo():
-    try:
-        repo = _download_artifact.find_repo(directory=Path(__file__).resolve().parent)
-    except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
-        return _DEFAULT_REPO
-    return repo if _REPO_PATTERN.fullmatch(repo) else _DEFAULT_REPO
+    return _download_artifact.default_repo(Path(__file__).resolve().parent)
 
 
 def _add_archive_options(parser, *, qemu):

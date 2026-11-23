@@ -9,11 +9,41 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 import json
 import os
+import re
 import zipfile
 import stat
 from pathlib import Path
 from shutil import copyfileobj
 from fnmatch import fnmatch
+
+
+DEFAULT_REPO = "synaptics-torq/torq-compiler"
+REPO_PATTERN = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
+
+
+def default_repo(directory):
+    try:
+        repo = find_repo(directory=directory)
+    except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+        return DEFAULT_REPO
+    return repo if REPO_PATTERN.fullmatch(repo) else DEFAULT_REPO
+
+
+def archive_from_bundle(source, staging, pattern):
+    """Unwrap a single matching tar archive from a workflow artifact ZIP."""
+    if source.suffix.lower() != ".zip":
+        return source
+    with zipfile.ZipFile(source) as bundle:
+        matches = [
+            member for member in bundle.infolist()
+            if not member.is_dir() and fnmatch(Path(member.filename).name, pattern)
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one {pattern} in {source}, found {len(matches)}")
+        archive = staging / Path(matches[0].filename).name
+        with bundle.open(matches[0]) as stream, archive.open("wb") as target:
+            copyfileobj(stream, target)
+        return archive
 
 
 def find_repo(*, directory=None):

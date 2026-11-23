@@ -813,7 +813,7 @@ def get_bench_control_file(request, runtime_hw_type):
 def torq_board_software(request, runtime_hw_type):
     """
     The software that runs the tests of an emulated board (sim): the emulator, the runner and the
-    driver, as `torq-lab boards setup-boards` found them (BoardsControl.board_software), or None.
+    driver, as `torq-lab boards setup` found them (BoardsControl.board_software), or None.
     Its runs can be shared with other sessions only when it is known, as their results depend on it.
     It is read at setup, not here: a board running a test may not answer before the test's NPU job
     ends.

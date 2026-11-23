@@ -97,6 +97,80 @@ instances before retrying.
 
 ---
 
+## Managing boards
+
+Use `torq-lab boards` to manage local ADB-connected boards, including emulated
+Astra SL boards. Install `adb`, make sure it is on `PATH`, and connect your
+devices first. For emulated boards, run `torq-lab emulator start` as described
+above.
+
+```bash
+adb devices
+torq-lab boards acquire
+torq-lab boards wait
+torq-lab boards setup
+torq-lab boards connect
+# Exit the board shell before releasing the allocation.
+torq-lab boards release
+```
+
+### Commands
+
+| Command | Purpose |
+|---------|---------|
+| `acquire` | Record an allocation of connected ADB devices. |
+| `wait` | Check that every allocated device is still connected and ready. |
+| `setup` | Install the Torq runtime and kernel driver on every allocated board. |
+| `connect` | Open an interactive ADB shell on an available board. The board is locked until the shell exits. |
+| `release` | Clear the allocation and remove its control file. This does not stop emulators or undo runtime installation. |
+
+With no existing allocation, the backend defaults to ADB. Without
+`--adb-device`, `acquire` selects all devices listed as `device` by
+`adb devices`; offline and unauthorized devices are excluded. Use
+`--adb-device` only to select a subset, repeating it for multiple boards:
+
+```bash
+torq-lab boards acquire \
+    --adb-device 127.0.0.1:5555 --adb-device 127.0.0.1:5556
+```
+
+Allocation state is stored in `~/.config/torq-control.json`. All five commands
+accept `--control-file PATH`; use the same path throughout a workflow to manage
+a separate allocation. Subsequent commands use the backend saved in this file.
+Release an existing allocation before acquiring another with the same control
+file.
+
+`connect` chooses an available board from the allocation and waits if all
+boards are in use. Exiting the shell unlocks that board but keeps the allocation;
+use `release` when the boards are no longer needed.
+
+### Runtime setup
+
+Choose the runtime source with `torq-lab boards setup`:
+
+```bash
+torq-lab boards setup                    # snapshot release
+torq-lab boards setup --release TAG
+torq-lab boards setup --run RUN_ID
+torq-lab boards setup --archive astra-release.tar.gz
+torq-lab boards setup --soc-build-tree ../torq-compiler-build-soc
+```
+
+With no local input, `setup` downloads `astra-release.tar.gz` from the
+`snapshot` release. `--run` downloads the `astra-sl-release` workflow artifact.
+Use `--repo OWNER/REPO` to override the module's GitHub origin (falling back to
+`synaptics-torq/torq-compiler`). Authentication works like image downloads;
+workflow artifacts require `GITHUB_TOKEN` or `gh auth login`.
+
+Use `--archive PATH` for a local release `.tar.gz` or workflow artifact `.zip`.
+Archives are extracted temporarily, validated, and removed after deployment.
+Alternatively, use `--soc-build-tree DIR` or `--local-runner-path PATH` with an
+optional `--local-ko-path PATH`. These local build/path options cannot be
+combined with the GitHub or archive options. Explicit local paths override
+paths derived from the SoC build tree. With only `--local-runner-path`, kernel
+driver installation is skipped. `--release`, `--run`, and `--archive` are
+mutually exclusive.
+
 ## Command line
 
 ```bash

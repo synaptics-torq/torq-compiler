@@ -19,7 +19,7 @@ Environment:
 - `JENKINS_API_TOKEN`: Jenkins API token paired with `JENKINS_USER`.
 """
 
-import requests
+import base64
 import uuid
 import subprocess
 import tempfile
@@ -29,10 +29,15 @@ import time
 import json
 import shutil
 import fcntl
+import tarfile
 from abc import ABC, abstractmethod
 
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from torq.lab import _download_artifact
 from torq.lab.pipeline.remote import remote_command_runner_factory
 
 
@@ -41,6 +46,44 @@ BOARD_USER = "root"
 # seconds between two looks for a free board, when all are in use (a look is a lock of the control
 # file: cheap, and a freed board doesn't stay idle)
 BOARD_POLL_INTERVAL = 0.5
+
+
+class _JenkinsRedirectHandler(HTTPRedirectHandler):
+    def __init__(self, allow_redirects):
+        self.allow_redirects = allow_redirects
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self.allow_redirects:
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            source, target = urlparse(req.full_url), urlparse(newurl)
+            if (source.scheme, source.netloc) == (target.scheme, target.netloc):
+                authorization = req.get_header("Authorization")
+                if authorization:
+                    redirected.add_unredirected_header("Authorization", authorization)
+        return redirected
+
+
+def _jenkins_request(method, url, *, auth, data=None, params=None, allow_redirects=True):
+    if params:
+        url += ("&" if "?" in url else "?") + urlencode(params)
+    body = urlencode(data).encode("utf-8") if data is not None else None
+    request = Request(url, data=body, method=method)
+    credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode("latin-1")).decode("ascii")
+    request.add_unredirected_header("Authorization", f"Basic {credentials}")
+    opener = build_opener(_JenkinsRedirectHandler(allow_redirects))
+    try:
+        response = opener.open(request)
+    except HTTPError as exc:
+        # Callers handle HTTP statuses, including intentional non-followed redirects.
+        response = exc
+    except URLError as exc:
+        raise RuntimeError(f"Failed to reach {url}: {exc.reason}") from exc
+    with response:
+        text = response.read().decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+        return response.status, response.headers, text
+
 
 class BuildFailedException(Exception):
     pass
@@ -417,12 +460,14 @@ class JenkinsBoardsControl(BoardsControl):
                 "Location": location
                 }
 
-            res = requests.post(trigger_url, data=payload, auth=(self.user, self.token))
+            status, headers, text = _jenkins_request("POST", trigger_url, data=payload, auth=(self.user, self.token))
 
-            if res.status_code != 201:
-                raise Exception(f"Failed to trigger board creation, status code: {res.status_code}, response: {res.text}")        
+            if status != 201:
+                raise Exception(f"Failed to trigger board creation, status code: {status}, response: {text}")
         
-            data["queue_item_url"] = res.headers["Location"]            
+            data["queue_item_url"] = headers["Location"]
+            if not data["queue_item_url"]:
+                raise RuntimeError("Board creation response is missing the queue Location header")
 
             print(f"Board creation triggered successfully, queue item URL: {data['queue_item_url']}")
 
@@ -452,12 +497,12 @@ class JenkinsBoardsControl(BoardsControl):
         """
         Fetch some JSON data from Jenkins
         """
-        res = requests.get(url, auth=(self.user, self.token))
+        status, _, text = _jenkins_request("GET", url, auth=(self.user, self.token))
 
-        if res.status_code != 200:
-            raise Exception(f"Failed to get data from {url}, status code: {res.status_code}, response: {res.text}")
+        if status != 200:
+            raise Exception(f"Failed to get data from {url}, status code: {status}, response: {text}")
 
-        return res.json()
+        return json.loads(text)
 
 
     def _fetch_queue_item_status(self, queue_item_url):  
@@ -579,10 +624,10 @@ class JenkinsBoardsControl(BoardsControl):
             ]
         })
 
-        res = requests.post(url=url, data={"proceed": "Proceed", "json": json_param}, auth=(self.user, self.token))
+        status, _, text = _jenkins_request("POST", url, data={"proceed": "Proceed", "json": json_param}, auth=(self.user, self.token))
         
-        if res.status_code != 200:
-            raise Exception(f"Failed to release board, status code: {res.status_code}, response: {res.text}")
+        if status != 200:
+            raise Exception(f"Failed to release board, status code: {status}, response: {text}")
 
 
     def force_release_build(self, build_id):
@@ -595,19 +640,19 @@ class JenkinsBoardsControl(BoardsControl):
 
     def _cancel_queue_item(self, queue_item_url):
         queue_id = queue_item_url.rstrip("/").split("/")[-1]
-        res = requests.post(f"{self.jenkins_url}/queue/cancelItem", params={"id": queue_id},
-                            auth=(self.user, self.token), allow_redirects=False)
+        status, _, text = _jenkins_request("POST", f"{self.jenkins_url}/queue/cancelItem", params={"id": queue_id},
+                                          auth=(self.user, self.token), allow_redirects=False)
 
         # Jenkins typically returns 302 after a successful cancel
-        if res.status_code not in (200, 201, 202, 204, 302):
-            raise Exception(f"Failed to cancel queue item {queue_id}, status code: {res.status_code}, response: {res.text}")
+        if status not in (200, 201, 202, 204, 302):
+            raise Exception(f"Failed to cancel queue item {queue_id}, status code: {status}, response: {text}")
 
 
     def _stop_build(self, build_item_url):
-        res = requests.post(f"{build_item_url}stop", auth=(self.user, self.token), allow_redirects=False)
+        status, _, text = _jenkins_request("POST", f"{build_item_url}stop", auth=(self.user, self.token), allow_redirects=False)
 
-        if res.status_code not in (200, 201, 202, 204, 302):
-            raise Exception(f"Failed to stop build {build_item_url}, status code: {res.status_code}, response: {res.text}")
+        if status not in (200, 201, 202, 204, 302):
+            raise Exception(f"Failed to stop build {build_item_url}, status code: {status}, response: {text}")
 
 
     def release_boards(self, general_result="pass", reason="Boards no longer needed", ready_timeout=120):
@@ -945,12 +990,12 @@ def clear_jenkins_queue():
         raise Exception("Missing Jenkins job name in environment variable JENKINS_JOB")
 
     queue_url = f"{jenkins_url}/queue/api/json?tree=items[id,stuck,why,task[name,url]]"
-    res = requests.get(queue_url, auth=(user, token))
+    status, _, text = _jenkins_request("GET", queue_url, auth=(user, token))
 
-    if res.status_code != 200:
-        raise Exception(f"Failed to query Jenkins queue, status code: {res.status_code}, response: {res.text}")
+    if status != 200:
+        raise Exception(f"Failed to query Jenkins queue, status code: {status}, response: {text}")
 
-    queue_items = res.json().get("items", [])
+    queue_items = json.loads(text).get("items", [])
     job_path = f"/job/{jenkins_job}/"
     matching_items = []
 
@@ -977,17 +1022,17 @@ def clear_jenkins_queue():
             print("Skipping queue item with missing id")
             continue
 
-        cancel_res = requests.post(cancel_url, params={"id": queue_id}, auth=(user, token))
+        status, _, text = _jenkins_request("POST", cancel_url, params={"id": queue_id}, auth=(user, token))
 
         # Jenkins typically returns 302 after successful cancel.
-        if cancel_res.status_code in (200, 201, 202, 204, 302):
+        if status in (200, 201, 202, 204, 302):
             canceled_count += 1
             print(f"Canceled queue item id={queue_id}")
         else:
             failed_count += 1
             print(
                 f"Failed to cancel queue item id={queue_id}, "
-                f"status code: {cancel_res.status_code}, response: {cancel_res.text}"
+                f"status code: {status}, response: {text}"
             )
 
     print(
@@ -995,6 +1040,48 @@ def clear_jenkins_queue():
         f"canceled={canceled_count}, failed={failed_count}, total={len(matching_items)}"
     )
 
+
+
+def _setup_boards(args, control):
+    local_runner_path = args.local_runner_path
+    local_ko_path = args.local_ko_path
+    if args.soc_build_tree:
+        if not local_runner_path:
+            local_runner_path = os.path.join(args.soc_build_tree, "runtime", "tools", "torq-run-module")
+        if not local_ko_path:
+            local_ko_path = os.path.join(args.soc_build_tree, "third_party", "iree", "runtime", "plugins", "TORQ", "torq_hw", "hal", "SL2610", "syna_npu.ko")
+
+    if local_runner_path:
+        control.setup_boards(local_runner_path, local_ko_path)
+        return
+
+    repo = args.repo or _download_artifact.default_repo(Path(__file__).resolve().parent)
+    archive_name = "astra-release.tar.gz"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        staging = Path(temp_dir)
+        if args.archive:
+            archive = _download_artifact.archive_from_bundle(args.archive.expanduser(), staging, archive_name)
+        elif args.run:
+            bundle = _download_artifact.download_run_artifact(repo, args.run, "astra-sl-release", staging)
+            archive = _download_artifact.archive_from_bundle(bundle, staging, archive_name)
+        else:
+            release = args.release or "snapshot"
+            print(f"Downloading {archive_name} from {repo} ({release})...")
+            token = _download_artifact.get_token(repo)
+            name, url = _download_artifact.get_artifact_url(repo, token, release, archive_name)
+            archive = _download_artifact.save_artifact(url, token, staging, name)
+
+        destination = staging / "release"
+        with tarfile.open(archive, "r:gz") as bundle:
+            bundle.extractall(destination, filter="data")
+        runner = destination / "tools" / "astra-sl-torq-run-module"
+        ko = destination / "lib" / "syna_npu.ko"
+        for path in (runner, ko):
+            if not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f"Required runtime file is missing or empty: {path}")
+        if not os.access(runner, os.X_OK):
+            raise RuntimeError(f"Runtime runner is not executable: {runner}")
+        control.setup_boards(str(runner), str(ko))
 
 
 def main(argv, prog="torq-lab boards"):
@@ -1026,11 +1113,16 @@ def main(argv, prog="torq-lab boards"):
     release_parser = subcommands.add_parser("release", help="Release the board, this should be used after the board is no longer needed to free up resources", parents=[backend_parent])
     release_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
 
-    setup_boards_parser = subcommands.add_parser("setup-boards", help="Install torq runtime and kernel driver to the boards", parents=[backend_parent])    
+    setup_boards_parser = subcommands.add_parser("setup", help="Install torq runtime and kernel driver to the boards", parents=[backend_parent])    
     setup_boards_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
     setup_boards_parser.add_argument("--soc-build-tree", help="Path to the SoC build tree")
     setup_boards_parser.add_argument("--local-runner-path", help="Path to the local torq-run-module binary")
     setup_boards_parser.add_argument("--local-ko-path", help="Path to the local kernel module (.ko) file")
+    setup_boards_parser.add_argument("--repo", help=f"GitHub owner/repo (default: the module's GitHub origin, or {_download_artifact.DEFAULT_REPO})")
+    sources = setup_boards_parser.add_mutually_exclusive_group()
+    sources.add_argument("--release", help="GitHub release tag (default: snapshot when no local input is given)")
+    sources.add_argument("--run", type=int, help="GitHub Actions run ID (uses GITHUB_TOKEN or gh auth)")
+    sources.add_argument("--archive", type=Path, help="Local astra-release.tar.gz or CI artifact .zip")
 
     setup_ci_parser = subcommands.add_parser("setup-for-ci", help="Perform all steps to setup a bench for CI testing", parents=[backend_parent])
     setup_ci_parser.add_argument("--force", action="store_true", help="Force update of image even if already present on board")
@@ -1045,6 +1137,17 @@ def main(argv, prog="torq-lab boards"):
     subcommands.add_parser("clear-jenkins-queue", help="Clear all queued board creation requests in Jenkins, this can be used to cancel all pending requests")
 
     args = parser.parse_args(argv)
+
+    if args.command == "setup":
+        local_input = args.soc_build_tree or args.local_runner_path or args.local_ko_path
+        if local_input and (args.release is not None or args.run is not None or args.archive is not None or args.repo is not None):
+            parser.error("Local build/path options cannot be combined with --release, --run, --archive, or --repo")
+        if args.local_ko_path and not (args.local_runner_path or args.soc_build_tree):
+            parser.error("--local-ko-path requires --local-runner-path or --soc-build-tree")
+        if args.run is not None and args.run < 1:
+            parser.error("--run must be a positive integer")
+        if args.repo is not None and not _download_artifact.REPO_PATTERN.fullmatch(args.repo):
+            parser.error("--repo must be a GitHub owner/repo")
 
     if args.command == "acquire":
         Path(args.control_file).parent.mkdir(parents=True, exist_ok=True)
@@ -1138,23 +1241,8 @@ def main(argv, prog="torq-lab boards"):
         control.release_boards()
         os.unlink(args.control_file)
 
-    elif args.command == "setup-boards":
-
-        local_runner_path = args.local_runner_path
-        local_ko_path = args.local_ko_path
-
-        if args.soc_build_tree:
-            if not local_runner_path:
-                local_runner_path = os.path.join(args.soc_build_tree, "runtime", "tools", "torq-run-module")
-
-            if not local_ko_path:
-                local_ko_path = os.path.join(args.soc_build_tree, "third_party", "iree", "runtime", "plugins", "TORQ", "torq_hw", "hal", "SL2610", "syna_npu.ko")
-
-        if not local_runner_path:
-            print("No local runner path nor SOC build tree specified")
-            exit(1)
-
-        control.setup_boards(local_runner_path, local_ko_path)
+    elif args.command == "setup":
+        _setup_boards(args, control)
 
     elif args.command == "force-release":
         if not isinstance(control, JenkinsBoardsControl):

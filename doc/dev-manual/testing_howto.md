@@ -37,22 +37,29 @@ $ torq-lab boards acquire
 
 This writes `~/.config/torq-control.json`, which pytest then uses to find the boards.
 
-Then install the runtime and kernel driver on the board, from a local SoC build:
+
+Then install the runtime and kernel driver on the board. Using latest build from CI:
 
 ```
-$ torq-lab boards setup-boards --soc-build-tree <path/to/soc/build/tree>
+$ torq-lab boards setup
+```
+
+Using a local SoC build, from a local SoC build:
+
+```
+$ torq-lab boards setup --soc-build-tree <path/to/soc/build/tree>
 ```
 
 Without a SoC build, use the files of the `astra-sl-release` artifact of a CI run
 (`tools/astra-sl-torq-run-module` and `lib/syna_npu.ko` in `astra-release.tar.gz`):
 
 ```
-$ torq-lab boards setup-boards --local-runner-path release/tools/astra-sl-torq-run-module \
+$ torq-lab boards setup --local-runner-path release/tools/astra-sl-torq-run-module \
     --local-ko-path release/lib/syna_npu.ko
 ```
 
 On a physical board this step is optional. On an emulated board it is needed: the driver
-of the guest image doesn't start, so there is no `/dev/torq` until `setup-boards` loads one.
+of the guest image doesn't start, so there is no `/dev/torq` until `setup` loads one.
 Run it again after each restart of the emulator.
 
 Finally, run the tests. On emulated boards, the default runtime (`sim`) runs on them:
