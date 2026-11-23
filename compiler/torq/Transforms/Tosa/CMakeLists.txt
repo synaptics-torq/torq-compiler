@@ -19,6 +19,7 @@ iree_cc_library(
     Passes.cpp
     TransposeConvPhaseConvPattern.cpp
     TransposeConvStride2PhaseSplitPattern.cpp
+    FusePerChannelDepthwiseConvPattern.cpp
   DEPS
     ::PassesIncGen
     MLIRFunctionInterfaces

@@ -18,4 +18,8 @@ void populateTransposeConvStride2PhaseSplitPatterns(
     MLIRContext *context, RewritePatternSet &patterns
 );
 
+// Re-fuses the per-channel decomposition of a depthwise conv (C single-channel
+// slice+conv2d+rescale ops and a concat) back into one tosa.depthwise_conv2d.
+void populateFusePerChannelDepthwiseConvPatterns(MLIRContext *context, RewritePatternSet &patterns);
+
 } // namespace mlir::syna::torq

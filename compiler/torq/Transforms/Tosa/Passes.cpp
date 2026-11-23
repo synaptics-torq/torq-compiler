@@ -19,6 +19,10 @@ class OptimizeTosaForTorqPass : public impl::OptimizeTosaForTorqBase<OptimizeTos
         RewritePatternSet patterns(&getContext());
         populateTransposeConvPhaseConvPatterns(&getContext(), patterns);
         populateTransposeConvStride2PhaseSplitPatterns(&getContext(), patterns);
+        // Re-fuse per-channel depthwise conv decompositions (emitted by the TFLite
+        // importer) back into a single tosa.depthwise_conv2d before lowering, so large
+        // depthwise convs don't blow up every downstream pass.
+        populateFusePerChannelDepthwiseConvPatterns(&getContext(), patterns);
         // Only apply the patterns: do not fold, CSE constants or simplify regions in the rest of
         // the function.
         GreedyRewriteConfig config;
