@@ -1,5 +1,5 @@
-// bf16 x^3 as math.fpowi with an i64 exponent (torch-mlir lowering of onnx.Pow), expanded by
-// PowToMulPattern into mul(mul(x, x), x).
+// bf16 x^3 as math.fpowi with an i64 exponent, the form torch-mlir gives for onnx.Pow.
+// OptimizeLinalgForTorq expands it into mul(mul(x, x), x), one generic per multiplication.
 //
 // Compiled NSS-only (--torq-disable-host --torq-disable-css).
 module {

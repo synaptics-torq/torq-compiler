@@ -7,10 +7,13 @@
 #include "PassesDetail.h"
 #include "Patterns.h"
 
+#include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/ShapeUtils.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Math/Transforms/Passes.h"
 #include "mlir/Dialect/Tensor/Transforms/Transforms.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -83,6 +86,112 @@ void dropKeepdimsOutputAxes(IRRewriter &rewriter, linalg::GenericOp op) {
     rewriter.replaceOp(op, results);
 }
 
+// The only non-constant body op of `genericOp` if its type is one of OpTys.
+template <typename... OpTys> Operation *getSoleBodyOp(linalg::GenericOp genericOp) {
+    Operation *soleOp = nullptr;
+    for (Operation &bodyOp : genericOp.getBody()->without_terminator()) {
+        if (isa<OpTys...>(bodyOp)) {
+            if (soleOp)
+                return nullptr;
+            soleOp = &bodyOp;
+        }
+        else if (!bodyOp.hasTrait<OpTrait::ConstantLike>()) {
+            return nullptr;
+        }
+    }
+    return soleOp;
+}
+
+// A generic the pow round rewrites. Its only computation is a pow with a constant exponent.
+struct PowRoot {
+    linalg::GenericOp genericOp;
+    Operation *powOp;
+    double exponent;
+};
+
+// x^2, x^3: bf16 only; the slice multiplies bf16, other types would stay on the host as two
+// generics.
+// x^-1, fpowi x^-n: excluded; the strength reduction gives 1.0 / ..., the decomposition
+// appends the peeled 1.0 to the divide's inputs, and BfloatDivfPattern reads the inputs by
+// position. x^-1 then computes x.
+bool isRewrittenExponent(double exponent, Type elementType) {
+    if (exponent == 0.5 || exponent == -0.5)
+        return isa<FloatType>(elementType);
+    return elementType.isBF16() && (exponent == 2.0 || exponent == 3.0);
+}
+
+// The constant exponent of `powOp`. It is a body constant, or a block argument fed by a splat
+// input of `genericOp`.
+std::optional<double> getConstantExponent(linalg::GenericOp genericOp, Operation *powOp) {
+    Value exponent = powOp->getOperand(1);
+    if (isa<math::PowFOp>(powOp)) {
+        auto value = traceToConstFloat(genericOp, exponent, SplatPolicy::Any);
+        if (!value)
+            return std::nullopt;
+        return value->convertToDouble();
+    }
+    return traceToConstInt(genericOp, exponent, SplatPolicy::Any);
+}
+
+SmallVector<PowRoot> collectPowRoots(FunctionOpInterface funcOp) {
+    SmallVector<PowRoot> roots;
+    funcOp.walk([&](linalg::GenericOp genericOp) {
+        Operation *powOp = getSoleBodyOp<math::PowFOp, math::FPowIOp>(genericOp);
+        // DecomposeLinalgOp does not copy discardable attributes to the generics it builds.
+        // A generic that carries any is left alone.
+        if (!powOp || !genericOp->getDiscardableAttrs().empty())
+            return;
+        std::optional<double> exponent = getConstantExponent(genericOp, powOp);
+        if (exponent && isRewrittenExponent(*exponent, powOp->getResult(0).getType()))
+            roots.push_back({genericOp, powOp, *exponent});
+    });
+    return roots;
+}
+
+// MLIR's FoldScalarOrSplatConstant, simplified to the pow exponent. PowFStrengthReduction and
+// PowIStrengthReduction match only a constant exponent. The dead-operand patterns of
+// populateDecomposeLinalgOpsPattern remove the input left unused.
+void foldSplatExponent(PowRoot root) {
+    auto blockArg = dyn_cast<BlockArgument>(root.powOp->getOperand(1));
+    if (!blockArg)
+        return;
+    OpBuilder builder(root.genericOp);
+    Type type = blockArg.getType();
+    TypedAttr value;
+    if (auto floatType = dyn_cast<FloatType>(type)) {
+        value = builder.getFloatAttr(floatType, root.exponent);
+    }
+    else {
+        value = builder.getIntegerAttr(type, static_cast<int64_t>(root.exponent));
+    }
+    Value constant = arith::ConstantOp::create(builder, root.genericOp.getLoc(), value);
+    blockArg.replaceAllUsesWith(constant);
+}
+
+// MLIR's DecomposeLinalgOp peels the first body op without checking what it is. The pow op
+// must be the only body op left.
+void hoistBodyConstants(linalg::GenericOp genericOp) {
+    Block *body = genericOp.getBody();
+    for (Operation &bodyOp : llvm::make_early_inc_range(body->without_terminator())) {
+        if (bodyOp.hasTrait<OpTrait::ConstantLike>())
+            bodyOp.moveBefore(genericOp);
+    }
+}
+
+// Folds each root's splat exponent and hoists its body constants. Returns the ops the pow
+// round's patterns apply to: each root's generic and its pow op. The strength reduction
+// patterns are rooted at the pow op.
+SmallVector<Operation *> preparePowRoots(ArrayRef<PowRoot> roots) {
+    SmallVector<Operation *> ops;
+    for (PowRoot root : roots) {
+        foldSplatExponent(root);
+        hoistBodyConstants(root.genericOp);
+        ops.push_back(root.genericOp);
+        ops.push_back(root.powOp);
+    }
+    return ops;
+}
+
 class OptimizeLinalgForTorqPass
     : public impl::OptimizeLinalgForTorqBase<OptimizeLinalgForTorqPass> {
   public:
@@ -92,6 +201,32 @@ class OptimizeLinalgForTorqPass
         auto *ctx = funcOp.getContext();
 
         IRRewriter rewriter(ctx);
+
+        // Expand pow(x, n) with a constant n by MLIR's patterns:
+        // - PowFStrengthReduction and PowIStrengthReduction rewrite the pow into
+        //   multiplications, a sqrt or an rsqrt.
+        // - DecomposeLinalgOp splits the x * x * x body into one generic per
+        //   multiplication. The slice lowering matches one op per generic. Its populate also
+        //   registers the dead-operand patterns. They drop the input a folded exponent was
+        //   read from.
+        // The round runs only on generics whose only computation is the pow op. On other
+        // generics the decomposition would split fused bodies that the lowering matches, such
+        // as GELU and softmax.
+        SmallVector<Operation *> powOps = preparePowRoots(collectPowRoots(funcOp));
+        RewritePatternSet powPatterns(ctx);
+        populateMathAlgebraicSimplificationPatterns(powPatterns);
+        linalg::populateDecomposeLinalgOpsPattern(powPatterns);
+        // The patterns apply to the roots and to the ops they create, not to the rest of the
+        // function.
+        GreedyRewriteConfig powConfig;
+        powConfig.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+        if (failed(applyOpPatternsGreedily(
+                powOps,
+                FrozenRewritePatternSet(std::move(powPatterns), disabledPatterns, enabledPatterns),
+                powConfig
+            ))) {
+            return signalPassFailure();
+        }
 
         auto buildPatterns = [&]() {
             RewritePatternSet patterns(ctx);
@@ -110,8 +245,6 @@ class OptimizeLinalgForTorqPass
             populateFoldScalarMatmulPatterns(ctx, patterns);
 
             populateOptimizeElementwiseBinaryOpPatterns(ctx, patterns);
-
-            populateOptimizePowPatterns(ctx, patterns);
 
             populateFuseDecomposedGeluPatterns(ctx, patterns);
 

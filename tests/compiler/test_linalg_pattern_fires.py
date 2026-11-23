@@ -544,8 +544,8 @@ POW_OP = re.compile(r"math\.(fpowi|powf)\b")
 
 @pytest.mark.ci
 def test_pow3_to_mul_fires(torq_compiler, tmp_path):
-    # bf16 x^3: PowToMulPattern expands it into mul(mul(x, x), x), so no pow op
-    # is left for the host.
+    # bf16 x^3: the pow strength reduction expands it into mul(mul(x, x), x), so
+    # no pow op is left for the host.
     pass_arg = "torq-optimize-linalg-for-torq"
     text = dump_after(torq_compiler, tmp_path, pow_model(3.0), pass_arg, *CONVERT_DTYPES,
                       f"--mlir-print-ir-before={pass_arg}")
@@ -553,6 +553,26 @@ def test_pow3_to_mul_fires(torq_compiler, tmp_path):
     assert POW_OP.search(before) and "bf16" in before, f"control: no bf16 pow to expand:\n{before}"
     assert not POW_OP.search(after), f"the pow op was not expanded:\n{after}"
     assert after.count("arith.mulf") == 2, f"x^3 is not two multiplications:\n{after}"
+
+
+@pytest.mark.ci
+def test_pow_half_f32_to_sqrt_fires(torq_compiler, tmp_path):
+    # f32 x^0.5: the strength reduction rewrites it to a sqrt.
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, pow_model(0.5), pass_arg,
+                      f"--mlir-print-ir-before={pass_arg}")
+    before, after = ir_dumps(text, "Before")[0], ir_dumps(text, "After")[0]
+    assert POW_OP.search(before) and "f32" in before, f"control: no f32 pow to rewrite:\n{before}"
+    assert not POW_OP.search(after) and "math.sqrt" in after, f"the pow is not a sqrt:\n{after}"
+
+
+@pytest.mark.ci
+def test_pow_neg1_stays(torq_compiler, tmp_path):
+    # bf16 x^-1 stays a pow: OptimizeLinalgForTorq leaves negative exponents as a pow.
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, pow_model(-1.0), pass_arg, *CONVERT_DTYPES)
+    after = ir_dumps(text, "After")[0]
+    assert POW_OP.search(after), f"x^-1 was rewritten:\n{after}"
 
 
 # Dispatch-shaped functions at the pass's per-dispatch point: the named

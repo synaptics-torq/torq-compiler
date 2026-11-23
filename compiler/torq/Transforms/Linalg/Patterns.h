@@ -79,8 +79,6 @@ void populateOptimizeArithElementwiseBinaryOpPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns
 );
 
-void populateOptimizePowPatterns(MLIRContext *context, RewritePatternSet &patterns);
-
 // Replace a tanh GELU decomposed into one elementwise generic per step with one generic that
 // GeluOpPattern lowers
 void populateFuseDecomposedGeluPatterns(MLIRContext *context, RewritePatternSet &patterns);

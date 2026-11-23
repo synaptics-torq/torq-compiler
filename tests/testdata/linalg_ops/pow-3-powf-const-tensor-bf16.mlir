@@ -1,5 +1,6 @@
-// bf16 x^3 as math.powf whose exponent is a splat constant tensor in input 0. PowToMulPattern
-// drops the exponent input, so x moves to input 0 of the mul(mul(x, x), x) expansion.
+// bf16 x^3 as math.powf. The exponent is a splat constant tensor in input 0, and x is input 1.
+// OptimizeLinalgForTorq folds the exponent into a scalar and drops input 0, so x becomes
+// input 0 of the mul(mul(x, x), x) expansion.
 //
 // Compiled NSS-only (--torq-disable-host --torq-disable-css).
 #map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>

@@ -21,6 +21,8 @@ def case_config(request, runtime_hw_type, chip_config):
 
     no_negative_input = [
         'sqrt',
+        'pow-half',
+        'pow-neg-half',
     ]
 
     extra_args = {}

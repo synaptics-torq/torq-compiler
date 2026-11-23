@@ -62,7 +62,6 @@ iree_cc_library(
     UnitOutputStrideConvPattern.cpp
     SplitSmallChannelTransposePass.cpp
     DecomposeConvsForHardwarePass.cpp
-    OptimizePowOpPattern.cpp
     FuseDecomposedGeluPattern.cpp
     RemoveIsNanPass.cpp
   DEPS
@@ -72,6 +71,8 @@ iree_cc_library(
     MLIRFunctionInterfaces
     MLIRIR
     MLIRLinalgDialect
+    MLIRLinalgTransforms
+    MLIRMathTransforms
     MLIRParser
     MLIRPass
     MLIRTensorDialect
