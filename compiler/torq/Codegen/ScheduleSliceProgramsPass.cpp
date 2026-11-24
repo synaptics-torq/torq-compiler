@@ -7,7 +7,7 @@
 #include "PassesDetail.h"
 
 #include "torq/Dialect/TorqHL/TorqHLOps.h"
-#include "torq/Utils/HwInfo.h"
+#include "torq/Utils/TorqHw.h"
 
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/Debug.h"
@@ -92,7 +92,8 @@ class ScheduleSliceProgramsPass
 
 void ScheduleSliceProgramsPass::runOnOperation() {
     if (failed(scheduleSliceTasks(
-            getOperation().getFunctionBody(), torq_hl::Executor::Slice, HwInfo::slice_count
+            getOperation().getFunctionBody(), torq_hl::Executor::Slice,
+            TorqHw::get().getSliceCount()
         ))) {
         return signalPassFailure();
     }

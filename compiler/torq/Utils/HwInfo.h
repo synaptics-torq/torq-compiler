@@ -28,9 +28,8 @@ struct HwInfo {
         breg_width = 8,
         bdat_width = breg_width, // bdat_width is used by hw example to be easy to understand
         qram_width = 8,
-        act_limit = 4,  // TODO: rename to act_groups ?
-        act_width = 16, // TODO: rename to act_count as for mac_count ?
-        slice_count = 2,
+        act_limit = 4,                    // TODO: rename to act_groups ?
+        act_width = 16,                   // TODO: rename to act_count as for mac_count ?
         hdim_count = 8,                   // Max number of HDIMs in a MemNDL
         hdim_max_count = ((1 << 28) - 1), // Max countr value for an HDIMs in a MemNDL
         // Derived constants

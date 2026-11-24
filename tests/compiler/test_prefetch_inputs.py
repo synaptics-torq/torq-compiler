@@ -1,3 +1,4 @@
+import re
 import subprocess
 from pathlib import Path
 
@@ -72,3 +73,54 @@ def test_constant_load_moves_over_a_view(torq_compiler, tmp_path):
     load = next(i for i, line in enumerate(lines) if "memref<100000xi8> to" in line)
     wait = next(i for i, line in enumerate(lines) if "torq_hl.wait_program" in line)
     assert load < wait, "the constant load did not move in front of the first wait_program"
+
+
+# Two independent slice programs of 1000 cycles each, both first placed on slice 0.
+def _program(name, size):
+    return f"""
+  %buf_{name} = memref.alloc() : memref<{size}xi8, #lram>
+  %prog_{name} = torq_hl.program "{name}" : !torq_hl.program<slice> {{
+  ^bb0(%arg0: memref<{size}xi8, #lram>):
+    torq_hw.slice_profiling
+      memory : 0 bytes
+      memory_info : ""
+      max_cycle : 1000
+      ndl_cycles : dedr(0) dewr(0) debr(0) deqw(0) cedw(0) cedr(0) ceww(0) cewr(0) cepr(0) acbw(0) acbr(0) acpr(0)
+    torq_hl.return
+  }}
+  %inv_{name}, %code_{name} = torq_hl.create_invocation "{name}" program(%prog_{name} : !torq_hl.program<slice>) on 0 : !torq_hl.invocation<slice>, memref<16xi8>
+  %c_{name} = memref.alloc() : memref<16xi8, #lram>
+  torq_hl.load %code_{name} : memref<16xi8> to %c_{name} : memref<16xi8, #lram> {{element_size_bytes = 16 : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = 1 : i64}}
+  torq_hl.start_program %inv_{name} : !torq_hl.invocation<slice> args(%buf_{name} : memref<{size}xi8, #lram>) code(%c_{name} : memref<16xi8, #lram>) {{arg_accesses = [2 : i32]}}
+  torq_hl.wait_program %inv_{name} : !torq_hl.invocation<slice>"""
+
+
+INDEPENDENT_PROGRAMS = f"""
+#lram = #torq_hl<enc mem_space = lram>
+func.func @f() {{{_program("p0", 1024)}{_program("p1", 2048)}
+  return
+}}
+"""
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("hw, slices", [("SL2610", {0, 1}), ("SR200", {0})])
+def test_programs_run_on_the_slices_of_the_target(torq_compiler, tmp_path, hw, slices):
+    """Independent programs run on both slices at once on SL2610, and all on slice 0 on SR200,
+    which has one slice (synaptics-torq/torq-compiler-dev#2863: a program on slice 1 hung it)."""
+    iree_opt = Path(torq_compiler.file_path).parent / "iree-opt"
+    model = tmp_path / "model.mlir"
+    model.write_text(INDEPENDENT_PROGRAMS)
+    proc = subprocess.run(
+        [
+            str(iree_opt),
+            str(model),
+            f"--torq-hw={hw}",
+            "--pass-pipeline=builtin.module(func.func(torq-prefetch-inputs))",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    used = {int(s) for s in re.findall(r"!torq_hl\.program<slice>\) on (\d+)", proc.stdout)}
+    assert used == slices, proc.stdout

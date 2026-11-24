@@ -15,6 +15,7 @@
 #include "torq/Utils/EncodingUtils.h"
 #include "torq/Utils/InvocationUtils.h"
 #include "torq/Utils/MemoryUtils.h"
+#include "torq/Utils/TorqHw.h"
 
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/Debug.h"
@@ -89,7 +90,8 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
     DmaParams dmaParams{};
     CssParams cssParams{};
     CDmaParams cdmaParams{};
-    SliceParams sparams[HwInfo::slice_count]{};
+    const int64_t sliceCount = TorqHw::get().getSliceCount();
+    SmallVector<SliceParams> sparams(sliceCount, SliceParams{});
 
     for (auto &op : taskOp.getBody().front().getOperations()) {
         if (auto cfgOp = dyn_cast<syna::torq_hw::DmaInCfgOp>(op)) {
@@ -119,7 +121,7 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
         else if (auto sStartOp = dyn_cast<syna::torq_hw::SliceStartOp>(op)) {
 
             auto sid = sStartOp.getId().getSExtValue();
-            if (sid >= HwInfo::slice_count) {
+            if (sid < 0 || sid >= sliceCount) {
                 return sStartOp->emitError("SliceId >= slice count");
             }
 
@@ -140,7 +142,7 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
         else if (auto sWaitOp = dyn_cast<syna::torq_hw::SliceWaitOp>(op)) {
 
             auto sid = sWaitOp.getId().getSExtValue();
-            if (sid >= HwInfo::slice_count) {
+            if (sid < 0 || sid >= sliceCount) {
                 return sWaitOp->emitError("SliceId >= slice count");
             }
             if (!clDisableAsyncSliceWait) {
@@ -202,7 +204,7 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
     dmaParams.mtuXr = clDmaInMtu;
     dmaParams.mtuXw = clDmaOutMtu;
     task.setDmaParams(dmaParams);
-    for (size_t i = 0; i < HwInfo::slice_count; ++i)
+    for (int64_t i = 0; i < sliceCount; ++i)
         task.setSliceParams(i, sparams[i]);
 
     return success();

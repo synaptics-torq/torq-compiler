@@ -73,14 +73,17 @@ namespace {
 // The kernel (MixedQuantMatMulPattern) drains kMqmmDrain bf16 output columns
 // per pass and pads ragged tiles to whole groups; the raise must size
 // wscale/scratch with that same width (the kernel asserts the equality).
-// TileAndFuse splits the N window uniformly across HwInfo::slice_count
-// tiles, so at mark time the window must be a multiple of
-// kMqmmWindowAlign; at materialize time the tile offset/width are checked
-// against kMqmmDrain and the wscale table bounds. If tiling ever stops being
-// a uniform slice_count-way split, the checks fail the match and the matmul
-// falls back to the generic dequant path.
-constexpr int64_t kMqmmDrain = HwInfo::act_width / 2;                  // 8
-constexpr int64_t kMqmmWindowAlign = kMqmmDrain * HwInfo::slice_count; // 16
+// TileAndFuse splits the N window uniformly across the slices of the target,
+// so at mark time the window must be a multiple of mqmmWindowAlign(); at
+// materialize time the tile offset/width are checked against kMqmmDrain and
+// the wscale table bounds. If tiling ever stops being a uniform split across
+// the slices, the checks fail the match and the matmul falls back to the
+// generic dequant path.
+constexpr int64_t kMqmmDrain = HwInfo::act_width / 2; // 8
+
+// The alignment of the N window: one drain group per slice (16 on SL2610, 8 on
+// SR200).
+int64_t mqmmWindowAlign() { return kMqmmDrain * TorqHw::get().getSliceCount(); }
 
 // bf16 <-> float helpers. Blob bytes are little-endian per the ONNX raw_data
 // spec (our producers), so read the 16-bit pattern explicitly LE rather than
@@ -332,11 +335,11 @@ Value padConstToWidth(
 }
 
 // The kernel drains kMqmmDrain output columns per pass and tiling splits
-// the window uniformly across HwInfo::slice_count tiles, so N must be a
-// multiple of kMqmmWindowAlign (= drain * slices; 16 on SL2610). For a
+// the window uniformly across the slices of the target, so N must be a
+// multiple of mqmmWindowAlign() (= drain * slices; 16 on SL2610). For a
 // ragged chain (e.g. a vocab-sized lm_head), rewrite it at mark time into
 // the same chain over constants zero-padded to the next multiple of
-// kMqmmWindowAlign plus a result slice back to N; the driver then marks the
+// mqmmWindowAlign() plus a result slice back to N; the driver then marks the
 // padded chain like any aligned one. Padded columns have scale 0, so they
 // compute to 0 and are discarded by the slice.
 LogicalResult padRaggedChain(
@@ -347,7 +350,7 @@ LogicalResult padRaggedChain(
     Location loc = srcOp.getLoc();
     auto wqTy = cast<RankedTensorType>(wq.parent.getType());
     const int64_t N = wqTy.getDimSize(2);
-    const int64_t N8 = llvm::alignTo(N, kMqmmWindowAlign);
+    const int64_t N8 = llvm::alignTo(N, mqmmWindowAlign());
     if (wqTy.getElementType().isInteger(4) && N % 2 != 0)
         return rw.notifyMatchFailure(srcOp, "cannot pad odd-width i4 rows");
     // require the unfused full-width constants as the direct dequant operands
@@ -539,7 +542,7 @@ LogicalResult matchBlockQuantChain(linalg::BatchMatmulOp srcOp, PatternRewriter 
 
 // Contract check (see kMqmmDrain): the table carries exactly one drain
 // group of slack, and the kernel assumes a drain-aligned tile window.
-// Uniform slice_count-way tiling guarantees both; if tiling ever changes
+// A uniform split across the slices guarantees both; if tiling ever changes
 // out from under the mark-time assumption, fail the match (generic
 // dequant path) instead of mis-sizing the DMA/scratch. A dynamic offset
 // (workgroup-indexed tiling) is not checked here: the baseline behavior
@@ -555,7 +558,7 @@ LogicalResult checkTileAlignmentContract(
         if (*offN < 0 || *offN % kMqmmDrain != 0 || *offN + paddedTn > paddedN)
             return rw.notifyMatchFailure(
                 srcOp, "MQMM alignment contract violated: tile offset/width "
-                       "not drain-aligned (uniform slice_count-way tiling "
+                       "not drain-aligned (uniform split across the slices "
                        "assumed at mark time)"
             );
         return success();
@@ -727,7 +730,7 @@ struct MixedQuantMatmulRewrite final : public OpRewritePattern<linalg::BatchMatm
         // group so TileAndFuse tiles the matmul and fuses the dequant into the
         // tile loop; conversion happens post-tiling on the sliced chain.
         if (_markFuseGroups) {
-            if (c.tn % kMqmmWindowAlign != 0) {
+            if (c.tn % mqmmWindowAlign() != 0) {
                 if (c.outerTn)
                     return rw.notifyMatchFailure(srcOp, "ragged sliced chain");
                 return padRaggedChain(

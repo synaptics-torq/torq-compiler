@@ -149,6 +149,7 @@ struct ListScheduleParams {
     int64_t cap;          // live LRAM bytes the schedule may hold
     int64_t prefetchCap;  // live bytes a load for a far program may push it to
     int64_t urgentStarts; // how many upcoming programs count as near
+    unsigned sliceCount;  // slices of the target that can run a program
 };
 
 /// The block as a dependency graph. Pure ops (allocs, views, invocations, program
@@ -556,10 +557,9 @@ SmallVector<Operation *> listSchedule(
     int64_t live = 0;
     peakLive = 0;
     int64_t t = 0, dmaFree = 0;
-    constexpr unsigned kSlices = HwInfo::slice_count;
-    int64_t sliceEnd[kSlices] = {};
-    int sliceProg[kSlices];
-    std::fill(std::begin(sliceProg), std::end(sliceProg), -1);
+    const unsigned sliceCount = params.sliceCount;
+    SmallVector<int64_t> sliceEnd(sliceCount, 0);
+    SmallVector<int> sliceProg(sliceCount, -1);
     llvm::DenseMap<unsigned, unsigned> progSlice;
 
     // Addresses, with the planner's policy, so a schedule that only fits in bytes
@@ -654,7 +654,7 @@ SmallVector<Operation *> listSchedule(
         bool anyRunning = false;
         int64_t earliestEnd = std::numeric_limits<int64_t>::max();
         int earliestSlice = -1;
-        for (unsigned s = 0; s < kSlices; ++s) {
+        for (unsigned s = 0; s < sliceCount; ++s) {
             if (sliceProg[s] < 0) {
                 if (freeSlice < 0) {
                     freeSlice = s;
@@ -930,6 +930,7 @@ void PrefetchInputsPass::runOnOperation() {
             params.cap = usable * capPercent / 100;
             params.prefetchCap = params.cap * clListPrefetchPercent / 100;
             params.urgentStarts = clListUrgentStarts;
+            params.sliceCount = TorqHw::get().getSliceCount();
             llvm::DenseMap<Operation *, unsigned> sliceOfStart;
             int64_t predicted = 0, peak = 0;
             SmallVector<Operation *> scheduled =

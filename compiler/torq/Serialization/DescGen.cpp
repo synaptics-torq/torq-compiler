@@ -168,6 +168,7 @@ void NssTask::setDmaParams(DmaParams p) {
 }
 
 void NssTask::setSliceParams(size_t sliceId, SliceParams p) {
+    assert(sliceId < TORQ_SLICES && "slice id beyond the NSS task's slices");
     d->cfg.slc_start[sliceId] = p.start;
     d->cfg.slc_wait[sliceId] = p.wait;
     d->cfg.slc_cfg_addr[sliceId] = p.cfgAddr;
