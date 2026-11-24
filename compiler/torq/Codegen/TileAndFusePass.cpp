@@ -1119,14 +1119,14 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         SetVector<Operation *> &producerOps, TilingInfo &tilingInfo
     );
 
-    TileFit fitDualSliceTile(
+    TileFit fitSliceTile(
         TilingInterface tiOp, const SetVector<Operation *> &producerOps,
         const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainConstSizes,
         SmallVector<Operation *> &heavyConvs, MutableArrayRef<OpFoldResult> tileOffsets,
         MutableArrayRef<OpFoldResult> tileSizes
     );
 
-    TileFit probeSingleSliceHeavyConvs(
+    TileFit probeSingleSliceTile(
         TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
         const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
         ArrayRef<int64_t> iterDomainConstSizes, ArrayRef<OpFoldResult> iterDomainOffsets,
@@ -3004,33 +3004,42 @@ static void updatePatternProducers(TilingInterface tiOp, SetVector<Operation *> 
     }
 }
 
-// Big-weight convs in the tile (`tiOp` and `producerOps`), which LinalgSlicing
-// would dual-slice.
+// Collect weight-heavy convs using the candidate's execution slice count.
 static SmallVector<Operation *>
 collectHeavyConvs(TilingInterface tiOp, const SetVector<Operation *> &producerOps, int sliceCount) {
+    auto isHeavyConv = [sliceCount](Operation *op) {
+        return sliceCount == 1 ? needsChannelAlignment(op) : isWeightHeavyConv(op, sliceCount);
+    };
     SmallVector<Operation *> heavyConvs;
-    if (isDualSliceWeightHeavyConv(tiOp, sliceCount))
+    if (isHeavyConv(tiOp))
         heavyConvs.push_back(tiOp);
     for (Operation *producer : producerOps) {
-        if (isDualSliceWeightHeavyConv(producer, sliceCount))
+        if (isHeavyConv(producer))
             heavyConvs.push_back(producer);
     }
     return heavyConvs;
 }
 
-// The tiling the dual-slice probe uses. LinalgSlicing splits a heavy conv's output
-// channels evenly across the slices when a tile is a multiple of sliceCount *
+// Align selected conv channel tiles for the requested slice count.
+// LinalgSlicing splits a heavy conv's output channels evenly across the slices
+// when a tile is a multiple of sliceCount *
 // kGrouping; otherwise it peels a remainder that loads the weights once more.
-// So round those channels down to such a multiple, even at the cost of a tile;
-// the single-slice probe (probeSingleSliceHeavyConvs) keeps the unrounded
-// tiling. A tile of at least one hardware tile per slice rounds to whole
-// hardware tiles: with 84 channels per slice, a yolo26s conv moved 2.3x the DMA
-// bytes of 64 per slice.
-static TilingInfo getDualSliceTilingInfo(
+// So round those channels down to such a multiple, even at the cost of a tile.
+// A tile of at least one hardware tile per slice rounds to whole hardware tiles:
+// with 84 channels per slice, a yolo26s conv moved 2.3x the DMA bytes of 64 per
+// slice.
+//
+// With `sliceCount` 1 there is no slice split, so only the rounding to whole
+// hardware tiles applies. A smaller tile keeps its size: rounding it down to a
+// multiple of kGrouping makes the tile-size search accept a size for one tile
+// count that gives one more, uneven tile. For example, 384 channels in 7 tiles
+// of 55 become 52, which needs 8 tiles of 52, the last of 20, where 8 tiles of
+// 48 also fit (an InceptionResNetV2 3x3 conv on SR200 ran 55% slower).
+static TilingInfo getAlignedTilingInfo(
     TilingInterface tiOp, TilingInfo tilingInfo, const SetVector<Operation *> &producerOps,
     ArrayRef<Operation *> heavyConvs, int sliceCount, ArrayRef<int64_t> iterDomainConstSizes
 ) {
-    const int64_t granularity = sliceCount * kGrouping;
+    const int64_t granularity = sliceCount == 1 ? kConvOutputChannelTile : sliceCount * kGrouping;
     const int64_t hwGranularity = sliceCount * kConvOutputChannelTile;
     for (Operation *conv : heavyConvs) {
         SmallVector<std::optional<int64_t>> domains = getConvOutputDomains(tiOp, conv, producerOps);
@@ -3064,28 +3073,40 @@ void TileAndFusePass::resetTilingInfoAndProducerOps(
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
 }
 
-// Find a tile size that fits `tiOp` and `producerOps` in memory, with the heavy
-// convs dual-sliced as LinalgSlicing would. Sets `heavyConvs` to those convs.
+// Find a tile size that fits `tiOp` and `producerOps` in memory. Sets
+// `heavyConvs` to the convs modeled with dual slicing, or clears it for
+// single-slice execution.
 //
-// Dual-sliced, every slice of a heavy conv reads the whole input tile. The real
-// pipeline first tries loading it once for all the slices (FoldConvert's slice
-// buffer sharing; LinalgSlicing leaves the input producer outside the forall for
-// it). Probing without that charges one input copy per slice and shrinks the
-// dual-slice tile far below what fits, so probe the dual-slice candidate with
-// the same sharing as the real pipeline's first attempt: a tile that fits there
-// needs no fallback. The single-slice probe and all other probes keep the
-// plain pipeline.
-TileFit TileAndFusePass::fitDualSliceTile(
+// With slicing enabled on a multi-slice target, heavy convs are first tiled for
+// dual-slice execution. The real pipeline tries loading their input once for
+// all slices (FoldConvert's slice-buffer sharing; LinalgSlicing leaves the input
+// producer outside the forall for it). Probe with the same sharing so this fit
+// matches the real pipeline's first attempt. With slicing disabled or one slice,
+// fit directly with single-slice channel alignment and no shared slice buffers.
+TileFit TileAndFusePass::fitSliceTile(
     TilingInterface tiOp, const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     ArrayRef<int64_t> iterDomainConstSizes, SmallVector<Operation *> &heavyConvs,
     MutableArrayRef<OpFoldResult> tileOffsets, MutableArrayRef<OpFoldResult> tileSizes
 ) {
+    if (clDisableSlicing || this->sliceCount == 1) {
+        heavyConvs.clear();
+        // Align selected convs to one hardware tile. Leave heavyConvs empty: they
+        // do not need shared slice buffers or the dual-versus-single-slice probe.
+        auto alignedConvs = collectHeavyConvs(tiOp, producerOps, 1);
+        return fitTileToMemory(
+            tiOp, producerOps,
+            getAlignedTilingInfo(
+                tiOp, tilingInfo, producerOps, alignedConvs, 1, iterDomainConstSizes
+            ),
+            iterDomainConstSizes, tileOffsets, tileSizes
+        );
+    }
     heavyConvs = collectHeavyConvs(tiOp, producerOps, this->sliceCount);
     probeWithSharedSliceBuffers_ = !heavyConvs.empty();
     llvm::scope_exit stopSharingSliceBuffers([&] { probeWithSharedSliceBuffers_ = false; });
     return fitTileToMemory(
         tiOp, producerOps,
-        getDualSliceTilingInfo(
+        getAlignedTilingInfo(
             tiOp, tilingInfo, producerOps, heavyConvs, this->sliceCount, iterDomainConstSizes
         ),
         iterDomainConstSizes, tileOffsets, tileSizes
@@ -3114,7 +3135,7 @@ static bool tilesOnlyHeavyConvChannels(
     return true;
 }
 
-// The dual-slice probe (fitDualSliceTile) lets LinalgSlicing dual-slice big-weight
+// The dual-slice probe (fitSliceTile) lets LinalgSlicing dual-slice big-weight
 // convs. Each slice keeps its own weight copy, which can force a smaller tile that
 // re-streams the weights. Probe again with such convs on one slice, and keep
 // them there only when that needs fewer tiles.
@@ -3122,14 +3143,15 @@ static bool tilesOnlyHeavyConvChannels(
 // `tileFit`, `tileOffsets` and `tileSizes` are the dual-slice result. Returns the
 // chosen fit; when single-slice wins, the heavy convs keep kSingleSliceAttr and
 // `tileOffsets`/`tileSizes` hold the single-slice tile.
-TileFit TileAndFusePass::probeSingleSliceHeavyConvs(
+TileFit TileAndFusePass::probeSingleSliceTile(
     TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
     const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     ArrayRef<int64_t> iterDomainConstSizes, ArrayRef<OpFoldResult> iterDomainOffsets,
     ArrayRef<OpFoldResult> iterDomainSizes, TileFit tileFit, SmallVector<OpFoldResult> &tileOffsets,
     SmallVector<OpFoldResult> &tileSizes
 ) {
-    if (heavyConvs.empty() || (tileFit != TileFit::FitsShrunk && tileFit != TileFit::NoFit) ||
+    if (clDisableSlicing || heavyConvs.empty() ||
+        (tileFit != TileFit::FitsShrunk && tileFit != TileFit::NoFit) ||
         tilesOnlyHeavyConvChannels(tiOp, heavyConvs, producerOps, iterDomainConstSizes, tileSizes))
         return tileFit;
 
@@ -3138,11 +3160,16 @@ TileFit TileAndFusePass::probeSingleSliceHeavyConvs(
         conv->setAttr(kSingleSliceAttr, UnitAttr::get(context));
 
     SmallVector<OpFoldResult> singleOffsets(iterDomainOffsets), singleSizes(iterDomainSizes);
+    // Keep the candidate's existing spatial minimums and tiling heuristics,
+    // while aligning heavy-convolution channels for its single-slice execution.
+    TilingInfo singleTilingInfo =
+        getAlignedTilingInfo(tiOp, tilingInfo, producerOps, heavyConvs, 1, iterDomainConstSizes);
     TileFit singleFit = fitTileToMemory(
-        tiOp, producerOps, tilingInfo, iterDomainConstSizes, singleOffsets, singleSizes
+        tiOp, producerOps, singleTilingInfo, iterDomainConstSizes, singleOffsets, singleSizes
     );
     int64_t dualCount = countTiles(tileFit, tileSizes, tilingInfo, iterDomainConstSizes);
-    int64_t singleCount = countTiles(singleFit, singleSizes, tilingInfo, iterDomainConstSizes);
+    int64_t singleCount =
+        countTiles(singleFit, singleSizes, singleTilingInfo, iterDomainConstSizes);
     LLVM_DEBUG(
         llvm::dbgs() << "  heavy-weight conv tiles: dual-slice=" << dualCount
                      << " single-slice=" << singleCount << "\n"
@@ -3278,10 +3305,10 @@ void TileAndFusePass::tileAndFuse(
 
     // Find a tile size that fits tiOp in memory, together with all the
     // candidate producers in MaxProducers mode (pattern-fuse-group members are
-    // always included by extractOpsForMemoryCheck). Heavy convs are probed
-    // dual-sliced first, see fitDualSliceTile.
+    // always included by extractOpsForMemoryCheck). With multiple slices enabled,
+    // heavy convs are probed dual-sliced first; see fitSliceTile.
     SmallVector<Operation *> heavyConvs;
-    TileFit tileFit = fitDualSliceTile(
+    TileFit tileFit = fitSliceTile(
         tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
     );
 
@@ -3301,7 +3328,7 @@ void TileAndFusePass::tileAndFuse(
         // fitTileToMemory expects the full iteration domain as the starting tile.
         tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
         tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
-        tileFit = fitDualSliceTile(
+        tileFit = fitSliceTile(
             tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
         );
     }
@@ -3314,14 +3341,14 @@ void TileAndFusePass::tileAndFuse(
         tileBudgetPercent_ = -1;
         tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
         tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
-        tileFit = fitDualSliceTile(
+        tileFit = fitSliceTile(
             tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
         );
     }
 
     // Dual-sliced heavy convs keep a weight copy per slice; keep them on one
     // slice instead when that needs fewer tiles.
-    tileFit = probeSingleSliceHeavyConvs(
+    tileFit = probeSingleSliceTile(
         tiOp, heavyConvs, producerOps, tilingInfo, *iterDomainConstSizes, iterDomainOffsets,
         iterDomainSizes, tileFit, tileOffsets, tileSizes
     );

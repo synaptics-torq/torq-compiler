@@ -66,7 +66,13 @@ constexpr llvm::StringLiteral kPrefetchTileBudgetAttr = "torq-prefetch-tile-budg
 // The weight is sized for one 64-output-channel hardware tile per slice, not the
 // whole filter. This only selects the convs that get the second probe; one it
 // misses keeps dual slicing, as on main. Depthwise and NHWC convs are not probed.
-bool isDualSliceWeightHeavyConv(Operation *op, int64_t sliceCount);
+bool isWeightHeavyConv(Operation *op, int64_t sliceCount);
+
+/// Select NCHW convs for single-slice channel alignment when one hardware
+/// tile's weights exceed one quarter of LRAM. Alignment can free space for
+/// larger spatial tiles and reduce repeated weight loads. The cutoff is a
+/// heuristic, not a memory-fit limit.
+bool needsChannelAlignment(Operation *op);
 
 // True when every tile (or slice) reads the whole source of `sliceOp`. Fusing its
 // producer into the loop would recompute the full result once per tile, so

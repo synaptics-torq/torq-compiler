@@ -178,6 +178,83 @@ def test_heavy_conv_tiled_on_channels_uses_both_slices(torq_compiler, tmp_path):
     )
 
 
+def _heavy_conv_flags(slices, disable_slicing=False):
+    # Pin memory independently of the checkout's default SL2610 configuration.
+    flags = [
+        f"--torq-hw=0:256:{slices}:coral_v1:nss_v1",
+        *COMMON_FLAGS[1:],
+        "--verify",
+    ]
+    if disable_slicing:
+        flags.append("--torq-disable-slicing")
+    return flags
+
+
+def _heavy_conv_loop_steps(dump):
+    constants = {}
+    loops = []
+    for line in dump.splitlines():
+        for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : index", line):
+            constants[name] = int(value)
+        for upper, step in re.findall(r"scf.for %\w+ = %\w+ to (%\w+) step (%\w+)", line):
+            loops.append((constants[upper], constants[step]))
+    assert loops, f"no tile loops in dispatch:\n{dump}"
+    return loops
+
+
+@pytest.mark.ci
+def test_heavy_conv_single_slice_fallback_is_hardware_aligned(torq_compiler, tmp_path):
+    # Check that the multi-slice target selects single-slice execution with
+    # hardware-aligned channel tiles and spatial reuse.
+    # A larger spatial domain forces spatial tiling as well as channel tiling,
+    # making the single-slice candidate cheaper than keeping two weight copies.
+    mlir = HEAVY_CONV.replace("20x20x256", "40x40x256").replace("10x10x512", "20x20x512")
+    dump = dispatch_dump_after(
+        torq_compiler, tmp_path, mlir, "torq-tile-and-fuse", timeout=180,
+        flags=_heavy_conv_flags(2),
+    )
+    assert re.search(r'linalg\.conv_2d_nchw_fchw .*"torq-single-slice"', dump), dump
+    steps = _heavy_conv_loop_steps(dump)
+    assert (512, 64) in steps, f"single-slice fallback lost hardware alignment: {steps}"
+    assert (20, 3) in steps, f"single-slice fallback lost spatial reuse: {steps}"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("input_side", [20, 40])
+def test_disabled_slicing_matches_single_slice_tiles(torq_compiler, tmp_path, input_side):
+    # Check that disabling slicing gives the same tile plan as native one-slice
+    # execution. The larger fixture also checks channel alignment independently,
+    # so both paths cannot lose alignment together and still pass.
+    mlir = HEAVY_CONV.replace("20x20x256", f"{input_side}x{input_side}x256").replace(
+        "10x10x512", f"{input_side // 2}x{input_side // 2}x512"
+    )
+    dumps = []
+    for slices, disabled in [(1, False), (2, True)]:
+        dump = dispatch_dump_after(
+            torq_compiler, tmp_path, mlir, "torq-tile-and-fuse", timeout=180,
+            flags=_heavy_conv_flags(slices, disabled),
+        )
+        assert "torq-single-slice" not in dump, dump
+        dumps.append(dump)
+    native_steps = _heavy_conv_loop_steps(dumps[0])
+    # The 40x40 input needs spatial tiling and exercises channel alignment to
+    # 64-channel hardware blocks. The 20x20 case can select a sub-64 channel
+    # tile, so it checks only agreement with disabled slicing below.
+    if input_side == 40:
+        # Loop entries are (upper bound, step). This conv has 512 output
+        # channels; no other loop domain in this fixture has that extent.
+        channel_steps = [step for upper, step in native_steps if upper == 512]
+        # Require a channel loop so an absent loop cannot make all() pass.
+        assert channel_steps, f"no native single-slice channel loop: {native_steps}"
+        # A positive step below 512 splits the channels into multiple tiles.
+        # Divisibility by 64 checks hardware alignment while allowing larger
+        # aligned tiles, such as 128, if tile selection improves.
+        assert all(0 < step < 512 and step % 64 == 0 for step in channel_steps), (
+            f"native single-slice channel tiles lost hardware alignment: {channel_steps}"
+        )
+    assert native_steps == _heavy_conv_loop_steps(dumps[1])
+
+
 # SiLU as torch lowers it: x * sigmoid(x). Both mul inputs are live, but they
 # are functions of one value, so this is a gate, not a residual add.
 SILU = """

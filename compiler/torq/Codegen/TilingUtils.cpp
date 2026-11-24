@@ -63,17 +63,29 @@ bool isNchwFchwConv(Operation *op) {
     return isa_and_present<linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp>(op);
 }
 
-bool isDualSliceWeightHeavyConv(Operation *op, int64_t sliceCount) {
-    if (!isNchwFchwConv(op) || sliceCount <= 1)
-        return false;
+/// Return the weight bytes for one 64-output-channel hardware tile.
+static std::optional<int64_t> getWeightTileBytes(Operation *op) {
+    if (!isNchwFchwConv(op))
+        return std::nullopt;
     auto filterTy =
         dyn_cast<RankedTensorType>(cast<linalg::LinalgOp>(op).getDpsInputs()[1].getType());
     if (!filterTy || filterTy.getRank() != 4)
-        return false;
+        return std::nullopt;
     int64_t elementBytes = llvm::divideCeil(filterTy.getElementTypeBitWidth(), 8);
-    int64_t packedWeight = kConvOutputChannelTile * filterTy.getDimSize(1) *
-                           filterTy.getDimSize(2) * filterTy.getDimSize(3) * elementBytes;
-    return packedWeight * sliceCount > TorqHw::get().getLramSize() / 2;
+    return kConvOutputChannelTile * filterTy.getDimSize(1) * filterTy.getDimSize(2) *
+           filterTy.getDimSize(3) * elementBytes;
+}
+
+bool needsChannelAlignment(Operation *op) {
+    std::optional<int64_t> weightBytes = getWeightTileBytes(op);
+    return weightBytes && *weightBytes > TorqHw::get().getLramSize() / 4;
+}
+
+bool isWeightHeavyConv(Operation *op, int64_t sliceCount) {
+    if (sliceCount <= 1)
+        return false;
+    std::optional<int64_t> weightBytes = getWeightTileBytes(op);
+    return weightBytes && *weightBytes * sliceCount > TorqHw::get().getLramSize() / 2;
 }
 
 bool readsWholeSourceEveryTile(tensor::ExtractSliceOp sliceOp) {

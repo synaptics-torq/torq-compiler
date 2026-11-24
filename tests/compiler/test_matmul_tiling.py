@@ -6,7 +6,7 @@ import pytest
 from torq.testing.iree import MODELS_DIR
 
 
-def _tile(torq_compiler, tmp_path, fixture, mode="only-patterns", extra=()):
+def _tile(torq_compiler, tmp_path, fixture, mode="only-patterns", extra=(), hw="SL2610"):
     output = tmp_path / f"{fixture}-{len(extra)}.mlir"
     # Use torq-compile's initialized dialect registry, but run only the isolated
     # preprocessing passes: no ONNX folding or later loop peeling can hide the
@@ -18,7 +18,7 @@ def _tile(torq_compiler, tmp_path, fixture, mode="only-patterns", extra=()):
         [
             str(torq_compiler.file_path),
             str(MODELS_DIR / "tiling" / f"{fixture}.mlir"),
-            "--torq-hw=SL2610",
+            f"--torq-hw={hw}",
             "--compile-from=abi",
             "--compile-to=preprocessing",
             f"--iree-preprocessing-pass-pipeline=builtin.module(func.func({passes}))",
@@ -67,10 +67,21 @@ def test_fused_extract_keeps_legacy_tile_shape(torq_compiler, tmp_path, mode):
 
 
 @pytest.mark.ci
-def test_conv_fallback_preserves_spatial_minimum(torq_compiler, tmp_path):
-    ir = _tile(torq_compiler, tmp_path, "conv-fallback")
-    assert _loop_steps(ir) == [4, 1, 1]
-    assert "tensor<1x4x1x1xbf16>" in ir
+@pytest.mark.parametrize("hw", ["SL2610", "SR200"])
+def test_conv_fallback_preserves_spatial_minimum(torq_compiler, tmp_path, hw):
+    # Check that memory-fitting fallback shrinks channels without regrowing the
+    # spatial tile on either target. The exact channel size may change.
+    # The four-slice pass override forces a channel floor of 16 on either target.
+    # The first shrink pass reaches H=W=1 without fitting. The fallback must
+    # reduce F below that floor and leave H=W=1 during grow-back. F depends on
+    # LRAM capacity and the probe's buffer costs, so it is not fixed at four.
+    ir = _tile(torq_compiler, tmp_path, "conv-fallback", hw=hw)
+    steps = _loop_steps(ir)
+    assert len(steps) == 3, steps
+    channels, height, width = steps
+    assert 0 < channels < 16
+    assert (height, width) == (1, 1)
+    assert f"tensor<1x{channels}x1x1xbf16>" in ir
 
 
 @pytest.mark.ci

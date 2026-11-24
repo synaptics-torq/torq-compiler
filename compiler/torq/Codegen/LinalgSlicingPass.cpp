@@ -104,7 +104,7 @@ scf::SCFTileAndFuseOptions::ControlFnTy getControlFn(IntegerAttr fuseGroup, size
         // slice would load its own copy of the whole input.
         if (readsWholeSourceEveryTile(sliceOp) &&
             llvm::any_of(sliceOp->getUsers(), [](Operation *user) {
-                return isDualSliceWeightHeavyConv(user, TorqHw::get().getSliceCount());
+                return isWeightHeavyConv(user, TorqHw::get().getSliceCount());
             }))
             return std::nullopt;
 
