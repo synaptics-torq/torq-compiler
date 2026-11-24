@@ -774,6 +774,7 @@ class Alu : SliceComponent {
     // N can be any value up to wWidth(wType) (A scalar is also accepted for both input and weight)
     // idata: input tensor data in iram (A scalar is also accepted)
     // wdata: weight tensor data in wram  (A scalar is also accepted)
+    //        a broadcast vector {N:0} is supported: its single value is used for all N inputs
     // acc: accumulate operation
     // return: pram data of shape {ceil(N/act::width), act::width}:pType
     // where pType is int32 for integer input, fp32 for float input

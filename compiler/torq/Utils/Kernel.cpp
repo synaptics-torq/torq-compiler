@@ -406,8 +406,8 @@ static int backDimCount(const Shape &shape) {
 }
 
 // Extract block info from shape of data in IRam.
-// In a rank-2 shape the outer dim is either the gathered blocks (marked by an explicit
-// stride, see gatheredBlockCount()) or the groups (IRAM segments).
+// In a rank-2 shape the outer dim is either the gathered blocks (marked by an explicit stride)
+// or the groups (IRAM segments).
 // In a rank-3 shape the outer dim is the groups, the middle dim is gathered blocks.
 static SGBlockInfo iramBlockInfo(const Shape &shape) {
     assert(shape.size() <= 3 && "Rank >3 not supported");
@@ -1247,12 +1247,17 @@ struct SlicePrivate {
 
     // Internal memory info
     struct Ram {
+        Ram(const std::string &n) : name(n) {}
+        const std::string name;
+
         // DType of each element
         DType elementType{DType::none};
-        // IRAM only: loaded with IRam::loadIndexed() (DEDR set 1 reads indices, not data)
-        bool indexed{};
+
         // Loop nesting level at the point the RAM is loaded
         int loadNesting = -1;
+
+        // IRAM only: loaded with IRam::loadIndexed() (DEDR set 1 reads indices, not data)
+        bool indexed{};
 
         // MLIR values used to load (store) this RAM
         SmallVector<Value> values;
@@ -1262,6 +1267,20 @@ struct SlicePrivate {
 
         // MLIR symbols in the strides used to load (store) this RAM
         SmallVector<Value> symbols;
+
+        void setContentInfo(DType dType, int nesting) {
+            if (loadNesting >= 0) {
+                llvm::errs() << "Error: " << name << " already loaded\n";
+                assert(false && "Already loaded");
+            }
+            elementType = dType;
+            loadNesting = nesting;
+        }
+
+        void clearContentInfo() {
+            loadNesting = -1;
+            elementType = DType::none;
+        }
 
         void usingData(const LData &data, int setId = 0) {
             setId == 0 ? values.push_back(data.value()) : valuesSet1.push_back(data.value());
@@ -1357,10 +1376,10 @@ struct SlicePrivate {
     void cepr(const PData &pdata);
 
     // Internal RAMs info
-    Ram _iram;
-    Ram _wram;
-    Ram _bram;
-    Ram _pram;
+    Ram _iram{"IRAM"};
+    Ram _wram{"WRAM"};
+    Ram _bram{"BRAM"};
+    Ram _pram{"PRAM"};
 
     // Current for-loop stack
     std::vector<Loop> _forStack;
@@ -1556,7 +1575,7 @@ int SlicePrivate::addMemNdlDims(
     }
 
     // Let's start with LDIMs.
-    // We currently handle with LDIMs only the element size and the block.size.
+    // We handle with LDIMs only the element size, block.size and sgGroups.
     // Any other dimension will be handled with HDIMs.
     // With the XY view, the word holds all the groups.
     int wordItems = misalignedSplit ? block.size * block.sgGroups : block.size;
@@ -1571,6 +1590,7 @@ int SlicePrivate::addMemNdlDims(
         else {
             // Use DEQW even-odd split mode
             // Update D tag dim and count with special meaning
+            assert(type == NdlType::DEQW && "EK Internal error");
             assert(block.sgGroups == 2);
             assert(elementSize <= 2);
             ndlDims.back().count = block.sgGroups;
@@ -2648,8 +2668,7 @@ PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, b
         // Implicit 1*bf16 Ws: 1, 1, 1, 1, ... for ACC; 1, -1, 1, -1, ... for SACC
         // Implicit 2*int8 Ws: 1.0, 1.0, 1.0, 1.0, ... for ACC; 1.0, -1.0, 1.0, -1.0, ... for SACC
         WData wdata = isFloat(dataType) ? WData({}, DType::bf16) : WData({2}, DType::int8);
-        _wram.loadNesting = 0;
-        _wram.elementType = wdata.elementType();
+        _wram.setContentInfo(wdata.elementType(), 0);
         cewr(wdata, false, false);
     }
     cedr(idata, 0, transpose);
@@ -2667,7 +2686,8 @@ PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, b
 
     // Remember stack nesting level when pram is loaded
     // Will be overwritten if we are inside a for loop
-    _pram.loadNesting = _forStack.size();
+    assert(_pram.loadNesting == -1 && "PRAM already loaded");
+    _pram.setContentInfo(pdata.elementType(), _forStack.size());
 
     debugData(pdata);
     return pdata;
@@ -2680,7 +2700,7 @@ PData SlicePrivate::aluWAccumulate(const WData &wdata) {
 
     // Input data are not used in w-bypass mode generate cewr only to handle implicit weights
     _wram.elementType = weightType;
-    _iram.elementType = isFloat(weightType) ? DType::bf16 : DType::int8;
+    _iram.setContentInfo(isFloat(weightType) ? DType::bf16 : DType::int8, 0);
     _cfg.alu_d_unsigned = 0xf;
     _cfg.alu_w_unsigned = weightType == DType::uint8   ? 0b1111
                           : weightType == DType::int16 ? 0b101
@@ -2717,7 +2737,6 @@ PData SlicePrivate::aluWAccumulate(const WData &wdata) {
     _cfg.pad_value = isFloat(weightType) ? llvm::bit_cast<int32_t>(1.0f) : 1;
     aluSetNumberFormat(weightType);
     IData idata = IData({}, _iram.elementType);
-    _iram.loadNesting = 0;
     cedr(idata, 0, false);
     cewr(wdata, false, repeatWeight);
 
@@ -2728,7 +2747,7 @@ PData SlicePrivate::aluWAccumulate(const WData &wdata) {
 
     // Remember stack nesting level when pram is loaded
     // Will be overwritten if we are inside a for loop
-    _pram.loadNesting = _forStack.size();
+    _pram.setContentInfo(pdata.elementType(), _forStack.size());
 
     debugData(pdata);
     return pdata;
@@ -2780,10 +2799,6 @@ PData SlicePrivate::aluProductAccumulate(
     // Save a copy of current stack, will be needed later to add N and T dimensions
     _stackCopy = _forStack;
 
-    // Remember stack nesting level when pram is loaded
-    // Will be overwritten if we are inside a for loop
-    _pram.loadNesting = _forStack.size();
-
     // In some cases multiple partials are required to store the ALU result
     int partialElementWidth = isFloat(dataType) ? 2 : weightSize * sizeofType(dataType);
     const int blockSize = backDimCount(iShape) * partialElementWidth;
@@ -2824,6 +2839,10 @@ PData SlicePrivate::aluProductAccumulate(
             pramShape[1].count = outerStride / pramShape[2].count;
         }
     }
+
+    // Remember stack nesting level when pram is loaded
+    // Will be overwritten if we are inside a for loop
+    _pram.setContentInfo(resType, _forStack.size());
 
     PData pdata(pramShape, resType);
     debugData(pdata);
@@ -3231,6 +3250,7 @@ void Slice::store(const LData &output, const QData &data) {
     assert(data.indexes().size() == 0 && "QData can't be indexed during store");
     assert(data.shape().size() == 1 && "Unexpected QData rank during store");
     assert(output.unpaddedDimCount() < 0 && "Padded output not supported");
+    assert(output.subShape().size() <= 2 && "Unexpected output rank");
     checkCompatibility(output, data);
     d->deqw(output);
     d->ref(output);
@@ -3458,9 +3478,7 @@ static IData iramLoadImpl(
     Shape iramShape = data.subShape();
     assert(broadcastDims(iramShape) == 0 && "Broadcast dimensions not supported for IRAM load");
     d->dedr(data, syncMode);
-
-    d->_iram.loadNesting = d->_forStack.size();
-    d->_iram.elementType = data.elementType();
+    d->_iram.setContentInfo(data.elementType(), d->_forStack.size());
     d->_iram.usingData(data, setId);
     d->_iram.indexed = false;
 
@@ -3537,8 +3555,7 @@ IData IRam::loadIndexed(const LData &table, const LData &indices) {
     d->_ndls.add(rowNdl);
     d->_ndls.add(d->memNdl(NdlType::DEDR, indices, true, NdlSyncMode::P));
 
-    d->_iram.loadNesting = d->_forStack.size();
-    d->_iram.elementType = elementType;
+    d->_iram.setContentInfo(elementType, d->_forStack.size());
     d->_iram.usingData(table, 0);
     d->_iram.usingData(indices, 1);
 
@@ -3577,6 +3594,7 @@ IData IRam::load(const GLData &data) {
 
         // HW starts executions from set1, so load second data tensor first
         IData iData1 = iramLoadImpl(this, d, data.ldata()[1][indexes], NdlSyncMode::R, 0);
+        d->_iram.clearContentInfo();
         IData iData0 = iramLoadImpl(this, d, data.ldata()[0][indexes], NdlSyncMode::R, 1);
         assert(iData0.shape() == iData1.shape() && "Stacked load data shape mismatch");
 
@@ -3684,8 +3702,7 @@ WData WRam::load(const LData &data, DType dstType, bool transpose) {
 
     d->dewr(data, !transpose);
 
-    d->_wram.loadNesting = d->_forStack.size();
-    d->_wram.elementType = dstType;
+    d->_wram.setContentInfo(dstType, d->_forStack.size());
     d->_wram.usingData(data);
 
     assert(!isCompressed(dstType) && "Compressed weights must be expanded on load");
@@ -3765,8 +3782,7 @@ BData BRam::load(const LData &data) {
     assert(elType == DType::fp32 && backCnt == 1 || isInt(elType) && backCnt == 2);
     d->debr(data);
 
-    d->_bram.loadNesting = d->_forStack.size();
-    d->_bram.elementType = elType;
+    d->_bram.setContentInfo(elType, d->_forStack.size());
     d->_bram.usingData(data);
     auto bdata = BData(data.subShape(), data.elementType());
     d->acbw(bdata);
