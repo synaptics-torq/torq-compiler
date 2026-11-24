@@ -162,13 +162,41 @@ class MulOpPattern : public OpRewritePattern<linalg::GenericOp> {
             return {};
         };
 
-        Value lhsCst = constValue(lhs);
-        if (lhsCst) {
-            input2 = input1;
-            input1 = lhsCst;
-        }
-        else if (Value rhsCst = constValue(rhs)) {
-            input2 = rhsCst;
+        // True when constValue(v) succeeds, without creating the constant.
+        auto isConst = [&](Value v) {
+            return traceToConstFloat(srcOp, v, SplatPolicy::SingleElement).has_value() ||
+                   (isa<IntegerType>(input1ElementType) &&
+                    traceToConstInt(srcOp, v, SplatPolicy::SingleElement).has_value());
+        };
+
+        // The input that a body operand reads, through an optional extsi as
+        // getElementwiseBinaryOp allows, or null.
+        auto inputOf = [&](Value v) -> Value {
+            if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+                v = ext.getIn();
+            auto arg = dyn_cast<BlockArgument>(v);
+            if (arg && arg.getOwner() == srcOp.getBody() &&
+                arg.getArgNumber() < srcOp.getNumDpsInputs())
+                return srcOp.getDpsInputs()[arg.getArgNumber()];
+            return {};
+        };
+
+        // The constant may be a 1-element tensor input in either position (torch.onnx exports
+        // Mul(constant, x)), so the tensor operand is the input that the other body operand
+        // reads, not the first input. Find it before creating any op: a failed match must leave
+        // the IR unchanged.
+        bool lhsIsCst = isConst(lhs);
+        if (lhsIsCst || isConst(rhs)) {
+            Value other = lhsIsCst ? rhs : lhs;
+            Value tensor = inputOf(other);
+            bool otherIsCst = !tensor && isConst(other);
+            if (!tensor && !otherIsCst)
+                return rewriter.notifyMatchFailure(srcOp, "tensor operand of the mul not found");
+            Value cst = constValue(lhsIsCst ? lhs : rhs);
+            if (otherIsCst)
+                tensor = constValue(other);
+            input1 = lhsIsCst ? cst : tensor;
+            input2 = lhsIsCst ? tensor : cst;
         }
 
         // Float tail fold: for bf16 the ACT computes data * weight + floatBias
