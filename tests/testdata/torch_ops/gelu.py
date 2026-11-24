@@ -13,6 +13,29 @@ def make_gelu_gemma():
     return g.export(g.op("Gelu", x, approximate="tanh", dtype=BF16, shape=[1, 1024, 64]))
 
 
+def make_gelu_tanh_const_first_bf16():
+    """The tanh GELU as torch.onnx (opset 18) exports it, which the GELU fusion doesn't match:
+    x * (0.5 * (1 + tanh(0.7978 * (x + 0.0447 * x^3)))). Three of its multiplies have the 1-element
+    constant first, which used to drop x from the product (the chain returned x / 4). The
+    gelu-tanh-decomposed-bf16-1x196x24 case of regressions.py has its 0-d constants second.
+    """
+    g = OnnxGraph(opset=18)
+    shape = [1, 16, 64]
+    x = g.input("x", BF16, shape)
+
+    def const(value):
+        return g.const([value], BF16)
+
+    def op(op_type, *inputs):
+        return g.op(op_type, *inputs, dtype=BF16, shape=shape)
+
+    cube = op("Mul", op("Mul", x, x), x)
+    inner = op("Add", x, op("Mul", const(0.044715), cube))
+    tanh = op("Tanh", op("Mul", const(0.7978845834732056), inner))
+    half = op("Mul", const(0.5), op("Add", const(1.0), tanh))
+    return g.export(op("Mul", x, half))
+
+
 def make_erf_mlp_dup_lram_load_bf16():
     """PP-OCR MLP regression for duplicate GELU operand loads in LRAM.
 
@@ -43,6 +66,7 @@ def make_erf_mlp_dup_lram_load_bf16():
 CASES = {
     "erf_mlp_dup_lram_load_bf16": make_erf_mlp_dup_lram_load_bf16,
     "gelu-gemma": make_gelu_gemma,
+    "gelu-tanh-const-first-bf16": make_gelu_tanh_const_first_bf16,
 }
 
 CONFIG = {
@@ -60,4 +84,11 @@ CONFIG = {
     # GELU can produce tiny values in the far negative tail, where the true result is already
     # effectively zero. Observed: expected -1.611188e-7, observed -0.0.
     "gelu-gemma": {"comparison": {"epsilon": 2e-5}, "reference": "numpy_gelu_reference_results"},
+    # Each bf16 step of the chain rounds at different points on Torq and in the llvm-cpu reference
+    # (0.0042 % relL2): 1-ulp differences, and up to 0.003 in the negative tail, where 1 + tanh(x)
+    # cancels in bf16 and the relative difference reaches 1. The bug this case guards against
+    # returned x / 4 (79 % relL2).
+    "gelu-tanh-const-first-bf16": {
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.001},
+    },
 }

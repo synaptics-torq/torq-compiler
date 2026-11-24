@@ -95,11 +95,8 @@ Value buildQConvScaleBias(
     if (!bias) {
         int64_t C = convOutTy.getShape()[1];
         auto zeroTy = RankedTensorType::get({C}, rewriter.getI32Type());
-        bias =
-            arith::ConstantOp::create(
-                rewriter, loc, zeroTy, DenseElementsAttr::get(zeroTy, rewriter.getI32IntegerAttr(0))
-            )
-                .getResult();
+        bias = arith::ConstantOp::create(rewriter, loc, zeroTy, rewriter.getZeroAttr(zeroTy))
+                   .getResult();
         LLVM_DEBUG(llvm::dbgs() << "[QConvScaleBias] using zero bias\n");
     }
 

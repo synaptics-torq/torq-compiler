@@ -459,15 +459,16 @@ void replaceUsesAndPropagateType(Value oldVal, Value newVal, PatternRewriter &re
         if (auto loadUser = dyn_cast<syna::torq_hl::LoadOp>(owner)) {
             // Rebuild for any new source, not only a constant: a view of the split constant
             // has new strides, and the old load's stride attributes would read the old layout.
+            // So a failed rebuild is a compiler error, not a fallback to the old load.
             if (&use == &loadUser.getInputMutable()) {
                 rewriter.setInsertionPoint(loadUser);
-                if (succeeded(
-                        createLoadOp(rewriter, loadUser.getLoc(), newVal, loadUser.getOutput())
+                if (failed(createLoadOp(rewriter, loadUser.getLoc(), newVal, loadUser.getOutput())
                     )) {
-                    rewriter.eraseOp(loadUser);
-                    continue;
+                    loadUser.emitError("cannot rebuild the load of a split constant view");
+                    llvm::report_fatal_error("SplitConstantsPass: load rebuild failed");
                 }
-                // If we couldn't create the load, we fall back to just changing its operand
+                rewriter.eraseOp(loadUser);
+                continue;
             }
         }
 
@@ -475,12 +476,14 @@ void replaceUsesAndPropagateType(Value oldVal, Value newVal, PatternRewriter &re
         if (auto copyUser = dyn_cast<syna::torq_hl::HostCopyOp>(owner)) {
             if (&use == &copyUser.getInputMutable()) {
                 rewriter.setInsertionPoint(copyUser);
-                if (succeeded(
+                if (failed(
                         createHostCopyOp(rewriter, copyUser.getLoc(), newVal, copyUser.getOutput())
                     )) {
-                    rewriter.eraseOp(copyUser);
-                    continue;
+                    copyUser.emitError("cannot rebuild the host copy of a split constant view");
+                    llvm::report_fatal_error("SplitConstantsPass: host copy rebuild failed");
                 }
+                rewriter.eraseOp(copyUser);
+                continue;
             }
         }
 

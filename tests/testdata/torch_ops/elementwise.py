@@ -34,6 +34,14 @@ def _make_binary(op, input_0_shape, input_1_shape, *, dtype=BF16, out_dtype=None
     return g.export(g.op(op, a, b, dtype=out_dtype or dtype, shape=shape))
 
 
+def _make_mul_const_first(value, shape, *, dtype=BF16):
+    """Mul(constant, x) with a 1-element constant, the order torch.onnx exports a scalar product
+    in: the constant is the first input of the linalg.generic, broadcast with a (0) map."""
+    g = OnnxGraph(opset=22)
+    x = g.input("x", dtype, shape)
+    return g.export(g.op("Mul", g.const([value], dtype), x, dtype=dtype, shape=shape))
+
+
 def _make_clip(shape, low, high, *, dtype=F32):
     g = OnnxGraph(opset=22)
     x = g.input("x", dtype, shape)
@@ -54,6 +62,7 @@ CASES = {
     "mul-bf16": partial(_make_binary, "Mul", [1, 68, 68, 7], [1, 68, 68, 7]),
     # The second input is broadcast along the second axis
     "mul-scalar": partial(_make_binary, "Mul", [1, 8, 207, 32], [1, 1, 207, 32]),
+    "mul-const-first-bf16": partial(_make_mul_const_first, 0.796875, [1, 16, 64]),
     "Elementwise_eq-bf16": partial(_make_binary, "Equal", [4, 64], [4, 64], out_dtype=np.bool_),
     "Elementwise_gt-bf16": partial(_make_binary, "Greater", [4, 64], [4, 64], out_dtype=np.bool_),
     "Elementwise_gteq-bf16": partial(

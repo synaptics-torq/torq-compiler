@@ -430,10 +430,7 @@ struct QMatmulToFCConvert : public OpRewritePattern<linalg::MatmulOp> {
         // Zero bias when no bias add is present.
         if (!bias) {
             auto zeroTy = RankedTensorType::get({O}, rewriter.getI32Type());
-            bias = arith::ConstantOp::create(
-                       rewriter, loc, zeroTy,
-                       DenseElementsAttr::get(zeroTy, rewriter.getI32IntegerAttr(0))
-            )
+            bias = arith::ConstantOp::create(rewriter, loc, zeroTy, rewriter.getZeroAttr(zeroTy))
                        .getResult();
         }
 

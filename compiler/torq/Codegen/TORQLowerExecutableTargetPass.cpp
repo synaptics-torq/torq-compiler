@@ -323,7 +323,7 @@ void addNssUpToAssignLramAddresses(
     funcPm.addPass(createCanonicalizerPass());
     funcPm.addPass(createCSEPass());
 
-    // always on: only splits flag- or marker-selected constants
+    // always on: splits constants only with --torq-enable-split-constants-optimization
     funcPm.addPass(createSplitConstantsPass());
 
     funcPm.addPass(torq_hl::createTorqHLFoldTableConstantPass());
