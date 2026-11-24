@@ -101,7 +101,8 @@ def pytest_addoption(parser):
     parser.addoption("--torq-chips", action="store", default="sl2610-v1", help="Comma-separated list of chips to compile models for, or all")
     parser.addoption("--torq-compiler-timeout", type=int, default=60*5, help="Timeout in seconds for torq compiler invocations")
     parser.addoption("--torq-runtime-timeout", type=int, default=60*4, help="Timeout in seconds for torq runtime invocations")
-    parser.addoption("--torq-runtime-runs", type=int, default=1, help="Number of times each model runs on a remote board; with more than 1, the first run is a warm-up and the timings are the median of the other runs")
+    parser.addoption("--torq-runtime-runs", type=int, default=1, help="Number of times each model runs on a remote board; with more than 1, the first run is a warm-up and the timings are the median of the other runs (see --torq-runtime-runs-timing)")
+    parser.addoption("--torq-runtime-runs-timing", choices=("median", "min"), default="median", help="With --torq-runtime-runs above 1, each timing is the median or the minimum of the runs after the warm-up (the minimum leaves out the runs that a slow host stretched, e.g. on the FPGA)")
     parser.addoption("--torq-compile-time-profiling-output-dir", default=None, help="Directory to save per-test compile time profiling outputs")
     parser.addoption("--torq-runtime-profiling-output-dir", default=None, help="Directory to save per-test profiling outputs")
     parser.addoption("--torq-bench-control-file", default=None, help="Path to JSON file used to control a board bench deployment")    
@@ -749,6 +750,11 @@ def torq_runtime_runs(request):
     return max(1, request.config.getoption("--torq-runtime-runs"))
 
 
+@versioned_hashable_object_fixture
+def torq_runtime_runs_timing(request):
+    return request.config.getoption("--torq-runtime-runs-timing")
+
+
 @versioned_unhashable_object_fixture
 def torq_mlir_func_name(mlir_model_file):
     return parse_func_name(mlir_model_file)
@@ -832,7 +838,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
                         torq_runtime, runtime_hw_type, torq_runtime_options, enable_torq_buffer_tracing, 
                         enable_hw_test_vectors, torq_runtime_timeout, chip_config, torq_mlir_func_name,
                         enable_runtime_profiling, skip_profile_annotation, torq_compiled_model_debug_info,
-                        torq_benchmark, benchmark_output_dir, torq_runtime_runs, torq_board_software):
+                        torq_benchmark, benchmark_output_dir, torq_runtime_runs, torq_runtime_runs_timing,
+                        torq_board_software):
 
     clear_measurements(versioned_dir)
 
@@ -1030,14 +1037,16 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
                 if profile_span_ns is not None:
                     run_measurements[run_dir]['e2e_inference_time'] = profile_span_ns
 
-            # Drop the warm-up run and report the median of each metric over the other runs, with
-            # the minimum (the target timing) and the standard deviation
+            # Drop the warm-up run and report the median or the minimum (--torq-runtime-runs-timing)
+            # of each metric over the other runs; measurements.json has both, and the standard
+            # deviation
             kept_runs = {d: m for d, m in run_measurements.items() if d.name != 'run_0'}
             all_runs = list(kept_runs.values())
             keys = [key for key in all_runs[0] if all(key in m for m in all_runs)]
-            measurements = {key: statistics.median(m[key] for m in all_runs) for key in keys}
+            medians = {key: statistics.median(m[key] for m in all_runs) for key in keys}
             minimums = {key: min(m[key] for m in all_runs) for key in keys}
             stdevs = {key: statistics.stdev(m[key] for m in all_runs) for key in keys} if len(all_runs) > 1 else {}
+            measurements = minimums if torq_runtime_runs_timing == 'min' else medians
 
             # The run with the lowest total duration gets the xlsx, and its profile, xlsx and
             # trace are the test's profiling outputs
@@ -1050,7 +1059,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
             with open(runs_dir / 'measurements.json', 'w') as fp:
                 json.dump({'runs': {d.name: m for d, m in run_measurements.items()},
                            'warmup': run_measurements.get(runs_dir / 'run_0', {}),
-                           'min': minimums, 'median': measurements, 'stdev': stdevs,
+                           'min': minimums, 'median': medians, 'stdev': stdevs,
+                           'reported': torq_runtime_runs_timing,
                            'min_run': min_run.name}, fp, indent=2)
 
         append_measurements(versioned_dir, measurements)

@@ -84,9 +84,12 @@ jobs:
           # (pushes to main) write their results to ARTIFACT_BUCKET; the others (pull requests,
           # merge queue) write theirs to WIP_ARTIFACT_BUCKET, which they read first, and read
           # ARTIFACT_BUCKET. Both buckets expire their objects 7 days after upload. Tags (releases)
-          # and pull requests with the no-test-cache label compute everything.
+          # and pull requests with the no-test-cache label compute everything. A tag reads no
+          # store and writes its results to a store of its own run (torq-test-cache/runs/<run id>,
+          # which no other run reads): the FPGA and Astra Machina jobs of the run take its compiles
+          # and C model outputs there.
           TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && format('s3://{0}/torq-test-cache', vars.ARTIFACT_BUCKET) || '' }}
-          TORQ_REMOTE_CACHE_WRITE: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && format('s3://{0}/torq-test-cache', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET) || '' }}
+          TORQ_REMOTE_CACHE_WRITE: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (startsWith(github.ref, 'refs/tags/') && format('s3://{0}/torq-test-cache/runs/{1}', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET, github.run_id) || format('s3://{0}/torq-test-cache', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET)) || '' }}
         with:
           # where the build job copied the wheels (see build-torq.yml)
           wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}

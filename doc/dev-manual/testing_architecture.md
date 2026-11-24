@@ -383,7 +383,10 @@ The C-model CI jobs use the store when the ``TEST_CACHE`` repository variable is
 to ``main`` write their results to the artifact bucket (``ARTIFACT_BUCKET``). Pull requests and
 the merge queue write theirs to the bucket of work in progress (``WIP_ARTIFACT_BUCKET``), which
 only they can read, and read both. The buckets keep their objects for 7 days. Runs on tags
-(releases) and pull requests with the ``no-test-cache`` label compute everything.
+(releases) and pull requests with the ``no-test-cache`` label compute everything. A run on a tag
+still shares its compiles and C model outputs with its FPGA and Astra Machina jobs: its C model
+jobs write them to a store of the run (``torq-test-cache/runs/<run id>``), which they and the
+jobs on hardware read, and no other run does.
 
 A session only gets the results it would compute itself, so a developer gets the compiles of
 the CI store only with the same options (CI passes ``--no-phases-dump``), on the same OS (the

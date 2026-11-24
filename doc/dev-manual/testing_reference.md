@@ -82,6 +82,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--extra-torq-compiler-options OPTS`` | Add compiler options to every test |
 | ``--torq-verify-ir`` | Verify the IR after each compiler pass (``torq-compile --verify``), which ``torq-compile`` doesn't do by default. It doesn't change the compiled model, so it's not part of the cache key. CI uses it on ``main``, and on PRs with the ``verify-ir`` label |
 | ``--torq-compiler-timeout S``, ``--torq-runtime-timeout S`` | Time limits of one compilation and one run (default 300 s and 240 s) |
+| ``--torq-runtime-runs N``, ``--torq-runtime-runs-timing median\|min`` | On a board (Astra Machina, emulated, or the FPGA), run each model N times (default 1): the first run is a warm-up, and each timing is the median (default) or the minimum of the other runs. The trace is the one of the fastest run. CI uses 10 runs and the median on Astra Machina, and 3 runs and the minimum on the FPGA, where a slow host stretches single runs |
 | ``--torq-runtime-profiling-output-dir DIR`` | Save a runtime profile of each test |
 | ``--torq-compile-time-profiling-output-dir DIR`` | Save the time of each compiler pass of each test |
 | ``--torq-step-timings FILE`` | Save where the time of each test goes, and print the slowest tests |
@@ -192,6 +193,11 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   ``python3 -m torq.testing.aws_fpga get-timescale --chip-name CHIP``,
   then programs the slot with ``python3 -m torq.testing.aws_fpga load --chip-name CHIP``.
   It passes the factor to the emulator launcher as ``TORQ_TIME_SCALE``.
+- **AWS FPGA runs:** each model runs 3 times, and each timing is the minimum of the 2 runs after
+  the warm-up (``--torq-runtime-runs=3 --torq-runtime-runs-timing=min``). A single run can be
+  many times slower when the emulated board that drives the FPGA gets less of the host's CPU:
+  all its events stretch, the host ones too. The job also writes ``--torq-step-timings`` to
+  ``step_timings.json`` in the artifact ``aws_fpga_profiling_logs_<chip>``.
 - **C model options:** ``--check-xfails``, ``--durations=30``, ``--torq-step-timings``, and
   compile-time profiles. The step timings and profiles are in the artifact
   ``cmodel_compile_profiling_logs_<chip>``.
