@@ -30,6 +30,9 @@ LogicalResult computeStrides(
 // a torq_hl.convert post-step if the destination is non-dense.
 LogicalResult createLoadOp(OpBuilder &builder, Location loc, Value from, Value to);
 
+// Creates a torq_hl.host_copy from `from` to `to`, computing its strides and shape from the types.
+LogicalResult createHostCopyOp(OpBuilder &builder, Location loc, Value from, Value to);
+
 // Custom function used during bufferization to get the memory space attribute of a tensor.
 // Here we return the full enoding attribute of the tensor if present, the createTorqAllocation()
 // function will then use this attribute to infer the actual layout and memspace of the memref

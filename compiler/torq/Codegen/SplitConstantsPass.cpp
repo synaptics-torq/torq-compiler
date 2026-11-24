@@ -457,7 +457,9 @@ void replaceUsesAndPropagateType(Value oldVal, Value newVal, PatternRewriter &re
         }
 
         if (auto loadUser = dyn_cast<syna::torq_hl::LoadOp>(owner)) {
-            if (newVal.getDefiningOp<syna::torq_hl::ConstOp>()) {
+            // Rebuild for any new source, not only a constant: a view of the split constant
+            // has new strides, and the old load's stride attributes would read the old layout.
+            if (&use == &loadUser.getInputMutable()) {
                 rewriter.setInsertionPoint(loadUser);
                 if (succeeded(
                         createLoadOp(rewriter, loadUser.getLoc(), newVal, loadUser.getOutput())
@@ -466,6 +468,19 @@ void replaceUsesAndPropagateType(Value oldVal, Value newVal, PatternRewriter &re
                     continue;
                 }
                 // If we couldn't create the load, we fall back to just changing its operand
+            }
+        }
+
+        // Same for a host copy: its input strides describe the old layout.
+        if (auto copyUser = dyn_cast<syna::torq_hl::HostCopyOp>(owner)) {
+            if (&use == &copyUser.getInputMutable()) {
+                rewriter.setInsertionPoint(copyUser);
+                if (succeeded(
+                        createHostCopyOp(rewriter, copyUser.getLoc(), newVal, copyUser.getOutput())
+                    )) {
+                    rewriter.eraseOp(copyUser);
+                    continue;
+                }
             }
         }
 

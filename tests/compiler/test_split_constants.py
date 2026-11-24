@@ -135,3 +135,69 @@ def test_split_constant_subview(
     got = folded_values(proc.stdout, element_type)
     assert got.shape == expected.shape, proc.stdout
     np.testing.assert_array_equal(got, expected.astype(got.dtype))
+
+
+# A load from a view of a split constant: the outer static subview becomes a new, narrower
+# constant, so the inner view's row stride shrinks from 8 to 4 elements. The load must be
+# rebuilt for that layout; keeping its old input_strides_bytes (16) reads past the new constant.
+LOAD_VIEW_MODULE = """
+func.func @load_view(%i: index) {
+  %c = "torq_hl.const"() <{value = dense<VALUES> : tensor<4x8xbf16>}> : () -> memref<4x8xbf16>
+  %s = memref.subview %c[0, 4] [4, 4] [1, 1] : memref<4x8xbf16> to memref<4x4xbf16, strided<[8, 1], offset: 4>>
+  %v = memref.subview %s[0, %i] [4, 2] [1, 1] : memref<4x4xbf16, strided<[8, 1], offset: 4>> to memref<4x2xbf16, strided<[8, 1], offset: ?>>
+  %a = memref.alloc() : memref<4x2xbf16, #torq_hl<enc mem_space = lram>>
+  torq_hl.load %v : memref<4x2xbf16, strided<[8, 1], offset: ?>> to %a : memref<4x2xbf16, #torq_hl<enc mem_space = lram>> {element_size_bytes = 4 : i64, input_strides_bytes = array<i64: 16>, shape = array<i64: 4>}
+  return
+}
+"""
+
+
+@pytest.mark.ci
+def test_split_constant_load_of_view_restrides(torq_compiler):
+    values = np.arange(32, dtype=np.float32).reshape(4, 8)
+    source = LOAD_VIEW_MODULE.replace("VALUES", mlir_dense(values, "bf16"))
+    optimizer = Path(torq_compiler.file_path).parent / "iree-opt"
+    proc = subprocess.run(
+        [
+            str(optimizer),
+            "--torq-enable-split-constants-optimization",
+            "--pass-pipeline=builtin.module(func.func(torq-split-constants))",
+        ],
+        input=source, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "tensor<4x4xbf16>" in proc.stdout, proc.stdout
+    strides = re.findall(r"torq_hl\.load .*input_strides_bytes = array<i64: (\d+)>", proc.stdout)
+    assert strides == ["8"], proc.stdout
+
+
+# Same for a host copy of the view: its input_strides_bytes must follow the new layout too.
+HOST_COPY_VIEW_MODULE = """
+func.func @host_copy_view(%i: index) {
+  %c = "torq_hl.const"() <{value = dense<VALUES> : tensor<4x8xbf16>}> : () -> memref<4x8xbf16>
+  %s = memref.subview %c[0, 4] [4, 4] [1, 1] : memref<4x8xbf16> to memref<4x4xbf16, strided<[8, 1], offset: 4>>
+  %v = memref.subview %s[0, %i] [4, 2] [1, 1] : memref<4x4xbf16, strided<[8, 1], offset: 4>> to memref<4x2xbf16, strided<[8, 1], offset: ?>>
+  %a = memref.alloc() : memref<4x2xbf16>
+  torq_hl.host_copy %v : memref<4x2xbf16, strided<[8, 1], offset: ?>> to %a : memref<4x2xbf16> {element_size_bytes = 4 : i64, input_strides_bytes = array<i64: 16>, output_strides_bytes = array<i64: 4>, shape = array<i64: 4>}
+  return
+}
+"""
+
+
+@pytest.mark.ci
+def test_split_constant_host_copy_of_view_restrides(torq_compiler):
+    values = np.arange(32, dtype=np.float32).reshape(4, 8)
+    source = HOST_COPY_VIEW_MODULE.replace("VALUES", mlir_dense(values, "bf16"))
+    optimizer = Path(torq_compiler.file_path).parent / "iree-opt"
+    proc = subprocess.run(
+        [
+            str(optimizer),
+            "--torq-enable-split-constants-optimization",
+            "--pass-pipeline=builtin.module(func.func(torq-split-constants))",
+        ],
+        input=source, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "tensor<4x4xbf16>" in proc.stdout, proc.stdout
+    strides = re.findall(r"torq_hl\.host_copy .*input_strides_bytes = array<i64: (\d+)>", proc.stdout)
+    assert strides == ["8"], proc.stdout

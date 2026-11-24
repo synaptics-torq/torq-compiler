@@ -91,8 +91,6 @@ LogicalResult computeStrides(
     return success();
 }
 
-LogicalResult createHostCopyOp(OpBuilder &builder, Location loc, Value from, Value to);
-
 static LogicalResult createStoreOp(OpBuilder &builder, Location loc, Value from, Value to) {
 
     auto fromType = mlir::cast<MemRefType>(from.getType());
