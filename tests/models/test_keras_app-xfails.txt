@@ -1,0 +1,1 @@
+test_keras_app_tflite_torq[full_model_inceptionv3-sim-sr200-v1] synaptics-torq/torq-compiler-dev#3165

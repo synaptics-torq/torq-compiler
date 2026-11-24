@@ -362,11 +362,13 @@ A session on hardware fetches them and never computes them: a test without them 
 counts, the tests that differ (with their first differing elements) and the tests not compared to
 ``FILE`` (the FPGA and Astra Machina CI jobs write it to their job summary). With the store, these
 jobs require ``torq_compiled_model_dir`` and ``torq_cmodel_outputs`` (``--test-cache-require``):
-they run the models the C model jobs compiled, and compare every run.
+they run the models the C model jobs compiled, and compare every run. A test marked
+``no_cmodel_run`` (too slow to run on the C model in CI, which only compiles it) is "not compared",
+and doesn't need ``torq_cmodel_outputs``: it is compared with the framework reference only.
 
 What a test module computes to generate its cases can be cached the same way, with
 ``collection_data(metafunc, name, key, compute)`` in its ``pytest_generate_tests``: e.g. the
-layers of the Keras application models (``test_keras_app.py``) and the traced metadata of the torch
+cases of the Keras application models (``test_keras_app.py``) and the traced metadata of the torch
 models (``generate_traced_torch_model_layers``). Under xdist each worker collects every module,
 so without the store each CI job computes this data again before its first test.
 ``lazy_onnx_layer_cases`` (and ``generate_lazy_onnx_layers_from_hf``) caches only the names of

@@ -14,6 +14,7 @@ test_torch_zoo_turbine.py::test_torch_zoo_turbine[efficientnet_b0_features_Seque
 test_torch_zoo_turbine.py::test_torch_zoo_turbine[efficientnet_b0_full_model-*]
 test_tflite_yolo_od.py::test_yolo_od_tflite_torq[*_full_model-*]
 test_keras_app.py::test_keras_app_tflite_torq[full_model_*]
+test_keras_app.py::test_keras_app_compile[full_model_*]
 test_tflite_yolo_pose.py::test_yolo_pose_tflite_torq[*_full_model-*]
 test_moonshine_models.py::test_onnx_model_torq[*_full_model-*]
 test_torch_zoo_turbine.py::test_torch_zoo_turbine[*_full_model-*]

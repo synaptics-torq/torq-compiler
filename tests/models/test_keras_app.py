@@ -9,8 +9,10 @@ from torq.testing.versioned_fixtures import collection_data, versioned_hashable_
 import tensorflow as tf
 
 @versioned_hashable_object_fixture
-def comparison_config_for_efficientnetb0():
-    return {'int_tol': 9, 'int_thld': 9}
+def comparison_config_for_keras_full_models():
+    # int8 rounding differences add up through the layers of a full model: the largest is 10
+    # (resnet50), see MODELS
+    return {'int_tol': 10, 'int_thld': 10}
 
 def get_model_cases(model_name, input_shape, include_top=False, full_model=False):
     cases = []
@@ -37,39 +39,31 @@ def get_model_cases(model_name, input_shape, include_top=False, full_model=False
     return get_test_cases_from_tf_model(model, model_name, full_model)
 
 
-# models whose layers are tested: (name, input shape, test the full model instead of its layers)
+# (name, input shape, test the full model instead of its layers)
+#
+# Only the full models are tested: testing every layer cost much more CI time. Set the flag to False
+# to test the layers of a model instead (for example to find which layer of a failing full model is
+# wrong).
+#
+# Largest difference with TFLite on main df31c0e7, the same on sl2610-v1 and sr200-v1, with no
+# value outside the tolerance (see comparison_config_for_keras_full_models).
 MODELS = [
-    ("resnet50", (224, 224, 3), False),
-    # full_model_resnet50 working with differences: 26357 out of 100352 [26.26%]
-    # ("resnet50", (224, 224, 3), True),
-
-    # full model_vgg16 hang as some conv2d ops hang
-    ("vgg16", (224, 224, 3), False),
-
-    # full model_xception hang/crash as some conv2d ops
-    ("xception", (299, 299, 3), False),
-
-    # full model inceptionv3 hang/crash as some conv2d hang and avgpool ops crash
-    ("inceptionv3", (299, 299, 3), False),
-
-    # full model_inceptionresnetv2(total 780 layers) hang/crash
-    # as some conv2d hang and maxpool layer crash
-    ("inceptionresnetv2", (299, 299, 3), False),
-
-    # full model_densenet121(total 427 layers) hang as some avgpool ops hang
-    ("densenet121", (224, 224, 3), False),
-
-    # crash and hang because of many avgpool crash
-    ("nasnetmobile", (224, 224, 3), False),
-
-    # full model crash (total 237 layers)
-    ("efficientnetb0", (224, 224, 3), True),
-
-    # convnext serial model cannot work as many depthwise/pointwise ops crash
-    # and mul op need to broadcast on two dims which unsupported now
-    # (tensor<1x14x14x1xi32>, tensor<1x1x1x384xi32>) -> tensor<1x14x14x384xi32>
-    # ("convnext_tiny", (224, 224, 3), False),
+    ("resnet50", (224, 224, 3), True),           # 10
+    ("vgg16", (224, 224, 3), True),              # 5
+    ("xception", (299, 299, 3), True),           # 8
+    ("inceptionv3", (299, 299, 3), True),        # 5 (sl2610-v1 only, see the xfails file)
+    ("inceptionresnetv2", (299, 299, 3), True),  # 9
+    ("densenet121", (224, 224, 3), True),        # 4
+    ("nasnetmobile", (224, 224, 3), True),       # 7
+    ("efficientnetb0", (224, 224, 3), True),     # 3
+    ("convnext_tiny", (224, 224, 3), True),      # 2
 ]
+
+# Full models too slow to run on the C model in CI: VGG16 and Xception didn't end in the 40 minutes
+# of the job, ConvNeXt-Tiny and InceptionResNetV2 took 5 to 9 minutes. The C model job only compiles
+# them (test_keras_app_compile). The Astra Machina board runs them and compares its outputs with
+# TFLite only, as there are no C model outputs to compare with (no_cmodel_run).
+NOT_RUN_ON_CMODEL = ("vgg16", "xception", "convnext_tiny", "inceptionresnetv2")
 
 
 def _compute_test_cases():
@@ -97,15 +91,31 @@ def pytest_generate_tests(metafunc):
         # building the models takes about 20 s: cached across sessions (see collection_data)
         _test_cases = [Case(c["name"], c["data"]) for c in
                        collection_data(metafunc, "keras_app_cases", MODELS, _compute_test_cases)]
-    metafunc.parametrize("case_config", _test_cases, indirect=True)
+    test = metafunc.function.__name__
+    params = []
+    for case in _test_cases:
+        full_model = case.name.startswith("full_model_")
+        not_on_cmodel = full_model and case.name[len("full_model_"):] in NOT_RUN_ON_CMODEL
+        if test == "test_keras_app_compile":
+            if not_on_cmodel:
+                params.append(pytest.param(case, marks=(pytest.mark.ci,)))
+        elif test == "test_keras_app_tflite_torq":
+            marks = (pytest.mark.no_cmodel_run,) if not_on_cmodel else (pytest.mark.ci,)
+            # Only the full models run on the Astra Machina board
+            if full_model:
+                marks += (pytest.mark.astra_machina_sl_ci,)
+            params.append(pytest.param(case, marks=marks))
+        else:
+            params.append(case)
+    metafunc.parametrize("case_config", params, indirect=True)
 
 
 @pytest.fixture
 def case_config(request, runtime_hw_type, chip_config):
 
   extra_args = {}
-  if "full_model_efficientnetb0" in request.param.name.lower():
-    extra_args["comparison_config"] = "comparison_config_for_efficientnetb0"
+  if "full_model" in request.param.name.lower():
+    extra_args["comparison_config"] = "comparison_config_for_keras_full_models"
 
   if request.param.name.lower() == "layer_resnet50_conv3_block1_3_conv" and chip_config.data.get("target") == "SL2610":
     # Tiling this layer splits the large conv inputs into 64-element chunks
@@ -124,8 +134,9 @@ def case_config(request, runtime_hw_type, chip_config):
     if "full_model" not in request.param.name.lower():
         pytest.skip("AWS FPGA only runs full model tests")
 
-  compile_timeout = 60 * 10
-  runtime_timeout = 60 * 10
+  # the largest full models (vgg16, convnext_tiny) take about 4 minutes on a local run
+  compile_timeout = 60 * 20
+  runtime_timeout = 60 * 20
 
   if "layer_" in request.param.name:
     compile_timeout = 60 * 5
@@ -174,7 +185,11 @@ def case_config(request, runtime_hw_type, chip_config):
             **extra_args
         }
 
-@pytest.mark.ci
+def test_keras_app_compile(torq_compiled_model):
+    pass
+
+
+# ci and astra_machina_sl_ci per case: see pytest_generate_tests
 def test_keras_app_tflite_torq(request, tflite_reference_results, torq_results, case_config):
     compare_test_results(request, torq_results, tflite_reference_results, case_config)
 

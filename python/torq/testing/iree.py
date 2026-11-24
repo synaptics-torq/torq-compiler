@@ -1158,6 +1158,11 @@ def torq_results(request, torq_results_dir, mlir_io_spec, benchmark_output_dir,
         # stores them for the runs on hardware (see torq_cmodel_outputs)
         request.getfixturevalue("torq_cmodel_outputs")
     elif runtime_hw_type in cmodel_comparison.COMPARED_HW_TYPES:
+        if request.node.get_closest_marker("no_cmodel_run"):
+            # the C model job doesn't run this test: it has no outputs to compare with, even when
+            # the session requires them (--test-cache-require)
+            cmodel_comparison.record(request, cmodel_comparison.NOT_COMPARED, "no_cmodel_run")
+            return outputs
         try:
             cmodel_outputs = request.getfixturevalue("torq_cmodel_outputs").data
         except _NoCModelOutputs:
