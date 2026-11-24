@@ -854,6 +854,12 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
     // channel cut, where the parent is several times bigger. With too many bad trades the
     // allocator runs out of room and fails with "unable to free enough space for results and
     // operands".
+    //
+    // In a forall that runs its iterations in parallel on the slices, the slices of the parent
+    // that the iterations read are all live at the same time without the swap too. So for a
+    // broadcast that the forall reads right after it, the waste is the part of the parent that
+    // no iteration reads: `parent - copies * slice`, with `copies` from forallSliceCopies. For
+    // the halves of a broadcast that two slices read, it is zero.
     std::optional<Rejection>
     checkResidency(torq_hl::ConvertOp op, tensor::ExtractSliceOp extractOp) const {
 
@@ -866,14 +872,16 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         int64_t elemBytes = llvm::divideCeil(srcTy.getElementTypeBitWidth(), 8);
         int64_t parentBytes = srcTy.getNumElements() * elemBytes;
         int64_t sliceBytes = sliceTy.getNumElements() * elemBytes;
-        int64_t extraBytes = parentBytes - sliceBytes;
+        int64_t copies = forallSliceCopies(op, extractOp);
+        int64_t extraBytes = std::max<int64_t>(parentBytes - copies * sliceBytes, 0);
         int64_t lramSize = lramSizeFor(extractOp, lramSize_);
         int64_t budget = residencyBudget(lramSize);
 
         LLVM_DEBUG(
-            llvm::dbgs() << "SwapExtractAndConvert: residency parent=" << parentBytes << " slice="
-                         << sliceBytes << " extra=" << extraBytes << " budget=" << budget
-                         << " lram=" << lramSize << " type=" << srcTy << "\n"
+            llvm::dbgs() << "SwapExtractAndConvert: residency parent=" << parentBytes
+                         << " slice=" << sliceBytes << " copies=" << copies
+                         << " extra=" << extraBytes << " budget=" << budget << " lram=" << lramSize
+                         << " type=" << srcTy << "\n"
         );
 
         if (extraBytes > budget) {
@@ -881,6 +889,87 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         }
 
         return std::nullopt;
+    }
+
+    // How many disjoint slices of the parent the iterations of the foralls around `extractOp`
+    // read together, when `op` (the parent) is defined outside them; 1 otherwise.
+    //
+    // A dimension the slice cuts must be indexed by its own induction variable of such a forall,
+    // with a lower bound of 0 and a step equal to the slice size, so that the iterations read
+    // side by side slices and never the same element twice. Every other dimension must be taken
+    // at a constant offset. E.g. a forall (0) to (128) step (64) around
+    // `extract_slice %p[0, 0, %iv] [4, 256, 64]` of a 4x256x128 parent reads 2 copies.
+    //
+    // Only for a parent that a torq_hl.broadcast produces for this convert alone, and when no
+    // kernel runs between `op` and the outermost of these foralls. Without the swap each slice
+    // loads its copy while the forall runs and the parent waits in XRAM; with it every swapped
+    // parent stays in LRAM at its full size. One broadcast in front of a sliced matmul is worth
+    // it, but granting the copies to every channel-split read of a conv chain pinned too many
+    // parents at once (xception: LRAM allocation failed with 444560 of 523008 bytes pinned).
+    static int64_t forallSliceCopies(torq_hl::ConvertOp op, tensor::ExtractSliceOp extractOp) {
+
+        if (!op.getInput().getDefiningOp<torq_hl::BroadcastOp>() || !op.getInput().hasOneUse())
+            return 1;
+
+        Operation *outerForall = op->getBlock()->findAncestorOpInBlock(*extractOp);
+        if (!outerForall || !isa<scf::ForallOp>(outerForall) || !op->isBeforeInBlock(outerForall))
+            return 1;
+        for (Operation *it = op->getNextNode(); it != outerForall; it = it->getNextNode()) {
+            bool runsKernel = it->walk([](Operation *nested) {
+                                    return isa<torq_hl::KernelInterface>(nested) &&
+                                                   !isa<torq_hl::ConvertOp>(nested)
+                                               ? WalkResult::interrupt()
+                                               : WalkResult::advance();
+                                }).wasInterrupted();
+            if (runsKernel)
+                return 1;
+        }
+
+        // the induction variables of the enclosing foralls that do not contain `op`, with their
+        // number of iterations
+        DenseMap<Value, int64_t> tripCounts;
+        DenseMap<Value, int64_t> steps;
+        for (auto forallOp = extractOp->getParentOfType<scf::ForallOp>();
+             forallOp && !forallOp->isAncestor(op);
+             forallOp = forallOp->getParentOfType<scf::ForallOp>()) {
+            for (auto [iv, lb, ub, step] : llvm::zip(
+                     forallOp.getInductionVars(), forallOp.getMixedLowerBound(),
+                     forallOp.getMixedUpperBound(), forallOp.getMixedStep()
+                 )) {
+                std::optional<int64_t> lbValue = getConstantIntValue(lb);
+                std::optional<int64_t> ubValue = getConstantIntValue(ub);
+                std::optional<int64_t> stepValue = getConstantIntValue(step);
+                if (!lbValue || !ubValue || !stepValue || *lbValue != 0 || *stepValue <= 0) {
+                    continue;
+                }
+                tripCounts[iv] = llvm::divideCeil(*ubValue, *stepValue);
+                steps[iv] = *stepValue;
+            }
+        }
+        if (tripCounts.empty()) {
+            return 1;
+        }
+
+        ArrayRef<int64_t> parentShape = extractOp.getSourceType().getShape();
+        int64_t copies = 1;
+        SmallPtrSet<Value, 4> usedIvs;
+        for (auto [dim, offset, size] :
+             llvm::enumerate(extractOp.getMixedOffsets(), extractOp.getMixedSizes())) {
+            std::optional<int64_t> sizeValue = getConstantIntValue(size);
+            if (!sizeValue) {
+                return 1;
+            }
+            if (getConstantIntValue(offset)) {
+                continue;
+            }
+            auto iv = dyn_cast<Value>(offset);
+            if (!iv || !tripCounts.contains(iv) || !usedIvs.insert(iv).second ||
+                steps[iv] != *sizeValue || tripCounts[iv] * *sizeValue > parentShape[dim]) {
+                return 1;
+            }
+            copies *= tripCounts[iv];
+        }
+        return copies;
     }
 
     // How many bytes of extra LRAM one swap may pin.
