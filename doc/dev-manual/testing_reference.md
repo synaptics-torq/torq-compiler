@@ -49,7 +49,7 @@ Source: ``pytest.ini`` (``pytest --markers`` lists them).
 | ``ci`` | Run by the C model CI job |
 | ``fpga_ci`` | Run by the AWS FPGA CI job |
 | ``astra_machina_sl_ci`` | Run by the Astra Machina SL board CI job |
-| ``release_only`` | Run by the C model CI job in the merge queue and on ``main``; on a pull request only with the ``run-release-only`` label |
+| ``release_only`` | Run by the CI jobs in the merge queue and on ``main``; on a pull request only with the ``run-release-only`` label |
 | ``not_fpga_ci`` | Not run by the FPGA CI job, even when its test function is ``fpga_ci`` |
 | ``int8``, ``int16`` | Keras op cases of one quantization |
 | ``pooling``, ``conv``, ... | Keras op cases of one family module (the module name) |
@@ -70,6 +70,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--recompute-cache`` | Redo every step, ignoring the cache |
 | ``--debug-cache`` | Print why each cached step is reused or redone |
 | ``--remote-cache-read STORES``, ``--remote-cache-write STORE`` | Read cached results from stores (directories or ``s3://bucket/prefix``, comma-separated), and write the computed ones to a store. Default ``$TORQ_REMOTE_CACHE_READ``, ``$TORQ_REMOTE_CACHE_WRITE`` |
+| ``--test-cache-require FIXTURES`` | Fail a test instead of computing a result of these fixtures (comma-separated) that isn't in the cache; default ``$TORQ_TEST_CACHE_REQUIRE`` |
 | ``--test-cache-summary FILE`` | Append to ``FILE`` (Markdown) how many cached results each test file and fixture reused, fetched from a store and computed |
 | ``--try-xfails`` | Run the known failures, and report those that pass (``XPASS``) |
 | ``--issue ISSUE`` | Run only the tests of the known failures of an issue |
@@ -176,8 +177,8 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | Job (workflow) | Selection | Runtime, chips | Workers |
 |---|---|---|---|
 | C model (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only`` | ``sim``; one job per chip of the ``TEST_CHIPS`` variable | 18, ``--dist worksteal --slow-tests-first`` |
-| AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"`` | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal --slow-tests-first`` |
-| Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci`` | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
+| AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal --slow-tests-first`` |
+| Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
 | torq-lab (``test-torq-lab.yml``) | ``tests/lab/test_lab_*.py``, without the ``torq.testing`` plugin | none | 1 |
 
 - **When:** the C model and torq-lab jobs run on every pull request. The FPGA and board jobs run
@@ -196,7 +197,9 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   ``cmodel_compile_profiling_logs_<chip>``.
 - **Test cache:** with the ``TEST_CACHE`` repository variable, the C model jobs read and write the
   store of shared test results (see [Testing Architecture](testing_architecture.md)); the FPGA and
-  board jobs only read it, mainly for the models the C model jobs compiled.
+  board jobs only read it, and require the models the C model jobs compiled and their C model
+  outputs (``TORQ_TEST_CACHE_REQUIRE``): a test the C model jobs didn't run fails there. With
+  ``skip-test-cmodel``, that means every test whose compile changed.
 - **All jobs** pass ``--tflite-layer-test-generate-full-model-only``. They check out ``extras``
   at the commit of ``scripts/extras.gitlink`` (update it with ``scripts/pin_extras.sh``), and
   upload their results to the test dashboard.
@@ -218,7 +221,7 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | ``test-astra-machina-sl`` | Run the Astra Machina board job |
 | ``skip-test-cmodel`` | Don't run the C model jobs; the FPGA and board jobs still run if labeled |
 | ``skip-test-torq-lab`` | Don't run the torq-lab job |
-| ``run-release-only`` | Run the ``release_only`` tests in the C model jobs |
+| ``run-release-only`` | Run the ``release_only`` tests in the C model, FPGA and board jobs |
 | ``generate-test-status-report`` | Run the known failures too (``--try-xfails``), attach a status report per job, don't fail on test failures |
 | ``test-stage-dashboard`` | Upload the results to the staging dashboard instead of production |
 | ``verify-ir`` | Verify the IR after each compiler pass (``--torq-verify-ir``), as on ``main`` |

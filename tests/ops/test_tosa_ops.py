@@ -15,7 +15,8 @@ HOST_CSS_DIR = "tosa_ops_host_css"
 
 # Settings of single MLIR files: {file name without .mlir, or a glob pattern: settings}.
 # torq_compiler_options are added to those of the case; the settings under "aws_fpga" apply on the
-# AWS FPGA only. Every key must match a file.
+# AWS FPGA only (not compiler options: the FPGA job runs the C model job's compile, and
+# --test-cache-require fails a compile of its own). Every key must match a file.
 CONFIG = {
     # Single-slice tile-and-fuse must W-tile the conv+depthwise group so the depthwise input
     # becomes a W-subview of the producer tile (the regression this test guards); with slicing
@@ -28,8 +29,6 @@ CONFIG = {
     # keep K * max^2 below 2^31.
     "matmul-in-int16-out-int*": {"tweaked_input_data_range": (-4096, 4096)},
     "matmul-notile-m3-k113-n80-i16": {"tweaked_input_data_range": (-4096, 4096)},
-    # Prevent torq-run-module timing out on aws_fpga.
-    "pad_TL_8x8x4": {"aws_fpga": {"torq_compiler_options": ["--iree-input-type=tosa-torq"]}},
     # Identity op is expected to be a no-op, we need to enforce conversion to TorqHL to see the
     # benefits of the pattern and also to test some special features of the ALU and ACT blocks.
     "identity-*": {"torq_compiler_options": ["--torq-enable-tosa-identity=true"]},

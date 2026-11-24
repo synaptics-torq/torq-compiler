@@ -3,7 +3,7 @@ from torq.testing.cases import get_test_cases_from_files
 from torq.testing.iree import list_mlir_files
 from torq.testing.comparison import compare_test_results
 from torq.testing.cases import Case
-from torq.testing.versioned_fixtures import versioned_generated_file_fixture, versioned_hashable_object_fixture, VersionedUncachedData, versioned_unhashable_object_fixture
+from torq.testing.versioned_fixtures import versioned_generated_file_fixture, versioned_hashable_object_fixture, VersionedUncachedData
 from ..models.test_tflite_mbv2 import download_mobilenetv2_model, mbv2_compile_options, mbv2_input_data, _compare_full_model_pair
 
 
@@ -17,10 +17,13 @@ def mbv2_model(request, cache):
     return VersionedUncachedData(data=download_mobilenetv2_model(cache), version="mbv2_model")
 
 
-@versioned_unhashable_object_fixture
+# hashable: its version is the options, so the C model job and the jobs on hardware, which get the
+# same options, share the compiled model in the test cache. It gets the fixtures themselves, not
+# their data.
+@versioned_hashable_object_fixture
 def heterogeneous_extra_compiler_options(request, runtime_hw_type):
     # The QEMU simulator runs the Astra Machina guest runtime on AArch64.
-    if runtime_hw_type in ("astra_machina", "sim", "aws_fpga"):
+    if runtime_hw_type.data in ("astra_machina", "sim", "aws_fpga"):
         return ["--iree-llvmcpu-target-triple=aarch64-unknown-linux-gnu", "--iree-llvmcpu-target-cpu=generic", "--iree-llvmcpu-target-cpu-features=+neon,+crypto,+crc,+dotprod,+rdm,+rcpc,+lse,+sve"]
     else:
         return ["--iree-llvmcpu-target-cpu=host"]

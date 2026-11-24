@@ -3,4 +3,5 @@ test_mlir_files[equal.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#1
 test_mlir_files[equal.mlir-sim-sr200-v1] synaptics-torq/torq-compiler-dev#1389
 test_mlir_files[constantshape.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#1569
 test_mlir_files[i1-bf16.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#1569
+test_mlir_files[cos-coarse-halfpi-64x32xbf16.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3156
 # --- IREE 3.12 upgrade (wip/iree-upgrade-3-12): known failures, fix later ---

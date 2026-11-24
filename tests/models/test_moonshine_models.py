@@ -165,17 +165,16 @@ def pytest_generate_tests(metafunc):
     # same test
     cases = drop_duplicate_cases(cases, onnx_layer_key)
 
-    skip_cmodel = [
-        # timeout on CModel
+    # slow on the C model: it runs there on pushes only, and so on the hardware too (the jobs on
+    # hardware run the models the C model jobs compiled)
+    release_only = [
         "encoder_float_full_model",
     ]
     params = []
     for case in cases:
-        marks = (
-            (pytest.mark.fpga_ci, )
-            if case.name in skip_cmodel
-            else (pytest.mark.ci, pytest.mark.fpga_ci, )
-        )
+        marks = (pytest.mark.ci, pytest.mark.fpga_ci, )
+        if case.name in release_only:
+            marks += (pytest.mark.release_only, )
         # Only the full models run on the Astra Machina board
         if case.name.endswith("_full_model"):
             marks += (pytest.mark.astra_machina_sl_ci, )

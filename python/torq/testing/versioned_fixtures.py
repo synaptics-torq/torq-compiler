@@ -16,6 +16,7 @@ import hashlib
 import importlib.metadata
 import logging
 import subprocess
+import warnings
 import sys
 import os
 from collections import Counter, defaultdict
@@ -46,6 +47,10 @@ def pytest_addoption(parser):
                      help="Store to write the computed results to, and to read first (default: $TORQ_REMOTE_CACHE_WRITE)")
     parser.addoption("--test-cache-summary", default=None,
                      help="Markdown file to append the cache use of the session to, per test file and per fixture (e.g. $GITHUB_STEP_SUMMARY)")
+    parser.addoption("--test-cache-require", default=os.environ.get("TORQ_TEST_CACHE_REQUIRE", ""),
+                     help="Comma-separated fixtures whose results must come from the cache: a test fails instead of "
+                          "computing them (e.g. the jobs on hardware, which run what the C model job compiled; "
+                          "default: $TORQ_TEST_CACHE_REQUIRE)")
 
 logger = logging.getLogger("versioned_fixtures")
 
@@ -54,7 +59,7 @@ _remote = None
 
 
 def pytest_configure(config):
-    global _remote
+    global _remote, _required
 
     if config.getoption("--debug-cache"):
         logger.setLevel(logging.DEBUG)
@@ -64,6 +69,24 @@ def pytest_configure(config):
     write_url = config.getoption("--remote-cache-write").strip()
     if read_urls or write_url:
         _remote = RemoteCache(read_urls, write_url)
+
+    _required = {name.strip() for name in config.getoption("--test-cache-require").split(",") if name.strip()}
+    if _required and _remote is None:
+        raise pytest.UsageError("--test-cache-require needs a store to read from (--remote-cache-read)")
+    if _required and config.getoption("--recompute-cache"):
+        raise pytest.UsageError("--test-cache-require and --recompute-cache exclude each other")
+
+
+# the fixtures whose results must come from the cache (--test-cache-require)
+_required = set()
+
+
+def _require_cached(fun):
+    """Fails the test, instead of computing a result of fun, when it must come from the cache."""
+    if fun.__name__ in _required:
+        pytest.fail(f"{fun.__name__} is not in the test cache, and --test-cache-require doesn't let this "
+                    f"session compute it: did the C model job run this test with the same inputs?",
+                    pytrace=False)
 
 
 def local_only(fun):
@@ -209,14 +232,15 @@ _module_salts = {}
 _code_salts = {}
 
 # torq modules that compute no fixture result: the test cache itself, the timings, the reporting,
-# the list of pytest plugins and the start and stop of the emulated boards (what emulates the boards
-# is in the board software key instead, see BoardsControl._read_board_software). The code salt
-# leaves them out (it still follows their imports), so a change to them doesn't compute every
-# result again. Change _CACHE_FORMAT instead when a change makes the results cached before
+# the bit-exact comparison with the C model, the list of pytest plugins and the start and stop of
+# the emulated boards (what emulates the boards is in the board software key instead, see
+# BoardsControl._read_board_software). The code salt leaves them out (it still follows their
+# imports), so a change to them doesn't compute every result again. Change _CACHE_FORMAT instead when a change makes the results cached before
 # unusable, e.g. how they are stored.
 _NOT_IN_CODE_SALT = {
     "torq/lab/emulator.py",
     "torq/testing/__init__.py",
+    "torq/testing/cmodel_comparison.py",
     "torq/testing/performance.py",
     "torq/testing/remote_cache.py",
     "torq/testing/step_timings.py",
@@ -233,12 +257,20 @@ def _files_hash(root, files):
 
 
 def _gitlink(root, path):
-    """The commit of a submodule in the checkout, without needing the submodule itself."""
+    """
+    The commit of a submodule in the checkout, without needing the submodule itself. The checkout is
+    a safe directory for this command: in a CI job container, git refuses a checkout owned by
+    another user (the host's runner), and every version of the session would then differ from
+    those of the other jobs.
+    """
     try:
-        out = subprocess.run(["git", "ls-tree", "HEAD", path], cwd=root, capture_output=True, text=True,
-                             check=True).stdout.split()
+        out = subprocess.run(["git", "-c", f"safe.directory={root}", "ls-tree", "HEAD", path], cwd=root,
+                             capture_output=True, text=True, check=True).stdout.split()
         return out[2] if len(out) > 2 else "none"
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError) as error:
+        # a warning, so that pytest lists it in its summary
+        warnings.warn(f"the {path} commit is unknown, the cached results of other sessions won't be used: "
+                      f"{getattr(error, 'stderr', '') or error}")
         return "unknown"
 
 
@@ -734,6 +766,7 @@ def versioned_generated_file_fixture(suffix):
                         _record_cache_use(request, fun, "fetched")
                     else:
                         logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_file.file_path}")
+                        _require_cached(fun)
                         fun(**kwargs_data)
                         _store_remote(fun, versioned_file.version, versioned_file.file_path, False)
                         _record_cache_use(request, fun, "computed")
@@ -807,6 +840,8 @@ def versioned_generated_directory_fixture(fun):
                     _record_cache_use(request, fun, "fetched")
                 else:
                     logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_dir.dir_path}")
+
+                    _require_cached(fun)
 
                     # left by an earlier fetch of the same version (e.g. with --recompute-cache)
                     (versioned_dir.dir_path / FROM_REMOTE_CACHE_MARKER).unlink(missing_ok=True)
@@ -970,6 +1005,7 @@ def versioned_cached_data_fixture(fun):
                 _record_cache_use(request, fun, "fetched")
             else:
                 logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_data.file_path}")
+                _require_cached(fun)
                 versioned_data.save(fun(**kwargs_data))
                 _store_remote(fun, versioned_data.version, versioned_data.file_path, False)
                 _record_cache_use(request, fun, "computed")

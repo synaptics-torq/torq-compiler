@@ -17,6 +17,9 @@ permissions:
     contents: read
 
 env:
+  # like the C model jobs (see test-cmodel.yml), which compile and run what this job runs: the
+  # release_only tests run on pushes, and on pull requests with the run-release-only label
+  RUN_RELEASE_ONLY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-release-only')) && 'true' || 'false' }}
   GENERATE_STATUS_REPORT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name || '', 'generate-test-status-report') && 'true' || 'false' }}
   DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
 
@@ -64,6 +67,9 @@ jobs:
           # models the C model jobs compiled: they have the same compile options. This job doesn't
           # write to it: what it computes stays local, and its runs measure the hardware
           TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/torq-test-cache', vars.ARTIFACT_BUCKET) || format('s3://{0}/torq-test-cache,s3://{1}/torq-test-cache', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET)) || '' }}
+          # with the store, run only what the C model job compiled and ran: a test whose compile
+          # or C model outputs aren't in it fails (without the store, it compiles and compares nothing)
+          TORQ_TEST_CACHE_REQUIRE: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && 'torq_compiled_model_dir,torq_cmodel_outputs' || '' }}
         with:
           # where the build job copied the wheels (see build-torq.yml)
           wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}
@@ -78,12 +84,14 @@ jobs:
           aws_fpga_chip: ${{ matrix.chip }}
 
           pytest_args: >-
-            -m "fpga_ci and not not_fpga_ci" -n auto --dist worksteal --slow-tests-first
+            -m "fpga_ci and not not_fpga_ci${{ env.RUN_RELEASE_ONLY != 'true' && ' and not release_only' || '' }}" -n auto --dist worksteal --slow-tests-first
             --torq-runtime-hw-type aws_fpga
             --torq-runtime-timeout=20
             --torq-chips ${{ matrix.chip }}
             --torq-runtime-profiling-output-dir=${{ env.RUNTIME_PROFILING_OUTPUT_DIR }}
             --tflite-layer-test-generate-full-model-only
+            --cmodel-comparison-summary=$GITHUB_STEP_SUMMARY
+            --test-cache-summary=$GITHUB_STEP_SUMMARY
             ${{ env.GENERATE_STATUS_REPORT == 'true' && format('--try-xfails --save-test-status-report-to {0}', env.TEST_STATUS_REPORT_PATH) || '' }}
           ignore_failures: ${{ env.GENERATE_STATUS_REPORT }}
           torq_perf_server: ${{ env.DASHBOARD_SERVER }}

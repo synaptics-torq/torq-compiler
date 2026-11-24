@@ -346,7 +346,23 @@ change of tolerance takes effect. A result fetched from a store doesn't report t
 run times measured when it was computed, and the dashboard bundle lists it in
 ``fetched_results``. ``--test-cache-summary FILE`` appends to ``FILE`` how many results each test
 file and each fixture reused, fetched and computed (the C-model CI jobs write it to their job
-summary).
+summary). ``--test-cache-require FIXTURES`` (default ``$TORQ_TEST_CACHE_REQUIRE``) lists fixtures
+whose results must come from the cache: on a miss, the test fails instead of computing the result.
+It needs a store to read from, and excludes ``--recompute-cache``. Without it, as in a local
+session, a missing result is computed.
+
+The runs on hardware (``aws_fpga``, ``astra_machina``) are also compared bit for bit with the C
+model (``cmodel_comparison.py``): a ``sim`` session stores the outputs of each run as
+``torq_cmodel_outputs``, under a version that has only what the outputs depend on (the compiled
+model, the inputs, the function, the chip, the runtime options and the host runtime, which links
+the C model), not the hardware type, the timeout, the number of runs, the profiling or the emulator.
+A session on hardware fetches them and never computes them: a test without them in the stores is
+"not compared". The result doesn't change the outcome of the test: it is the
+``cmodel_comparison`` property of the test, and ``--cmodel-comparison-summary FILE`` appends the
+counts, the tests that differ (with their first differing elements) and the tests not compared to
+``FILE`` (the FPGA and Astra Machina CI jobs write it to their job summary). With the store, these
+jobs require ``torq_compiled_model_dir`` and ``torq_cmodel_outputs`` (``--test-cache-require``):
+they run the models the C model jobs compiled, and compare every run.
 
 What a test module computes to generate its cases can be cached the same way, with
 ``collection_data(metafunc, name, key, compute)`` in its ``pytest_generate_tests``: e.g. the
@@ -443,7 +459,8 @@ duration matters. The framework has three tools for it:
   spread over the workers.
 - **Run the slowest tests less often.** A test with the ``release_only`` marker runs in the C
   model job in the merge queue and on ``main``, but on a pull request only with the
-  ``run-release-only`` label.
+  ``run-release-only`` label. The FPGA and Astra Machina jobs follow the same rule, as they run
+  what the C model jobs compiled.
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test
   plan usually share one function: every Keras op case is ``fpga_ci`` because
   ``test_keras_model_torq`` is. The ``not_fpga_ci`` marker removes one case from the FPGA job
@@ -462,6 +479,7 @@ The plugin is in ``python/torq/testing/``; the modules are loaded by
 | ``versioned_fixtures.py`` | The cache | the module docstring, ``versioned_cached_data_fixture`` |
 | ``cases.py`` | ``Case`` (from ``torq.lab``), ``drop_duplicate_cases`` | the module docstring |
 | ``comparison.py`` | ``compare_test_results`` | ``compare_test_results`` |
+| ``cmodel_comparison.py`` | Bit-exact comparison of the runs on hardware with the C model outputs | the module docstring, ``torq_cmodel_outputs`` in ``iree.py`` |
 | ``tensorflow.py``, ``tflite_layer_tests.py`` | Keras and TFLite models, TFLite layer extraction, TFLite references | ``tflite_mlir_model_file``, ``tflite_reference_results`` |
 | ``onnx.py`` | ONNX models, ONNX Runtime references; the layer extraction is in ``torq.lab`` (``torq/lab/model_tools/extraction/onnx/layers.py``) | ``onnx_mlir_model_file``, ``generate_onnx_layers_from_hf`` |
 | ``torch.py``, ``torch_turbine.py`` | PyTorch export, traced layers, PyTorch references | ``generate_torch_layers_from_model`` |

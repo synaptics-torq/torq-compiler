@@ -14,10 +14,9 @@ HOST_CSS_DIR = "linalg_ops_host_css"
 @pytest.fixture(params=get_test_cases_from_files(
     list_mlir_files("linalg_ops") + list_mlir_files(HOST_CSS_DIR)
 ))
-def case_config(request, runtime_hw_type, chip_config):
+def case_config(request, chip_config):
 
     next_chip = (chip_config.data['target'] != "SL2610")
-    aws_fpga = (runtime_hw_type.data == "aws_fpga")
 
     no_negative_input = [
         'sqrt',
@@ -46,9 +45,10 @@ def case_config(request, runtime_hw_type, chip_config):
                           "rescale-per-channel-sliced-i32-i8.mlir",
                           "rescale-per-channel-sliced-transpose-i32-i8.mlir",
                           "rescale-per-channel-sliced-shift-only-i32-i8.mlir"]
-    # Prevent torq-run-module timing out on aws_fpga with specific testcases
-    if aws_fpga:
-        need_input_type_tc += ["reshape-collapse-expand.mlir"]
+    # Tensor-only files: auto-detection finds no input type, the reshape stays in place and runs
+    # as empty dispatches, which time out on aws_fpga (synaptics-torq/torq-compiler-dev#3157).
+    # Same options on every runtime, so the jobs on hardware run the C model job's compile.
+    need_input_type_tc += ["reshape-collapse-expand.mlir"]
 
     extra_args["torq_compiler_options"] = []
     if "exp.mlir" in request.param.name:

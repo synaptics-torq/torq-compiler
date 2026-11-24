@@ -42,6 +42,7 @@ from torq.lab.pipeline.io import (
 )
 
 from .aws_fpga import FpgaSession, RemoteFpgaSession
+from . import cmodel_comparison
 from .dtype_utils import convert_io_dtypes_policy
 from .remote_testing import RemoteTestRunner, setup_dev_board, _default_remote_runner_path, acquire_board_lock, release_board_lock, kill_remote_runner
 from .step_timings import record_step, step
@@ -1151,6 +1152,25 @@ def torq_results(request, torq_results_dir, mlir_io_spec, benchmark_output_dir,
                 f.write(html_content)
             print(f"✓ Generated profiling report: {html_output_path}")
 
+    outputs = _load_torq_outputs(torq_results_dir, mlir_io_spec, convert_io_dtypes_policy)
+
+    if runtime_hw_type == 'sim':
+        # stores them for the runs on hardware (see torq_cmodel_outputs)
+        request.getfixturevalue("torq_cmodel_outputs")
+    elif runtime_hw_type in cmodel_comparison.COMPARED_HW_TYPES:
+        try:
+            cmodel_outputs = request.getfixturevalue("torq_cmodel_outputs").data
+        except _NoCModelOutputs:
+            cmodel_comparison.record(request, cmodel_comparison.NOT_COMPARED)
+        else:
+            difference = cmodel_comparison.compare_exact(outputs, cmodel_outputs)
+            cmodel_comparison.record(request, cmodel_comparison.DIFFERENT if difference else cmodel_comparison.EXACT,
+                                     difference or "")
+
+    return outputs
+
+
+def _load_torq_outputs(torq_results_dir, mlir_io_spec, convert_io_dtypes_policy):
     output_paths = create_output_paths(torq_results_dir, mlir_io_spec.outputs)
 
     if not convert_io_dtypes_policy:
@@ -1164,6 +1184,26 @@ def torq_results(request, torq_results_dir, mlir_io_spec, benchmark_output_dir,
         with open(output_paths[idx], 'rb') as f:
             outputs.append(np.frombuffer(f.read(), dtype=dtype).reshape(tensor_type.shape))
     return outputs
+
+
+class _NoCModelOutputs(Exception):
+    """The C model outputs of a test aren't in the test cache, and only a sim session computes them."""
+
+
+@versioned_cached_data_fixture
+def torq_cmodel_outputs(request, torq_compiled_model, torq_input_data_args, mlir_io_spec, torq_mlir_func_name,
+                        chip_config, torq_runtime, torq_runtime_options, convert_io_dtypes_policy):
+    """
+    The outputs of the run of the test on the C model, for the bit-exact comparison of the runs on
+    hardware (see cmodel_comparison). Their version has only what the outputs depend on, so that the
+    jobs on hardware find them: not the hardware type, the timeout, the number of runs, the profiling
+    or the emulator (torq_results_dir has them). torq_runtime has the C model: the host runtime links
+    it. Only a sim session computes them, from its run: elsewhere, a miss raises _NoCModelOutputs.
+    """
+    if request.getfixturevalue("runtime_hw_type").data != 'sim':
+        raise _NoCModelOutputs()
+    return _load_torq_outputs(request.getfixturevalue("torq_results_dir").dir_path, mlir_io_spec,
+                              convert_io_dtypes_policy)
 
 
 @versioned_hashable_object_fixture
