@@ -208,6 +208,49 @@ bool isRaisedMatmulRowsumAuxiliary(linalg::MatmulOp matmulOp) {
 // bias/scale buffer for the integer path. The bottom-most folded op (truncf
 // or requantize) is replaced with %expand2; the matmul, post-matmul
 // transpose and expand_shape become dead and are DCE'd.
+//
+// The bias add can also come before the expand_shape or the transpose (e.g. a matmul tile
+// [Ow, F] + bias, then expand_shape to [1, Ow, F]), so the channel dim of the plan is mapped
+// back to the FC output by channelDimInFcOutput().
+
+// The dim of the [Ow, F] FC output that the plan's channel dim stands for. That dim belongs to
+// the result of plan.channelDimOp (the fused output if unset): map it back through the
+// expand_shape and transpose ops of the chain from the anchor that come before the chain op
+// reading that result.
+static int64_t channelDimInFcOutput(const FusionPlan &plan) {
+    int64_t dim = *plan.channelDim;
+    Operation *dimOp = plan.channelDimOp;
+    Value fusedOutput = plan.getFusedOutput();
+    SmallVector<Operation *> reshapes;
+    // Walk the chain the way createFusionPlan() does.
+    for (Operation *op = plan.anchor; op->getResult(0) != fusedOutput;) {
+        op = *op->getUsers().begin();
+        if (dimOp && (op == dimOp || llvm::is_contained(op->getOperands(), dimOp->getResult(0))))
+            break;
+        if (isa<tensor::ExpandShapeOp, linalg::TransposeOp>(op))
+            reshapes.push_back(op);
+    }
+    for (Operation *op : llvm::reverse(reshapes)) {
+        if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op)) {
+            for (auto [srcDim, group] : llvm::enumerate(expandOp.getReassociationIndices())) {
+                if (llvm::is_contained(group, dim)) {
+                    dim = srcDim;
+                    break;
+                }
+            }
+        }
+        else {
+            // Result dim i of a linalg.transpose is dim permutation[i] of its input.
+            dim = cast<linalg::TransposeOp>(op).getPermutation()[dim];
+        }
+    }
+    LLVM_DEBUG(
+        llvm::dbgs() << "[" DEBUG_TYPE "] Channel dim " << *plan.channelDim << " -> FC output dim "
+                     << dim << "\n"
+    );
+    return dim;
+}
+
 struct Conv1DMatmulToTorqHlFCPattern : public OpRewritePattern<linalg::MatmulOp> {
   private:
     const int _shift8b;
@@ -433,8 +476,10 @@ struct Conv1DMatmulToTorqHlFCPattern : public OpRewritePattern<linalg::MatmulOp>
         // No per-channel evidence in the chain (e.g. a per-tensor requantization): the
         // bias, which still carries the per-channel zero-point correction, is per
         // output channel F.
-        if (fusionPlanOr->channelDim.value() < 0)
+        if (fusionPlanOr->channelDim.value() < 0) {
             fusionPlanOr->channelDim = 1;
+            fusionPlanOr->channelDimOp = nullptr;
+        }
 
         FailureOr<Value> biasV = computeBiasAndRescaleInfo(
             *fusionPlanOr, fusionPlanOr->channelDim.value(), optionalWeightZpV, scInfo
@@ -444,6 +489,7 @@ struct Conv1DMatmulToTorqHlFCPattern : public OpRewritePattern<linalg::MatmulOp>
             // Default to the channel dim for zero bias, matching getDefaultBiasScale's sizing.
             biasV = getDefaultBiasScale(matmulOp, finalType, rewriter, 1);
             fusionPlanOr->channelDim = 1;
+            fusionPlanOr->channelDimOp = nullptr;
         }
 
         LLVM_DEBUG(
@@ -482,25 +528,8 @@ struct Conv1DMatmulToTorqHlFCPattern : public OpRewritePattern<linalg::MatmulOp>
             auto fcOutType = RankedTensorType::get({Ow, F}, fcElemType);
             Value fcInit = createInitTensor(matmulOp, rewriter, fcOutType);
 
-            bool isBatchBias = fusionPlanOr->channelDim.value() == 0;
-            if (fusionPlanOr->includedExpandShape) {
-                LLVM_DEBUG(
-                    llvm::dbgs() << "[" DEBUG_TYPE
-                                    "] Checking expand_shape reassociation for channel dim\n"
-                );
-                // If there is an expand_shape, the channel dim is not necessarily the first dim of
-                // the fully_connected output. Check the expand_shape reassociation to see if the
-                // channel dim is the first or second dim of the expanded output.
-                auto expandOp = cast<tensor::ExpandShapeOp>(*fusionPlanOr->includedExpandShape);
-                auto reassoc = expandOp.getReassociationIndices();
-                if (reassoc[0].size() >= 2 && reassoc[0][0] == 0 && reassoc[0][1] == 1) {
-                    isBatchBias = fusionPlanOr->channelDim.value() == 0 ||
-                                  fusionPlanOr->channelDim.value() == 1;
-                }
-            }
-            if (fusionPlanOr->includedTranspose) {
-                isBatchBias = !isBatchBias;
-            }
+            // The bias is per row of the [Ow, F] output when its channel dim is dim 0 there.
+            bool isBatchBias = channelDimInFcOutput(*fusionPlanOr) == 0;
 
             // scInfo carries the default output attributes plus any folded
             // truncf/clamp data, so the FC op can consume it unconditionally.

@@ -4608,6 +4608,7 @@ findPerChannelBiasDimsFromBroadcast(FusionPlan &fusionPlan, int64_t &biasChDim) 
             for (int i = 0; i < bcastType.getRank(); i++) {
                 if (!llvm::is_contained(bcastDims, i)) {
                     biasChDim = i;
+                    fusionPlan.channelDimOp = op;
                     LLVM_DEBUG(
                         llvm::dbgs() << "[findPerChannelBiasDimsFromBroadcast] found biasChDim="
                                      << biasChDim << " from linalg.broadcast -> success\n"
@@ -4654,6 +4655,7 @@ findPerChannelBiasDimsFromBroadcast(FusionPlan &fusionPlan, int64_t &biasChDim) 
             }
             if (operandChDim && !ambiguous) {
                 biasChDim = *operandChDim;
+                fusionPlan.channelDimOp = op;
                 LLVM_DEBUG(
                     llvm::dbgs() << "[findPerChannelBiasDimsFromBroadcast] found biasChDim="
                                  << biasChDim << " from a broadcast operand map -> success\n"
@@ -4687,6 +4689,7 @@ findPerChannelBiasDimsFromBroadcast(FusionPlan &fusionPlan, int64_t &biasChDim) 
         });
         if (nonBcastDims.size() == 1) {
             biasChDim = nonBcastDims[0];
+            fusionPlan.channelDimOp = op;
             LLVM_DEBUG(
                 llvm::dbgs() << "[findPerChannelBiasDimsFromBroadcast] found biasChDim="
                              << biasChDim << " -> success\n"

@@ -519,6 +519,10 @@ struct FusionPlan {
     std::optional<Operation *> includedTranspose;
     std::optional<Operation *> includedCollapseShape;
     std::optional<int64_t> channelDim;
+    // The op whose result channelDim is a dim of; nullptr means the fused output. It differs
+    // when the bias was found in a broadcast, or in an op reading it through a broadcast map,
+    // that comes before an included reshape.
+    Operation *channelDimOp = nullptr;
 
     Value getFusedOutput() const {
         if (neededOps.empty()) {
