@@ -445,11 +445,12 @@ def assert_fired(dump, map_substr=None):
         assert map_substr in dump, f"the expected generic form is missing:\n{dump}"
 
 
-# With B > 1 the pass's elementwise binary broadcast normalization follows the
-# rewrite: it materializes the multi-element RHS broadcast and levels the
+# With B > 1 the elementwise binary broadcast normalization (torq-broadcast-elementwise-inputs)
+# follows the rewrite: it materializes the multi-element RHS broadcast and levels the
 # product's maps (it keeps the map form only for the single-element B == 1
 # case). Both end forms are the elementwise product; assert the marker.
 BROADCASTED = "broadcasted = true"
+BROADCAST_PASS = "torq-broadcast-elementwise-inputs"
 
 
 def assert_not_fired(dump, matmul_substr, map_substr):
@@ -489,7 +490,7 @@ def test_fold_scalar_matmul_fires_rank2(torq_compiler, tmp_path):
 def test_fold_scalar_matmul_fires_rank3_batch_gt_1(torq_compiler, tmp_path):
     # Generalization G1: batch extent B > 1 (observed B = 1 at the target site).
     model = matmul_model("fold_r3_b", [3, 4, 1], [3, 1, 1], [3, 4, 1])
-    on = dump_after(torq_compiler, tmp_path, model, "torq-optimize-linalg-for-torq", *CONVERT_DTYPES)
+    on = dump_after(torq_compiler, tmp_path, model, BROADCAST_PASS, *CONVERT_DTYPES)
     assert_fired(on, BROADCASTED)
 
 
@@ -499,7 +500,7 @@ def test_fold_scalar_matmul_fires_on_rank4_onnx(torq_compiler, tmp_path):
     # rank-3 batch_matmul by the importer, so it is a G1 positive (any batch
     # extent), not a distinct op kind: the rewrite must fire.
     model = matmul_model("fold_r4", [1, 4, 11, 1], [1, 4, 1, 1], [1, 4, 11, 1])
-    on = dump_after(torq_compiler, tmp_path, model, "torq-optimize-linalg-for-torq", *CONVERT_DTYPES)
+    on = dump_after(torq_compiler, tmp_path, model, BROADCAST_PASS, *CONVERT_DTYPES)
     assert_fired(on, BROADCASTED)
 
 
@@ -624,6 +625,109 @@ def run_optimize_pass_standalone(torq_compiler, tmp_path, module_text, pass_spec
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, f"iree-opt failed:\n{proc.stderr}"
     return proc.stdout
+
+
+# Equal's rank-1 RHS uses d3, so All must collapse it before materializing the broadcast.
+@pytest.mark.ci
+def test_all_broadcast_collapses_rank_padded_singleton(torq_compiler, tmp_path):
+    module = """
+func.func @main(%lhs: tensor<1x1x30x1xi64>, %rhs: tensor<1xi64>) -> tensor<1x1x30x1xi1> {
+    %empty = tensor.empty() : tensor<1x1x30x1xi1>
+  %copy = linalg.generic {indexing_maps = [
+            affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+            affine_map<(d0, d1, d2, d3) -> (d3)>,
+            affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+            iterator_types = ["parallel", "parallel", "parallel", "parallel"]}
+            ins(%lhs, %rhs : tensor<1x1x30x1xi64>, tensor<1xi64>)
+            outs(%empty : tensor<1x1x30x1xi1>) {
+    ^bb0(%left: i64, %right: i64, %init: i1):
+        %eq = arith.cmpi eq, %left, %right : i64
+        linalg.yield %eq : i1
+    } -> tensor<1x1x30x1xi1>
+    return %copy : tensor<1x1x30x1xi1>
+}
+"""
+    out = run_optimize_pass_standalone(
+                torq_compiler, tmp_path, module,
+                "torq-broadcast-elementwise-inputs,torq-linalg-to-torqhl-conversion",
+    )
+    assert '"torq_hl.broadcast"' in out, out
+    assert '"linalg.generic"' not in out, out
+
+
+@pytest.mark.ci
+def test_same_rank_broadcast_generic_lowers_to_torq_broadcast(torq_compiler, tmp_path):
+        module = """
+func.func @main(%input: tensor<1x1x64xi16>) -> tensor<1x20x64xi16> {
+    %empty = tensor.empty() : tensor<1x20x64xi16>
+    %copy = linalg.generic {indexing_maps = [
+            affine_map<(d0, d1, d2) -> (0, 0, d2)>,
+            affine_map<(d0, d1, d2) -> (d0, d1, d2)>],
+            iterator_types = ["parallel", "parallel", "parallel"]}
+            ins(%input : tensor<1x1x64xi16>) outs(%empty : tensor<1x20x64xi16>) {
+    ^bb0(%in: i16, %out: i16):
+        linalg.yield %in : i16
+    } -> tensor<1x20x64xi16>
+    return %copy : tensor<1x20x64xi16>
+}
+"""
+        out = run_optimize_pass_standalone(
+                torq_compiler, tmp_path, module, "torq-linalg-to-torqhl-conversion"
+        )
+        assert '"torq_hl.broadcast"' in out, out
+        assert '"linalg.generic"' not in out, out
+
+
+# Min/max and comparison kernels require full-shape operands, not implicit broadcasting.
+@pytest.mark.ci
+@pytest.mark.parametrize("body, dtype, result_dtype", [
+    ("arith.minimumf", "bf16", "bf16"),
+    ("arith.maximumf", "bf16", "bf16"),
+    ("arith.minsi", "i16", "i16"),
+    ("arith.maxsi", "i16", "i16"),
+    ("arith.cmpi eq,", "i16", "i1"),
+    ("arith.cmpi sgt,", "i16", "i1"),
+    ("arith.cmpi sge,", "i16", "i1"),
+    ("arith.cmpf oeq,", "bf16", "i1"),
+    ("arith.cmpf ogt,", "bf16", "i1"),
+    ("arith.cmpf oge,", "bf16", "i1"),
+])
+# These kernels require full-shape operands even when the RHS contains only one element.
+@pytest.mark.parametrize("rhs_shape, rhs_map", [
+    ("1x1x4x", "(0, 0, d2)"),
+    ("1x1x1x", "(0, 0, 0)"),
+    ("1x", "(0)"),
+    ("", "()"),
+])
+def test_restricted_elementwise_inputs_fully_broadcast(
+        torq_compiler, tmp_path, body, dtype, result_dtype, rhs_shape, rhs_map):
+    input_type = f"tensor<2x3x4x{dtype}>"
+    output_type = f"tensor<2x3x4x{result_dtype}>"
+    rhs_type = f"tensor<{rhs_shape}{dtype}>"
+    module = f"""
+func.func @main(%lhs: {input_type}, %rhs: {rhs_type}) -> {output_type} {{
+  %empty = tensor.empty() : {output_type}
+  %result = linalg.generic {{indexing_maps = [
+      affine_map<(d0, d1, d2) -> (d0, d1, d2)>,
+      affine_map<(d0, d1, d2) -> {rhs_map}>,
+      affine_map<(d0, d1, d2) -> (d0, d1, d2)>],
+      iterator_types = ["parallel", "parallel", "parallel"]}}
+      ins(%lhs, %rhs : {input_type}, {rhs_type}) outs(%empty : {output_type}) {{
+  ^bb0(%left: {dtype}, %right: {dtype}, %init: {result_dtype}):
+    %value = {body} %left, %right : {dtype}
+    linalg.yield %value : {result_dtype}
+  }} -> {output_type}
+  return %result : {output_type}
+}}
+"""
+    result = run_optimize_pass_standalone(
+        torq_compiler, tmp_path, module, "torq-broadcast-elementwise-inputs"
+    )
+    assert "broadcasted = true" in result
+    # The marker alone would not catch outer axes left at size 1 by innermost-only expansion.
+    assert re.search(
+        rf"ins\([^)]* : {re.escape(input_type)}, {re.escape(input_type)}\)", result
+    ), result
 
 
 @pytest.mark.ci

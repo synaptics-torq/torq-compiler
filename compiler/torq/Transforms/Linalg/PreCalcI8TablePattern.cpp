@@ -293,6 +293,7 @@ class RegionEvaluator {
 struct I8TableRegion {
     linalg::GenericOp root;                 ///< yields the i8 result
     Value source;                           ///< the one varying value, of i8 element type
+    AffineMap sourceMap;                    ///< reads `source` from the root's iteration space
     SmallVector<linalg::GenericOp> members; ///< the generics the rewrite replaces
 };
 
@@ -337,20 +338,34 @@ static bool isCompileTimeScalar(Value value, DenseMap<Value, bool> &memo) {
     return result;
 }
 
-/// Whether `op` maps element i of its varying inputs to element i of its result, which is
-/// what lets one table stand for the whole region.
+/// Whether `map` reads each operand element at a loop index or at index 0 of a unit dim, as an
+/// identity or a broadcast does: every result is a loop dim or the constant 0.
+static bool isIdentityOrBroadcastMap(AffineMap map, ArrayRef<int64_t> operandShape) {
+    if (map.getNumResults() != operandShape.size())
+        return false;
+    for (auto [expr, size] : llvm::zip(map.getResults(), operandShape)) {
+        if (isa<AffineDimExpr>(expr))
+            continue;
+        auto constant = dyn_cast<AffineConstantExpr>(expr);
+        if (!constant || constant.getValue() != 0 || size != 1)
+            return false;
+    }
+    return true;
+}
+
+/// Whether element i of the result of `op` depends only on one element of each varying input,
+/// which is what lets one table stand for the whole region. The input may be read at element
+/// i (identity map) or through a broadcast map, e.g. a [1,H,W,1] value read as [1,H,W,C].
 ///
 /// `inputVaries` says which inputs carry the activation. A constant input is uniform, so any
 /// map over it reads the same value and its map is left unconstrained -- which is what a
 /// rank-reduced broadcast constant needs.
-static bool isElementwiseOnVarying(
-    linalg::GenericOp op, ArrayRef<bool> inputVaries, RankedTensorType rootType
-) {
+static bool isElementwiseOnVarying(linalg::GenericOp op, ArrayRef<bool> inputVaries) {
     if (!isReplayableMap(op))
         return false;
 
     auto resultType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
-    if (!resultType || resultType.getShape() != rootType.getShape())
+    if (!resultType || !resultType.hasStaticShape())
         return false;
 
     SmallVector<AffineMap> maps = op.getIndexingMapsArray();
@@ -359,14 +374,34 @@ static bool isElementwiseOnVarying(
     AffineMap identity = AffineMap::getMultiDimIdentityMap(
         cast<linalg::LinalgOp>(op.getOperation()).getNumLoops(), op.getContext()
     );
-    // The init map has to be the identity as well, or the result element the body computes
-    // is not the one the table would be indexed for.
+    // The init map has to be the identity, or the result element the body computes is not
+    // the one the table would be indexed for.
     if (maps.back() != identity)
         return false;
-    for (auto [index, varies] : llvm::enumerate(inputVaries))
-        if (varies && maps[index] != identity)
+    for (auto [index, varies] : llvm::enumerate(inputVaries)) {
+        if (!varies)
+            continue;
+        auto operandType = dyn_cast<RankedTensorType>(op.getInputs()[index].getType());
+        if (!operandType || !operandType.hasStaticShape() ||
+            !isIdentityOrBroadcastMap(maps[index], operandType.getShape()))
             return false;
+    }
     return true;
+}
+
+/// Whether `op` only copies its input (a copy or a broadcast) or only looks it up in a
+/// constant table: the two ops this pattern emits.
+static bool isCopyOrLookup(linalg::GenericOp op) {
+    Value yielded = yieldedValue(op);
+    if (auto arg = dyn_cast<BlockArgument>(yielded))
+        return arg.getOwner() == op.getBody() && arg.getArgNumber() < op.getNumDpsInputs();
+    auto extract = yielded.getDefiningOp<tensor::ExtractOp>();
+    return extract && matchPattern(extract.getTensor(), m_Constant()) &&
+           llvm::all_of(op.getBody()->without_terminator(), [](Operation &bodyOp) {
+               return isa<arith::IndexCastOp, arith::AddIOp, arith::ConstantOp, tensor::ExtractOp>(
+                   bodyOp
+               );
+           });
 }
 
 /// Whether the region may take `op` over rather than read its result as the activation. A
@@ -379,12 +414,18 @@ static bool isAbsorbable(Value operand) {
 
 /// Collect the region between `source` and `root`, absorbing every generic on the way.
 /// Fails on anything the rewrite cannot reproduce exactly.
-static std::optional<I8TableRegion>
-collectRegion(linalg::GenericOp root, Value source, RankedTensorType rootType) {
+///
+/// Each member is reached from the root's iteration space through a map (the identity for the
+/// root, a broadcast for a member read through a broadcast map), and the source must be reached
+/// through one map on every path: the table is then indexed by that one source element.
+static std::optional<I8TableRegion> collectRegion(linalg::GenericOp root, Value source) {
     DenseMap<Value, bool> foldable;
     SetVector<linalg::GenericOp> members;
+    DenseMap<Operation *, AffineMap> fromRoot;
+    AffineMap sourceMap;
     SmallVector<linalg::GenericOp> worklist{root};
     members.insert(root);
+    fromRoot[root] = AffineMap::getMultiDimIdentityMap(root.getNumLoops(), root.getContext());
 
     while (!worklist.empty()) {
         linalg::GenericOp op = worklist.pop_back_val();
@@ -392,35 +433,61 @@ collectRegion(linalg::GenericOp root, Value source, RankedTensorType rootType) {
         SmallVector<bool> inputVaries;
         for (Value operand : op.getInputs())
             inputVaries.push_back(!isCompileTimeScalar(operand, foldable));
-        if (!isElementwiseOnVarying(op, inputVaries, rootType))
+        if (!isElementwiseOnVarying(op, inputVaries))
             return std::nullopt;
 
-        for (auto [operand, operandVaries] : llvm::zip(op.getInputs(), inputVaries)) {
+        for (auto [index, operand, operandVaries] : llvm::enumerate(op.getInputs(), inputVaries)) {
             // A constant arm is already known to collapse to one scalar; how it is shaped
             // and how many ops build it do not matter, and it stays outside the region.
             if (!operandVaries)
                 continue;
-            if (operand == source)
+            AffineMap operandMap =
+                op.getIndexingMapsArray()[index].compose(fromRoot.lookup(op.getOperation()));
+            if (operand == source) {
+                if (sourceMap && sourceMap != operandMap)
+                    return std::nullopt;
+                sourceMap = operandMap;
                 continue;
+            }
             if (!isAbsorbable(operand))
                 return std::nullopt;
             auto producer = operand.getDefiningOp<linalg::GenericOp>();
-            if (members.insert(producer))
+            // The producer's loops index its result, which this op reads through operandMap.
+            if (members.insert(producer)) {
+                fromRoot[producer] = operandMap;
                 worklist.push_back(producer);
+            }
+            else if (fromRoot.lookup(producer.getOperation()) != operandMap) {
+                return std::nullopt;
+            }
         }
     }
 
     // A lone generic is already a single elementwise op; folding it would only rewrite it as
     // a table, and the pattern would then be handed the result again.
-    if (members.size() < 2)
+    if (members.size() < 2 || !sourceMap)
         return std::nullopt;
-    return I8TableRegion{root, source, members.takeVector()};
+    // A table lookup followed by copies or broadcasts, as this pattern emits for a broadcast
+    // activation, is already one table: rewriting it would only emit the same ops again.
+    if (llvm::all_of(members, isCopyOrLookup))
+        return std::nullopt;
+    // The rewrite broadcasts the table result back to the root's shape with a same-rank
+    // broadcast, so the source must be read as one: result i is d_i, or 0 on a unit dim.
+    if (sourceMap.getNumResults() != sourceMap.getNumDims())
+        return std::nullopt;
+    for (auto [index, expr] : llvm::enumerate(sourceMap.getResults())) {
+        auto dim = dyn_cast<AffineDimExpr>(expr);
+        if (dim ? dim.getPosition() != index : !isa<AffineConstantExpr>(expr))
+            return std::nullopt;
+    }
+    return I8TableRegion{root, source, sourceMap, members.takeVector()};
 }
 
-/// Every value the region could read as its activation: an i8 value shaped like the result,
-/// on a path from `root` backward through generics the region may absorb. Deepest last, so a
-/// caller trying them in reverse tries the largest region first.
-static SmallVector<Value> activationCandidates(linalg::GenericOp root, RankedTensorType rootType) {
+/// Every value the region could read as its activation: an i8 value with a static shape (the
+/// result's, or a smaller one the region broadcasts), on a path from `root` backward through
+/// generics the region may absorb. Deepest last, so a caller trying them in reverse tries the
+/// largest region first.
+static SmallVector<Value> activationCandidates(linalg::GenericOp root) {
     /// A region big enough to exhaust this is not one a quantized activation produces.
     constexpr int kMaxCandidates = 32;
 
@@ -433,7 +500,7 @@ static SmallVector<Value> activationCandidates(linalg::GenericOp root, RankedTen
         linalg::GenericOp op = worklist.pop_back_val();
         for (Value operand : op.getInputs()) {
             auto operandType = dyn_cast<RankedTensorType>(operand.getType());
-            if (operandType && operandType.getShape() == rootType.getShape() &&
+            if (operandType && operandType.hasStaticShape() &&
                 operandType.getElementType().isInteger(8))
                 candidates.insert(operand);
             if (!isAbsorbable(operand))
@@ -459,9 +526,9 @@ static std::optional<I8TableRegion> matchI8TableRegion(linalg::GenericOp root) {
     // intermediate i8 tensor looks exactly like the activation from the root. Taking the
     // deepest one that works keeps the region as large as it can be, and a region that stops
     // short still leaves the pattern a smaller correct fold on the next round.
-    SmallVector<Value> candidates = activationCandidates(root, rootType);
+    SmallVector<Value> candidates = activationCandidates(root);
     for (Value source : llvm::reverse(candidates)) {
-        if (auto region = collectRegion(root, source, rootType))
+        if (auto region = collectRegion(root, source))
             return region;
     }
     return std::nullopt;
@@ -521,17 +588,23 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
             rewriter, loc, DenseElementsAttr::get(tableType, llvm::ArrayRef(table))
         );
 
-        // An elementwise generic mapping each i8 activation to table[value + 128].
-        auto identityMap = rewriter.getMultiDimIdentityMap(outType.getRank());
+        // An elementwise generic mapping each i8 activation to table[value + 128]. It runs at
+        // the activation's shape: the table lowering reads its input as a dense tensor of the
+        // output's shape, so a region that broadcasts the activation is broadcast after the
+        // lookup instead.
+        auto sourceType = cast<RankedTensorType>(region->source.getType());
+        auto lookupType = RankedTensorType::get(sourceType.getShape(), i8Type);
+        auto identityMap = rewriter.getMultiDimIdentityMap(lookupType.getRank());
         SmallVector<AffineMap> maps{identityMap, identityMap};
         SmallVector<utils::IteratorType> iterTypes(
-            outType.getRank(), utils::IteratorType::parallel
+            lookupType.getRank(), utils::IteratorType::parallel
         );
-        Value init = tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();
+        Value init =
+            tensor::EmptyOp::create(rewriter, loc, lookupType.getShape(), i8Type).getResult();
 
         auto lookupOp = linalg::GenericOp::create(
-            rewriter, loc, TypeRange{outType}, ValueRange{region->source}, ValueRange{init}, maps,
-            iterTypes
+            rewriter, loc, TypeRange{lookupType}, ValueRange{region->source}, ValueRange{init},
+            maps, iterTypes
         );
         Block *body = rewriter.createBlock(
             &lookupOp.getRegion(), lookupOp.getRegion().end(), TypeRange{i8Type, i8Type},
@@ -549,7 +622,28 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
             tensor::ExtractOp::create(rewriter, loc, tableConst, ValueRange{biased}).getResult()
         );
 
-        rewriter.replaceOp(root, lookupOp.getResult(0));
+        Value result = lookupOp.getResult(0);
+        if (!region->sourceMap.isIdentity()) {
+            // Broadcast the looked-up values to the root's shape, through the map the region
+            // read the activation with.
+            rewriter.setInsertionPointAfter(lookupOp);
+            auto rootMap = rewriter.getMultiDimIdentityMap(outType.getRank());
+            Value broadcastInit =
+                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();
+            result =
+                linalg::GenericOp::create(
+                    rewriter, loc, TypeRange{outType}, ValueRange{result},
+                    ValueRange{broadcastInit}, SmallVector<AffineMap>{region->sourceMap, rootMap},
+                    SmallVector<utils::IteratorType>(
+                        outType.getRank(), utils::IteratorType::parallel
+                    ),
+                    [](OpBuilder &b, Location l, ValueRange args) {
+                        linalg::YieldOp::create(b, l, ValueRange{args[0]});
+                    }
+                ).getResult(0);
+        }
+
+        rewriter.replaceOp(root, result);
         // Erase explicitly so the driver cannot hand this pattern the same ops again. A
         // member is discovered while its consumer is being walked, so discovery order puts
         // every consumer before its producer and each erase drops the last use of the next;

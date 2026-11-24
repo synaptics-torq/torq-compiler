@@ -60,7 +60,9 @@ LogicalResult ElementWiseBinaryPattern::transform(
         input1.bitCast(toUnsigned(input1.elementType()));
         input2.bitCast(toUnsigned(input2.elementType()));
     }
-    // TODO: handle broadcasting of input tensors
+
+    input1.broadcastAs(output);
+    input2.broadcastAs(output);
 
     // Dimensions of the input data for processing
     struct In : Vectorized {

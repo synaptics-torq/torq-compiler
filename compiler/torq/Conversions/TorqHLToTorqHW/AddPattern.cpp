@@ -43,24 +43,10 @@ LogicalResult AddPattern::transform(torq_hl::AddOp addOp, PatternRewriter &rewri
         return failure();
     }
 
-    // check if input and output shapes match
-    if (params.input1Shape.size() != params.outputShape.size()) {
-        return addOp.emitError() << "Input and output shapes must match, got input shape: "
-                                 << params.input1Shape.size()
-                                 << " and output shape: " << params.outputShape.size();
-    }
-    for (size_t i = 0; i < params.input1Shape.size(); ++i) {
-        if (params.input1Shape[i] != params.outputShape[i]) {
-            // Special case: when output segmentation is enabled, the height dimension
-            // can be larger by 1 (e.g., input = 1x64x33x64xi8 and output = 1x64x34x64xi8).
-            if (i == 2 && addOp.getSegmentOutput() &&
-                params.input1Shape[i] + 1 == params.outputShape[i])
-                continue;
-            return addOp.emitError()
-                   << "Input and output shapes must match, got input shape: "
-                   << params.input1Shape[i] << " and output shape: " << params.outputShape[i];
-        }
-    }
+    // Input and output dimensions should match (except for broadcasting)
+    // Special case: when output segmentation is enabled, the height dimension
+    // can be larger by 1 (e.g., input = 1x64x33x64xi8 and output = 1x64x34x64xi8).
+
     FailureOr<Operation *> sliceTaskOp = failure();
 
     if (addOp.getRhsIsScalar() && params.input2Shape.size() == 1) {
@@ -72,9 +58,6 @@ LogicalResult AddPattern::transform(torq_hl::AddOp addOp, PatternRewriter &rewri
         // input2 is loaded as a data tensor here, so element types must match.
         if (params.type1.getElementType() != params.type2.getElementType())
             return addOp.emitError("Add input element types must match");
-        if (params.input1Shape != params.input2Shape) {
-            return addOp.emitError("Add input shapes must match");
-        }
 
         sliceTaskOp = buildNonScalarTaskOp(params);
     }
@@ -152,6 +135,24 @@ FailureOr<Operation *> buildNonScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &para
     LData biasScale(op.getScaleBias());
     assert(weights.dim(0) == 2);
     assert(biasScale.dim(0) == biasScaleWidth(input1.elementType()));
+
+    auto broadcastInput = [&](LData &input) {
+        bool paddedSegmentHeight = op.getSegmentOutput() &&
+                                   input.shape().size() == output.shape().size() &&
+                                   input.shape().size() > 2 && input.dim(2) + 1 == output.dim(2);
+        if (paddedSegmentHeight) {
+            // Segmented output may pad H by one row. Match the input height in a temporary
+            // target so broadcastAs still validates the other axes; keep the real output shape
+            // unchanged for the subsequent parity partitioning.
+            LData broadcastTarget = output;
+            broadcastTarget.getShape()[2].count = input.dim(2);
+            input.broadcastAs(broadcastTarget);
+            return;
+        }
+        input.broadcastAs(output);
+    };
+    broadcastInput(input1);
+    broadcastInput(input2);
 
     // The ALU MUL mode only supports 16-bit weights, so fp32 tensors are added
     // with the accumulate mode, whose implicit weights are 1.0 (exact for f32).

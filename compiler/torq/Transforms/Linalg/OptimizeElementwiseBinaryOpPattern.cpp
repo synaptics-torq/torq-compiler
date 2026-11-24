@@ -133,8 +133,17 @@ class BroadcastElementwiseBinaryOpPattern : public OpRewritePattern<linalg::Gene
   public:
     using OpRewritePattern::OpRewritePattern;
 
+    static bool isConstScalar(Value input) {
+        auto denseAttr = returnDenseElementAttr(input);
+        if (isa_and_nonnull<arith::ConstantOp>(input.getDefiningOp()) && denseAttr &&
+            denseAttr.getNumElements() == 1) {
+            return true;
+        }
+        return false;
+    }
+
     // `source`, when given, is set to the constant that the rescales were traced to, if any.
-    bool isConstScalarFromRecursiveRescale(const Value &v, Value *source = nullptr) const {
+    static bool isConstScalarFromRecursiveRescale(const Value &v, Value *source = nullptr) {
         Value input = v;
         ScaleInfo scaleInfo;
 
@@ -260,79 +269,45 @@ class BroadcastElementwiseBinaryOpPattern : public OpRewritePattern<linalg::Gene
         }
 
         Operation *eleOp = getElementwiseBinaryOp(srcOp, true);
-
-        arith::ShRSIOp shrsiOp1;
-        bool isRRSOp = isRoundingRightShiftOp(srcOp, shrsiOp1);
-
-        if (!eleOp && !isRRSOp) {
-            return rewriter.notifyMatchFailure(
-                srcOp, "generic op is not expected elementwise binary op\n"
-            );
+        if (arith::ShRSIOp shrsiOp1; isRoundingRightShiftOp(srcOp, shrsiOp1)) {
+            eleOp = shrsiOp1;
         }
-
-        // TODO: add more elementwise binary ops
-        if (eleOp && !isa<arith::AddIOp>(eleOp) && !isa<arith::AddFOp>(eleOp) &&
-            !isa<arith::SubIOp>(eleOp) && !isa<arith::SubFOp>(eleOp) &&
-            !isa<arith::MulIOp>(eleOp) && !isa<arith::MulFOp>(eleOp) &&
-            !isa<arith::DivFOp>(eleOp) && !isa<arith::CmpIOp>(eleOp) &&
-            !isa<arith::MinSIOp>(eleOp) && !isa<arith::MaxSIOp>(eleOp) &&
-            !isa<arith::MinUIOp>(eleOp) && !isa<arith::MaxUIOp>(eleOp) &&
-            !isa<arith::MinimumFOp>(eleOp) && !isa<arith::MaximumFOp>(eleOp) &&
-            !isa<arith::MinNumFOp>(eleOp) && !isa<arith::MaxNumFOp>(eleOp) &&
-            !isa<arith::AndIOp>(eleOp) && !isa<arith::OrIOp>(eleOp) && !isa<arith::XOrIOp>(eleOp)) {
-            return rewriter.notifyMatchFailure(
-                srcOp, "elementwise binary op pattern only supports add/sub/mul/cmp/min/max ..\n"
-            );
+        if (!eleOp) {
+            return rewriter.notifyMatchFailure(srcOp, "not an elementwise binary op\n");
         }
 
         // Logical-not is a unary XOrIOp against a constant; broadcasting its (single)
-        // tensor operand is pointless and would fight the not lowering.
-        if (eleOp && isa<arith::XOrIOp>(eleOp)) {
-            std::string failReason;
-            if (isLogicNotOp(eleOp, failReason)) {
-                return rewriter.notifyMatchFailure(
-                    srcOp, "unary XOrIOp(logical not) op can't be considered as binary op"
-                );
+        // tensor operand is pointless and would break the lowering of logical not
+        if (std::string failReason; isLogicNotOp(eleOp, failReason)) {
+            return rewriter.notifyMatchFailure(
+                srcOp, "unary XOrIOp(logical not) op can't be considered as binary op"
+            );
+        }
+
+        // By default explicitly broadcast only the innermost dimension since in most cases
+        // the HW is not able to do that efficiently
+        BroadcastMode mode = BroadcastMode::Innermost;
+        if (isa<arith::CmpIOp, arith::CmpFOp, arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp,
+                arith::MaxUIOp, arith::MinimumFOp, arith::MaximumFOp, arith::MinNumFOp,
+                arith::MaxNumFOp, arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp>(eleOp)) {
+            // For these ops the HW doesn't support different strides between inputs
+            // (required for implicit broadcast) so we need explicit broadcast on all dimensions
+            mode = BroadcastMode::All;
+        }
+        if ((input1Type.getNumElements() == 1 || input2Type.getNumElements() == 1)) {
+            if (isa<arith::MulIOp, arith::MulFOp>(eleOp)) {
+                return rewriter.notifyMatchFailure(srcOp, "scalar broadcast handled in mul op\n");
             }
-        }
-
-        // Only add/sub need an explicit rank-0 broadcast (they lower to torq_hl.add, which
-        // needs a full-rank first operand); other ops handle scalar broadcast internally.
-        if ((input1Type.getRank() == 0 || input2Type.getRank() == 0) &&
-            !isa_and_nonnull<arith::AddIOp, arith::AddFOp, arith::SubIOp, arith::SubFOp>(eleOp)) {
-            return rewriter.notifyMatchFailure(
-                srcOp, "rank-0 scalar broadcast handled internally for non-add/sub ops\n"
-            );
-        }
-        auto isConstScalar = [&](Value input) {
-            auto denseAttr = returnDenseElementAttr(input);
-            if (isa_and_nonnull<arith::ConstantOp>(input.getDefiningOp()) && denseAttr &&
-                denseAttr.getNumElements() == 1) {
-                return true;
+            if (isa<arith::AddIOp, arith::AddFOp, arith::SubIOp, arith::SubFOp>(eleOp) &&
+                (isConstScalar(input1) || isConstScalar(input2))) {
+                return rewriter.notifyMatchFailure(srcOp, "scalar broadcast handled in add op\n");
             }
-            return false;
-        };
-
-        if (isConstScalar(input1) || isConstScalar(input2)) {
-            return rewriter.notifyMatchFailure(
-                srcOp, "one of input or both input is scalar, no need broadcast\n"
-            );
-        }
-
-        // A single-element multiplier needs no explicit broadcast even when it is a
-        // runtime value: torq_hl.mul takes it as a WRAM operand and broadcasts it in
-        // the kernel (the runtime-scale quantize passes a <1xbf16> the same way).
-        // Materializing one costs a full pass over the result shape.
-        if (isa_and_nonnull<arith::MulIOp, arith::MulFOp>(eleOp) &&
-            (input1Type.getNumElements() == 1 || input2Type.getNumElements() == 1)) {
-            return rewriter.notifyMatchFailure(
-                srcOp, "scalar multiplier is broadcast by the mul kernel\n"
-            );
         }
 
         // TODO: add more recursive scalar input processing for elementwise binary ops
         // right now we only handle add/sub with recurive scalar input processing
-        if (eleOp && (isa<arith::AddIOp>(eleOp) || isa<arith::SubIOp>(eleOp))) {
+        if (isa<arith::AddIOp, arith::SubIOp>(eleOp)) {
+            // Visit both input operands and look for a scalar constant hidden behind a rescale
             for (OpOperand *operand : srcOp.getDpsInputOperands()) {
                 Value source;
                 if (!isConstScalarFromRecursiveRescale(operand->get(), &source))
@@ -363,14 +338,15 @@ class BroadcastElementwiseBinaryOpPattern : public OpRewritePattern<linalg::Gene
             }
         }
 
-        if (failed(broadcastInputs(srcOp, inputs, rewriter))) {
+        SmallVector<AffineMap> inputMaps;
+        if (failed(broadcastInputs(srcOp, inputs, inputMaps, rewriter, mode))) {
             return rewriter.notifyMatchFailure(
                 srcOp, "failed to broadcast inputs for elementwise binary op\n"
             );
         }
 
-        AffineMap m = srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0));
-        SmallVector<AffineMap> newIndexingMaps(inputs.size() + srcOp.getNumDpsInits(), m);
+        SmallVector<AffineMap> newIndexingMaps(inputMaps);
+        newIndexingMaps.push_back(srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0)));
 
         // update the inputs and related attr of srcOp
         rewriter.modifyOpInPlace(srcOp, [&]() {
@@ -391,6 +367,11 @@ void populateOptimizeElementwiseBinaryOpPatterns(
 ) {
     patterns.add<RewriteIfScalarConstantPattern>(context);
     patterns.add<GenericConstantToFillPattern>(context);
+}
+
+void populateBroadcastElementwiseBinaryOpPatterns(
+    MLIRContext *context, RewritePatternSet &patterns
+) {
     patterns.add<BroadcastElementwiseBinaryOpPattern>(context);
 }
 

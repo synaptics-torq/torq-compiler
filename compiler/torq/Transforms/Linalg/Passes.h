@@ -54,6 +54,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createSplitSmallChannelTrans
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createRemoveIsNanPass();
 
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createBroadcastElementwiseInputsPass();
+
 std::unique_ptr<Pass> createDecomposeConvsForHardwarePass();
 
 //----------------------------------------------------------------------------//

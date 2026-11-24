@@ -27,8 +27,17 @@ SmallVector<mlir::Value> collectDynamicShapes(mlir::Region &region);
 /// shape tensor result.
 bool hasReachableDynamicShape(mlir::Value val, mlir::Operation *scopeOp);
 
-LogicalResult
-broadcastInputs(linalg::LinalgOp srcOp, SmallVectorImpl<Value> &inputs, PatternRewriter &rewriter);
+enum class BroadcastMode {
+    ReshapeOnly, // Add size-1 axes without materializing broadcasts.
+    Innermost,   // Expand only the innermost axis; keep outer broadcast axes at size 1.
+    All          // Expand every broadcast axis to match the output shape.
+};
+
+/// Normalizes input ranks and broadcasts according to `mode`; returns the input indexing maps.
+LogicalResult broadcastInputs(
+    linalg::LinalgOp srcOp, SmallVectorImpl<Value> &inputs, SmallVectorImpl<AffineMap> &inputMaps,
+    PatternRewriter &rewriter, BroadcastMode mode
+);
 
 /// Returns true if all indexing maps in op are identity-like
 /// (identity, or broadcast from a size-1 dimension via constant-zero expr).

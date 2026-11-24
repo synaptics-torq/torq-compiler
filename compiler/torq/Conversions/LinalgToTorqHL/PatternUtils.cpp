@@ -4627,6 +4627,39 @@ findPerChannelBiasDimsFromBroadcast(FusionPlan &fusionPlan, int64_t &biasChDim) 
         }
         auto bcastDims = isaBroadcastOpInterface(genericOp);
         if (!bcastDims) {
+            // An elementwise op can read the bias unbroadcast, e.g. 1xC through (0, d1).
+            std::optional<int64_t> operandChDim;
+            bool ambiguous = false;
+            for (OpOperand *operand : genericOp.getDpsInputOperands()) {
+                AffineMap map = genericOp.getMatchingIndexingMap(operand);
+                auto type = dyn_cast<RankedTensorType>(operand->get().getType());
+                if (!type || map.isIdentity() || map.getNumResults() != type.getRank())
+                    continue;
+                SmallVector<int64_t> dims;
+                bool valid = true;
+                for (auto [i, expr] : llvm::enumerate(map.getResults())) {
+                    if (auto dim = dyn_cast<AffineDimExpr>(expr)) {
+                        if (type.getDimSize(i) != 1)
+                            dims.push_back(dim.getPosition());
+                    }
+                    else if (!isa<AffineConstantExpr>(expr) ||
+                             cast<AffineConstantExpr>(expr).getValue() != 0) {
+                        valid = false;
+                    }
+                }
+                if (!valid || dims.size() != 1)
+                    continue;
+                ambiguous |= operandChDim && *operandChDim != dims[0];
+                operandChDim = dims[0];
+            }
+            if (operandChDim && !ambiguous) {
+                biasChDim = *operandChDim;
+                LLVM_DEBUG(
+                    llvm::dbgs() << "[findPerChannelBiasDimsFromBroadcast] found biasChDim="
+                                 << biasChDim << " from a broadcast operand map -> success\n"
+                );
+                return success();
+            }
             LLVM_DEBUG(
                 llvm::dbgs() << "[findPerChannelBiasDimsFromBroadcast] op is not a "
                                 "broadcast op, skipping\n"

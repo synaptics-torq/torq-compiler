@@ -254,8 +254,6 @@ class OptimizeLinalgForTorqPass
 
             populateRaiseIntMeanToPoolingPatterns(ctx, patterns);
 
-            populateOptimizeSelectPatterns(ctx, patterns);
-
             populateDecomposeLinalgOpsPatterns(ctx, patterns);
 
             populateSpecializeTransposeOpPatterns(ctx, patterns);

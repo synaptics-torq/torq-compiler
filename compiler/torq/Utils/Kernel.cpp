@@ -1086,23 +1086,8 @@ LData &LData::broadcastAs(const LData &other, int numDims) {
         setShape(Shape(other.shape().size(), 1));
     }
     if (shape().size() != other.shape().size()) {
-        if (shape().size() == 1 && other.shape().size() > 1) {
-            // FIXME: remove this deprecated implicit broadcast
-            llvm::errs() << "WARNING: deprecated implicit broadcast " << shape() << " to "
-                         << other.shape() << "\n";
-            // Add additional 1-dimensions at the beginning
-            Shape newShape;
-            int rankDiff = other.shape().size() - shape().size();
-            for (int i = 0; i < rankDiff; ++i) {
-                newShape.push_back({1, Stride()});
-            }
-            newShape.push_back(shape()[0]);
-            setShape(newShape);
-        }
-        else {
-            llvm::errs() << "Error: can't broadcast " << shape() << " to " << other.shape() << "\n";
-            assert(false && "Rank mismatch for broadcasting");
-        }
+        llvm::errs() << "Error: can't broadcast " << shape() << " to " << other.shape() << "\n";
+        assert(false && "Rank mismatch for broadcasting");
     }
     int dimsToCheck =
         (numDims < 0) ? other.shape().size() : std::min(numDims, (int)other.shape().size());

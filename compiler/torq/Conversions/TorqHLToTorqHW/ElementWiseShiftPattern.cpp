@@ -57,6 +57,9 @@ LogicalResult ElementWiseShiftPattern::transform(
         };
     };
 
+    input1.broadcastAs(output);
+    input2.broadcastAs(output);
+
     int denseInDims = std::min(input1.denseDims(), input2.denseDims());
     int denseOutDims = output.denseDims();
     int denseDims = std::min(denseInDims, denseOutDims);

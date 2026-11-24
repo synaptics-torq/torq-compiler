@@ -492,6 +492,9 @@ void addSlicePassesUpToTileAndFuse(OpPassManager &pm) {
     // handle them consistently.
     funcPm.addPass(mlir::createConvertElementwiseToLinalgPass());
 
+    // After the NHWC->NCHW conversion, which expects unbroadcast elementwise operands.
+    funcPm.addPass(createBroadcastElementwiseInputsPass());
+
     if (!clExecutorMap.empty()) {
         funcPm.addPass(createExecutorAssignmentPass(clExecutorMap));
         funcPm.addPass(createCanonicalizerPass());

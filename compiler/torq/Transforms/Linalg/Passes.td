@@ -400,6 +400,28 @@ def RemoveIsNan :
     ];
 }
 
+def BroadcastElementwiseInputs :
+    InterfacePass<"torq-broadcast-elementwise-inputs",
+                  "mlir::FunctionOpInterface"> {
+
+    let summary = "Brings elementwise and select operands to the output rank";
+
+    let description = [{
+        Reshapes the operands of elementwise binary and select generics to the output rank.
+        Some dimensions are explicitly broadcasted (depending on the op).
+        Runs after torq-convert-nhwc-op-to-nchw
+        so the layout conversion only sees unbroadcast operands.
+    }];
+
+    let constructor = "mlir::syna::torq::createBroadcastElementwiseInputsPass()";
+
+    let dependentDialects = [
+        "linalg::LinalgDialect",
+        "tensor::TensorDialect",
+        "arith::ArithDialect"
+    ];
+}
+
 def TorqAnnotateTorqResources : Pass<"torq-annotate-torq-resources", "mlir::ModuleOp"> {
 
     let summary = "Annotates module with Torq stream.resources attribute";

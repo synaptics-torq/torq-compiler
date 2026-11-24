@@ -132,11 +132,18 @@ imported: these names must be plain literals.
 
 ### MLIR file
 
-Sources: ``comparison_config_from_mlir`` in ``python/torq/testing/iree.py``, the ``CONFIG``
-table of ``tests/ops/test_tosa_ops.py``.
+Sources: ``comparison_config_from_mlir`` and ``input_data_range_from_mlir`` in
+``python/torq/testing/iree.py``, the ``CONFIG`` table of ``tests/ops/test_tosa_ops.py``.
 
 - **Tolerances:** comments ``// TORQ_<KEY>: <number>``, with a [comparison setting](#comparison-settings)
   in upper case, e.g. ``// TORQ_FP_MAX_TOL: 0.05``.
+- **Range of the random inputs:** a comment ``// TORQ_INPUT_DATA_RANGE: <low> <high>``, with two
+  finite numbers and ``low < high``, e.g. ``// TORQ_INPUT_DATA_RANGE: 0 8`` for the shift amounts
+  of a shift. The range applies to every input of the function; the upper bound is exclusive for
+  integer inputs and boolean inputs ignore it. If the file has several of these comments the last
+  one is used, and a malformed one fails the test. The ``tweaked_input_data_range`` of the case
+  settings (see below) takes precedence over the comment. With neither, 8 and 16-bit integer
+  inputs use their whole range and the other types ``(-40, 40)``.
 - **Other settings of a tosa_ops file:** the ``CONFIG`` table of ``test_tosa_ops.py``,
   ``{file stem or pattern: settings}``. A pattern uses ``*`` and ``?`` (``"identity-*"``).
   The keys are ``torq_compiler_options`` (added), ``torq_compiler_timeout`` and

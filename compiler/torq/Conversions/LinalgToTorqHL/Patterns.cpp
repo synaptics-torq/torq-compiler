@@ -3262,6 +3262,40 @@ bool isIdentityReduceInit(Value init, Operation *combineOp) {
     return succeeded(reduceInit) && !reduceInit->constant && !reduceInit->tensor;
 }
 
+static bool matchSameRankBroadcastGeneric(linalg::GenericOp op) {
+    if (!op.isAllParallelLoops() || !op.isSingleInputOutput() || !op.isSingleYieldOp())
+        return false;
+    auto srcTy = dyn_cast<RankedTensorType>(op.getDpsInputOperand(0)->get().getType());
+    auto dstTy = dyn_cast<RankedTensorType>(op.getDpsInitOperand(0)->get().getType());
+    if (!srcTy || !dstTy || !srcTy.hasStaticShape() || !dstTy.hasStaticShape() ||
+        srcTy.getRank() != dstTy.getRank())
+        return false;
+    auto maps = op.getIndexingMapsArray();
+    if (!maps[1].isIdentity() || maps[0].getNumResults() != srcTy.getRank())
+        return false;
+
+    auto yieldOp = dyn_cast<linalg::YieldOp>(op.getBody()->getTerminator());
+    auto yieldedArg = yieldOp && yieldOp.getNumOperands() == 1
+                          ? dyn_cast<BlockArgument>(yieldOp.getOperand(0))
+                          : BlockArgument();
+    if (!yieldedArg || yieldedArg.getArgNumber() != 0 || yieldedArg.getOwner() != op.getBody())
+        return false;
+
+    bool hasBroadcastDim = false;
+    for (auto [dim, expr] : llvm::enumerate(maps[0].getResults())) {
+        if (auto dimExpr = dyn_cast<AffineDimExpr>(expr)) {
+            if (dimExpr.getPosition() != dim || srcTy.getDimSize(dim) != dstTy.getDimSize(dim))
+                return false;
+            continue;
+        }
+        auto constExpr = dyn_cast<AffineConstantExpr>(expr);
+        if (!constExpr || constExpr.getValue() != 0 || srcTy.getDimSize(dim) != 1)
+            return false;
+        hasBroadcastDim |= dstTy.getDimSize(dim) > 1;
+    }
+    return hasBroadcastDim;
+}
+
 struct GenericToBroadcastOpConversion : public OpRewritePattern<linalg::GenericOp> {
   public:
     using OpRewritePattern::OpRewritePattern;
@@ -3272,6 +3306,17 @@ struct GenericToBroadcastOpConversion : public OpRewritePattern<linalg::GenericO
         std::optional<SmallVector<int64_t>> equivalentToBroadcast =
             linalg::isaBroadcastOpInterface(genericOp);
         if (!equivalentToBroadcast) {
+            if (matchSameRankBroadcastGeneric(genericOp)) {
+                auto input = genericOp.getDpsInputOperand(0)->get();
+                auto dstTy = genericOp.getDpsInitOperand(0)->get().getType();
+                auto broadcast = torq_hl::BroadcastOp::create(
+                    rewriter, genericOp.getLoc(), dstTy,
+                    createInitTensor(genericOp, rewriter, cast<RankedTensorType>(dstTy)),
+                    SmallVector<int64_t>{}, input
+                );
+                rewriter.replaceOp(genericOp, broadcast.getResults());
+                return success();
+            }
             return failure();
         }
         auto input = genericOp.getDpsInputOperand(0)->get();

@@ -64,6 +64,7 @@ iree_cc_library(
     DecomposeConvsForHardwarePass.cpp
     FuseDecomposedGeluPattern.cpp
     RemoveIsNanPass.cpp
+    BroadcastElementwiseInputsPass.cpp
   DEPS
     ::PassesIncGen
     MLIRArithDialect

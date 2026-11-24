@@ -184,40 +184,15 @@ class BroadcastSelectOpPattern : public OpRewritePattern<linalg::GenericOp> {
 
         SmallVector<Value> inputs(srcOp.getInputs().begin(), srcOp.getInputs().end());
 
-        auto isConstantValue = [](Value val) {
-            if (auto definingOp = val.getDefiningOp()) {
-                return isa<arith::ConstantOp>(definingOp);
-            }
-            return false;
-        };
-
-        for (auto it : llvm::enumerate(inputs)) {
-            auto inp = it.value();
-            auto inpType = dyn_cast<RankedTensorType>(inp.getType());
-            auto inpRank = inpType.getRank();
-
-            /* Compiler constraints */
-            if (inpRank == 0) {
-                return rewriter.notifyMatchFailure(
-                    srcOp, "select op broadcast pattern does not support 0-rank inputs\n"
-                );
-            }
-            if (isConstantValue(inp) && inpRank < 2) {
-                return rewriter.notifyMatchFailure(
-                    srcOp,
-                    "select op broadcast pattern skipping op with constant input with rank=1\n"
-                );
-            }
-        }
-
-        if (failed(broadcastInputs(srcOp, inputs, rewriter))) {
+        SmallVector<AffineMap> inputMaps;
+        if (failed(broadcastInputs(srcOp, inputs, inputMaps, rewriter, BroadcastMode::Innermost))) {
             return rewriter.notifyMatchFailure(
                 srcOp, "select op broadcast pattern failed to broadcast inputs\n"
             );
         }
 
-        AffineMap m = srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0));
-        SmallVector<AffineMap> newIndexingMaps(inputs.size() + srcOp.getNumDpsInits(), m);
+        SmallVector<AffineMap> newIndexingMaps(inputMaps);
+        newIndexingMaps.push_back(srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0)));
 
         // update the inputs and related attr of srcOp
         rewriter.modifyOpInPlace(srcOp, [&]() {

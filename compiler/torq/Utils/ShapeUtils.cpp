@@ -33,38 +33,12 @@
 namespace mlir::syna::torq {
 
 // Materializes a reshape to the exact static shape expected by the broadcast path.
+// Uses expand/collapse_shape, which the quantized chain matchers peel.
 static Value
 reshapeValueToShape(Value input, ArrayRef<int64_t> newShape, PatternRewriter &rewriter) {
-    auto type = dyn_cast<RankedTensorType>(input.getType());
-    auto elementType = type.getElementType();
-
-    auto outType = RankedTensorType::get(newShape, elementType);
-    std::vector<int64_t> shapeVector(newShape.begin(), newShape.end());
-    Value shapeValue = createConst(shapeVector, rewriter, input.getLoc());
-    auto reshapeOp =
-        tensor::ReshapeOp::create(rewriter, input.getLoc(), outType, input, shapeValue);
-
-    return reshapeOp.getResult();
-}
-
-// Creates the broadcast and uses the generalized form when MLIR can lower it.
-static Value broadcastValueToShape(
-    linalg::LinalgOp srcOp, Value input, ArrayRef<int64_t> outputShape,
-    ArrayRef<int64_t> broadcastDims, PatternRewriter &rewriter
-) {
-    auto type = dyn_cast<RankedTensorType>(input.getType());
-    auto elementType = type.getElementType();
-
-    auto outType = RankedTensorType::get(outputShape, elementType);
-    auto broadcastOp = linalg::BroadcastOp::create(
-        rewriter, srcOp.getLoc(), input, createInitTensor(srcOp, rewriter, outType), broadcastDims
-    );
-    auto generalizedOp = linalg::generalizeNamedOp(rewriter, broadcastOp);
-    if (failed(generalizedOp)) {
-        return broadcastOp.getResults()[0];
-    }
-
-    return (*generalizedOp)->getResults()[0];
+    auto type = cast<RankedTensorType>(input.getType());
+    auto outType = RankedTensorType::get(newShape, type.getElementType());
+    return emitValuePreservingReshape(rewriter, input.getLoc(), input, type, outType);
 }
 
 // Rebuilds scalar constants directly at the broadcasted shape to avoid creating
@@ -105,10 +79,55 @@ static Value materializeBroadcastedConstant(
     return arith::ConstantOp::create(rewriter, input.getLoc(), splatAttr).getResult();
 }
 
-static void broadcastInput(
-    linalg::LinalgOp srcOp, Value &input, SmallVector<int64_t> &dims,
-    ArrayRef<int64_t> inputNewShape, ArrayRef<int64_t> outputShape,
-    llvm::ArrayRef<AffineMap> newIndexingMaps, PatternRewriter &rewriter
+// Broadcasts size-1 dims of `input` (rank equal to `outputShape`'s, or a
+// single-element tensor of rank 0/1) to `outputShape`.
+static FailureOr<Value> broadcastToShape(
+    linalg::LinalgOp srcOp, Value input, ArrayRef<int64_t> outputShape, PatternRewriter &rewriter
+) {
+    auto type = cast<RankedTensorType>(input.getType());
+    MLIRContext *ctx = rewriter.getContext();
+    int64_t rank = outputShape.size();
+
+    SmallVector<AffineExpr> inputResults;
+    if (type.getRank() == rank) {
+        for (int64_t dim = 0; dim < rank; ++dim) {
+            int64_t inputSize = type.getDimSize(dim);
+            if (inputSize != outputShape[dim] && inputSize != 1)
+                return failure();
+            inputResults.push_back(
+                inputSize == 1 && outputShape[dim] != 1 ? getAffineConstantExpr(0, ctx)
+                                                        : getAffineDimExpr(dim, ctx)
+            );
+        }
+    }
+    else if (type.getNumElements() == 1 && type.getRank() <= 1) {
+        if (type.getRank() == 1)
+            inputResults.push_back(getAffineConstantExpr(0, ctx));
+    }
+    else {
+        return failure();
+    }
+    SmallVector<AffineMap> maps = {
+        AffineMap::get(rank, 0, inputResults, ctx), AffineMap::getMultiDimIdentityMap(rank, ctx)
+    };
+
+    Value init =
+        tensor::EmptyOp::create(rewriter, srcOp.getLoc(), outputShape, type.getElementType());
+    return linalg::GenericOp::create(
+               rewriter, srcOp.getLoc(), TypeRange{init.getType()}, ValueRange{input},
+               ValueRange{init}, maps,
+               SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+               [](OpBuilder &b, Location l, ValueRange args) {
+                   linalg::YieldOp::create(b, l, ValueRange{args[0]});
+               }
+    ).getResult(0);
+}
+
+// Reshapes `input` to `inputNewShape` (if non-empty) and broadcasts to `outputShape`,
+// looking through rescale ops.
+static LogicalResult broadcastInput(
+    linalg::LinalgOp srcOp, Value &input, ArrayRef<int64_t> inputNewShape,
+    ArrayRef<int64_t> outputShape, PatternRewriter &rewriter
 ) {
     ScaleInfo scaleInfo;
     Value srcInput = input;
@@ -123,279 +142,246 @@ static void broadcastInput(
         srcInput = rescaleOp.getInputs()[0];
     }
 
-    auto inputType = dyn_cast<RankedTensorType>(input.getType());
-    auto inputShape = inputType.getShape();
+    auto inputShape = cast<RankedTensorType>(input.getType()).getShape();
     bool needReshape = !inputNewShape.empty() && !llvm::equal(inputNewShape, inputShape);
+    SmallVector<int64_t> preShape(needReshape ? inputNewShape : inputShape);
+    bool needBroadcast = !llvm::equal(preShape, outputShape);
+    MLIRContext *ctx = rewriter.getContext();
+    int64_t rank = outputShape.size();
 
-    // For splat constants with no intervening rescale ops, replace
-    // reshape+broadcast with a single splat of the target shape.
-    if (!dims.empty()) {
-        if (rescaleOps.empty()) {
-            if (auto splatConst = materializeBroadcastedConstant(input, outputShape, rewriter)) {
-                input = splatConst;
-            }
-            else {
-                if (needReshape)
-                    input = reshapeValueToShape(input, inputNewShape, rewriter);
-                input = broadcastValueToShape(srcOp, input, outputShape, dims, rewriter);
-            }
-        }
-        else {
-            if (needReshape)
-                input = reshapeValueToShape(input, inputNewShape, rewriter);
-            input = broadcastValueToShape(srcOp, input, outputShape, dims, rewriter);
+    // Rescale operands keep `preShape` and read size-1 dims at index 0, so no broadcast is needed.
+    SmallVector<AffineExpr> preShapeResults;
+    if (preShape.size() == outputShape.size()) {
+        for (int64_t d = 0; d < rank; ++d) {
+            preShapeResults.push_back(
+                preShape[d] == 1 && outputShape[d] != 1 ? getAffineConstantExpr(0, ctx)
+                                                        : getAffineDimExpr(d, ctx)
+            );
         }
     }
-    else if (needReshape) {
-        input = reshapeValueToShape(input, inputNewShape, rewriter);
-    }
+    AffineMap preShapeMap =
+        preShapeResults.empty() ? AffineMap() : AffineMap::get(rank, 0, preShapeResults, ctx);
+    AffineMap identityMap = AffineMap::getMultiDimIdentityMap(rank, ctx);
 
-    // Propagate the reshape+broadcast through the rescale GenericOps
-    while (!rescaleOps.empty()) {
-        linalg::GenericOp rescaleOp = rescaleOps.back();
-        rescaleOps.pop_back();
-
-        auto output = rescaleOp.getOutputs()[0];
-        auto outputType = dyn_cast<RankedTensorType>(output.getType());
-        auto elementType = outputType.getElementType();
-
-        auto emptyOp =
-            tensor::EmptyOp::create(rewriter, rescaleOp.getLoc(), outputShape, elementType);
-
-        // Build the full input list
-        SmallVector<Value> allInputs;
-        allInputs.push_back(input);
-
-        AffineMap identityMap =
-            AffineMap::getMultiDimIdentityMap(outputShape.size(), rewriter.getContext());
-        SmallVector<AffineMap> opIndexingMaps;
-        opIndexingMaps.push_back(identityMap);
-
+    struct ExtraOperand {
+        Value value;
+        AffineMap map;
+        SmallVector<int64_t> shape;
+    };
+    SmallVector<SmallVector<ExtraOperand>> extraOperands;
+    for (linalg::GenericOp rescaleOp : llvm::reverse(rescaleOps)) {
+        SmallVector<ExtraOperand> operands;
         for (unsigned i = 1; i < rescaleOp.getNumDpsInputs(); ++i) {
             Value extraInput = rescaleOp.getDpsInputs()[i];
             auto extraType = dyn_cast<RankedTensorType>(extraInput.getType());
-            if (extraType && llvm::equal(extraType.getShape(), outputShape)) {
-                // already the right shape: use as-is
-                allInputs.push_back(extraInput);
+            if (!extraType) {
+                operands.push_back({extraInput, AffineMap::get(rank, 0, {}, ctx), {}});
+                continue;
             }
-            else if (auto splatVal =
-                         materializeBroadcastedConstant(extraInput, outputShape, rewriter)) {
-                // splat constant: rematerialize at the target shape
-                allInputs.push_back(splatVal);
+            int64_t numElements = extraType.getNumElements();
+            if (numElements == ShapedType::getNumElements(outputShape)) {
+                operands.push_back({extraInput, identityMap, SmallVector<int64_t>(outputShape)});
+                continue;
             }
-            else if (extraType) {
-                auto extraShape = extraType.getShape();
-
-                // Figure out which output dims are missing in the extra input
-                // by comparing shapes element-wise from the right.
-                // Dimensions of size 1 in the extra input that
-                // correspond to a larger output dimension are broadcast dims.
-                SmallVector<int64_t> bcastDims;
-                int64_t extraRank = extraShape.size();
-                int64_t outRank = outputShape.size();
-                for (int64_t d = 0; d < outRank; ++d) {
-                    int64_t extraIdx = d - (outRank - extraRank);
-                    if (extraIdx < 0 || extraShape[extraIdx] != outputShape[d]) {
-                        bcastDims.push_back(d);
-                    }
-                }
-
-                if (!bcastDims.empty()) {
-                    // compute the pre-broadcast reshape target: keep non-broadcast
-                    // output dims, drop broadcast dims (except size=1)
-                    SmallVector<int64_t> reshapeShape;
-                    for (int64_t d = 0; d < outRank; ++d) {
-                        if (outputShape[d] == 1) {
-                            reshapeShape.push_back(1);
-                            continue;
-                        }
-                        if (!llvm::is_contained(bcastDims, d)) {
-                            reshapeShape.push_back(outputShape[d]);
-                        }
-                    }
-
-                    if (!llvm::equal(reshapeShape, extraShape))
-                        extraInput = reshapeValueToShape(extraInput, reshapeShape, rewriter);
-                    extraInput =
-                        broadcastValueToShape(srcOp, extraInput, outputShape, bcastDims, rewriter);
-                }
-                else if (!llvm::equal(extraShape, outputShape)) {
-                    extraInput = reshapeValueToShape(extraInput, outputShape, rewriter);
-                }
-
-                allInputs.push_back(extraInput);
+            if (preShapeMap && numElements == ShapedType::getNumElements(preShape)) {
+                operands.push_back({extraInput, preShapeMap, preShape});
+                continue;
             }
-            else {
-                // non-tensor operand: pass through unchanged
-                allInputs.push_back(extraInput);
+            if (numElements == 1) {
+                SmallVector<AffineExpr> zeros(rank, getAffineConstantExpr(0, ctx));
+                operands.push_back(
+                    {extraInput, AffineMap::get(rank, 0, zeros, ctx), SmallVector<int64_t>(rank, 1)}
+                );
+                continue;
             }
-            opIndexingMaps.push_back(identityMap);
+            return failure();
         }
+        extraOperands.push_back(std::move(operands));
+    }
 
+    // For splat constants with no intervening rescale ops, replace
+    // reshape+broadcast with a single splat of the target shape.
+    Value splatConst;
+    if (needBroadcast && rescaleOps.empty())
+        splatConst = materializeBroadcastedConstant(input, outputShape, rewriter);
+
+    if (splatConst) {
+        input = splatConst;
+    }
+    else {
+        if (needReshape)
+            input = reshapeValueToShape(input, inputNewShape, rewriter);
+        if (needBroadcast) {
+            auto broadcasted = broadcastToShape(srcOp, input, outputShape, rewriter);
+            if (failed(broadcasted))
+                return failure();
+            input = *broadcasted;
+        }
+    }
+
+    // Propagate the reshape+broadcast through the rescale GenericOps
+    for (auto [rescaleOp, operands] : llvm::zip(llvm::reverse(rescaleOps), extraOperands)) {
+        auto elementType =
+            cast<RankedTensorType>(rescaleOp.getOutputs()[0].getType()).getElementType();
+        auto emptyOp =
+            tensor::EmptyOp::create(rewriter, rescaleOp.getLoc(), outputShape, elementType);
+
+        SmallVector<Value> allInputs = {input};
+        SmallVector<AffineMap> opIndexingMaps = {identityMap};
+        for (auto &extra : operands) {
+            Value extraInput = extra.value;
+            auto extraType = dyn_cast<RankedTensorType>(extraInput.getType());
+            if (extraType && !llvm::equal(extraType.getShape(), extra.shape)) {
+                extraInput = reshapeValueToShape(extraInput, extra.shape, rewriter);
+            }
+            allInputs.push_back(extraInput);
+            opIndexingMaps.push_back(extra.map);
+        }
         opIndexingMaps.push_back(identityMap);
 
         linalg::GenericOp newOp = linalg::GenericOp::create(
             rewriter, rescaleOp.getLoc(), TypeRange{emptyOp.getResult().getType()},
             ValueRange{allInputs}, ValueRange{emptyOp.getResult()}, opIndexingMaps,
-            SmallVector<utils::IteratorType>{outputShape.size(), utils::IteratorType::parallel}
+            SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel)
         );
 
-        // Copy the region
         IRMapping mapping;
         rescaleOp->getRegion(0).cloneInto(&newOp.getRegion(), newOp.getRegion().begin(), mapping);
 
         input = newOp->getResult(0);
     }
+    return success();
 }
 
-LogicalResult
-broadcastInputs(linalg::LinalgOp srcOp, SmallVectorImpl<Value> &inputs, PatternRewriter &rewriter) {
-    /////////Support Functions///////////
-
-    // This inspects affine indexing maps to find which output loop dims
-    // are missing in each input (→ broadcast candidates).
-    auto getBroadcastDimsFromMap = [](AffineMap inputMap,
-                                      AffineMap outputMap) -> SmallVector<int64_t> {
-        llvm::SmallDenseSet<unsigned> usedDims;
-        for (auto expr : inputMap.getResults()) {
-            if (auto dimExpr = llvm::dyn_cast<AffineDimExpr>(expr)) {
-                usedDims.insert(dimExpr.getPosition());
-            }
-        }
-
-        SmallVector<int64_t> broadcastDims;
-        for (unsigned i = 0; i < outputMap.getNumDims(); i++) {
-            if (!usedDims.contains(i)) {
-                broadcastDims.push_back(i);
-            }
-        }
-        return broadcastDims;
-    };
-
-    auto calcBcastShapeAndDims = [](ArrayRef<int64_t> outputShape, SmallVector<int64_t> &shape,
-                                    SmallVector<int64_t> &dims) {
-        // Reshape the input to match with linalg.broadcast requirements
-        // 128x1 to be broadcasted to 1x128x32 need to be reshaped to 1x128
-        SmallVector<int64_t> newShape;
-        SmallVector<int64_t> newDims;
-        for (int i = 0; i < outputShape.size(); ++i) {
-            if (outputShape[i] == 1) {
-                newShape.push_back(outputShape[i]);
-                continue;
-            }
-            if (!llvm::is_contained(dims, i)) {
-                newShape.push_back(outputShape[i]);
-            }
-            else {
-                newDims.push_back(i);
-            }
-        }
-        dims = newDims;
-        shape = newShape;
-    };
-
-    //////////////End of Support Functions//////////////
-
+LogicalResult broadcastInputs(
+    linalg::LinalgOp srcOp, SmallVectorImpl<Value> &inputs, SmallVectorImpl<AffineMap> &inputMaps,
+    PatternRewriter &rewriter, BroadcastMode mode
+) {
     auto outputType = dyn_cast<RankedTensorType>(srcOp->getResult(0).getType());
-    if (!outputType) {
+    if (!outputType || !outputType.hasStaticShape()) {
         return failure();
     }
     auto outputShape = outputType.getShape();
+    int64_t rank = outputShape.size();
+    MLIRContext *ctx = rewriter.getContext();
 
-    // Fetch maps for inputs and the output
     SmallVector<AffineMap> indexingMaps = srcOp.getIndexingMapsArray();
     AffineMap outputMap = indexingMaps.back();
+    inputMaps.assign(indexingMaps.begin(), indexingMaps.begin() + inputs.size());
 
     SmallVector<SmallVector<int64_t>> reshapeShapes(inputs.size());
-    SmallVector<SmallVector<int64_t>> broadcastDims(inputs.size());
-    bool needsTransform = false;
-    SmallVector<bool> needsTransformPerInput(inputs.size(), false);
+    SmallVector<SmallVector<int64_t>> targetShapes(inputs.size());
+    SmallVector<bool> needsTransform(inputs.size(), false);
 
-    for (auto it : llvm::enumerate(inputs)) {
-        auto type = dyn_cast<RankedTensorType>(it.value().getType());
-        if (!type) {
+    for (auto [idx, input] : llvm::enumerate(inputs)) {
+        auto type = dyn_cast<RankedTensorType>(input.getType());
+        if (!type || !type.hasStaticShape() || type.getRank() > rank) {
             return failure();
         }
-        auto shape = type.getShape();
 
-        broadcastDims[it.index()] = getBroadcastDimsFromMap(indexingMaps[it.index()], outputMap);
+        llvm::SmallDenseSet<unsigned> usedDims;
+        for (auto expr : indexingMaps[idx].getResults()) {
+            if (auto dimExpr = dyn_cast<AffineDimExpr>(expr))
+                usedDims.insert(dimExpr.getPosition());
+        }
 
-        // Every result in this input's indexing map is dim-independent (a
-        // constant), e.g. a constant-indexed <1x...x1xT> tensor feeding a
-        // lower-rank/scalar op via a map like `() -> (0)`, or broadcasting
-        // fully into every output dim via a map like `(d0,d1) -> (0)`. Either
-        // way this operand is conceptually a scalar wrapped in unit dims that
-        // don't align with any real output dim. Collapse it to a true rank-0
-        // value up front so the reshape/broadcast logic below sees a
-        // genuine scalar, same as it already would for a rank-0 source.
-        bool isFullyConstantMap = broadcastDims[it.index()].size() == outputMap.getNumDims();
-        if (isFullyConstantMap && !shape.empty()) {
-            if (!llvm::all_of(shape, [](int64_t d) { return d == 1; }))
+        // A fully constant map makes an all-unit tensor a scalar wrapped in singleton dims.
+        bool isFullyConstantMap = llvm::all_of(indexingMaps[idx].getResults(), [](AffineExpr expr) {
+            return isa<AffineConstantExpr>(expr);
+        });
+        if (isFullyConstantMap && type.getRank() > 0) {
+            if (!llvm::all_of(type.getShape(), [](int64_t dim) { return dim == 1; }))
                 return failure();
-            inputs[it.index()] = tensor::CollapseShapeOp::create(
-                rewriter, it.value().getLoc(), it.value(), ArrayRef<ReassociationIndices>{}
+            input = tensor::CollapseShapeOp::create(
+                rewriter, input.getLoc(), input, ArrayRef<ReassociationIndices>{}
             );
-            type = cast<RankedTensorType>(inputs[it.index()].getType());
-            shape = type.getShape();
+            inputs[idx] = input;
+            type = cast<RankedTensorType>(input.getType());
         }
 
-        if (shape.size() > outputShape.size()) {
-            assert(false && "Input shape size is larger than output shape size");
+        // Missing output dims become size 1 before the requested expansion.
+        SmallVector<int64_t> reshapeShape(outputShape.begin(), outputShape.end());
+        SmallVector<AffineExpr> mapResults;
+        bool anyMissing = false;
+        bool innermostMissing = false;
+        for (int64_t p = 0; p < rank; ++p) {
+            auto dimExpr = dyn_cast<AffineDimExpr>(outputMap.getResult(p));
+            if (!dimExpr) {
+                return failure();
+            }
+            bool missing = !usedDims.contains(dimExpr.getPosition());
+            if (missing) {
+                anyMissing = true;
+                reshapeShape[p] = 1;
+                innermostMissing |=
+                    mode == BroadcastMode::Innermost && p == rank - 1 && outputShape[p] != 1;
+            }
+            bool keepConstant = mode != BroadcastMode::All && missing && outputShape[p] != 1 &&
+                                (p != rank - 1 || mode == BroadcastMode::ReshapeOnly);
+            mapResults.push_back(keepConstant ? getAffineConstantExpr(0, ctx) : dimExpr);
         }
-
-        if (broadcastDims[it.index()].empty()) {
+        if (!anyMissing) {
             continue;
         }
 
-        calcBcastShapeAndDims(outputShape, reshapeShapes[it.index()], broadcastDims[it.index()]);
+        int64_t numElements = type.getNumElements();
+        // Torq HL ops accept single-element rank 0/1 operands as is.
+        if (mode == BroadcastMode::ReshapeOnly && numElements == 1 && type.getRank() <= 1) {
+            continue;
+        }
+        if (numElements != ShapedType::getNumElements(reshapeShape)) {
+            return failure();
+        }
+
+        SmallVector<int64_t> targetShape(reshapeShape);
+        if (mode == BroadcastMode::All) {
+            targetShape.assign(outputShape.begin(), outputShape.end());
+        }
+        else if (innermostMissing) {
+            targetShape.back() = outputShape.back();
+        }
+        bool needsBroadcast = !llvm::equal(reshapeShape, targetShape);
+
+        // A single-element rank 0/1 input can be broadcast directly.
+        // e.g. tensor<1xi32> mapped by (d0,d1,d2,d3)->(d3) becomes
+        // tensor<i32> before it is broadcast to tensor<1x1x30x1xi32>.
+        bool directScalar = needsBroadcast && numElements == 1 && type.getRank() <= 1;
+        if (directScalar) {
+            if (type.getRank() > 0) {
+                input = tensor::CollapseShapeOp::create(
+                    rewriter, input.getLoc(), input, ArrayRef<ReassociationIndices>{}
+                );
+                inputs[idx] = input;
+                type = cast<RankedTensorType>(input.getType());
+            }
+            reshapeShape.clear();
+        }
+
+        bool needsReshape = !directScalar && !llvm::equal(reshapeShape, type.getShape());
+        if (!needsReshape && !needsBroadcast &&
+            indexingMaps[idx] == AffineMap::get(outputMap.getNumDims(), 0, mapResults, ctx)) {
+            continue;
+        }
+
+        reshapeShapes[idx] = std::move(reshapeShape);
+        targetShapes[idx] = std::move(targetShape);
+        inputMaps[idx] = AffineMap::get(outputMap.getNumDims(), 0, mapResults, ctx);
+        needsTransform[idx] = true;
 
         LLVM_DEBUG({
-            llvm::dbgs() << "broadcastInputs: input " << it.index() << " reshapeShapes=[";
-            for (size_t i = 0; i < reshapeShapes[it.index()].size(); ++i) {
-                if (i) {
-                    llvm::dbgs() << ",";
-                }
-                llvm::dbgs() << reshapeShapes[it.index()][i];
-            }
-            llvm::dbgs() << "] broadcastDims=[";
-            for (size_t i = 0; i < broadcastDims[it.index()].size(); ++i) {
-                if (i) {
-                    llvm::dbgs() << ",";
-                }
-                llvm::dbgs() << broadcastDims[it.index()][i];
-            }
+            llvm::dbgs() << "broadcastInputs: input " << idx << " reshape=[";
+            llvm::interleaveComma(reshapeShapes[idx], llvm::dbgs());
+            llvm::dbgs() << "] target=[";
+            llvm::interleaveComma(targetShapes[idx], llvm::dbgs());
             llvm::dbgs() << "]\n";
         });
+    }
 
-        size_t expectedRank = outputShape.size() - broadcastDims[it.index()].size();
-        if (reshapeShapes[it.index()].size() != expectedRank) {
-            llvm::errs() << "broadcastInputs: input " << it.index() << " reshape rank "
-                         << reshapeShapes[it.index()].size() << " doesn't match expected "
-                         << expectedRank
-                         << " for broadcast dims = " << broadcastDims[it.index()].size() << "\n";
+    for (auto [idx, input] : llvm::enumerate(inputs)) {
+        if (needsTransform[idx] &&
+            failed(broadcastInput(srcOp, input, reshapeShapes[idx], targetShapes[idx], rewriter))) {
             return failure();
         }
-        bool needsReshape =
-            !reshapeShapes[it.index()].empty() && !llvm::equal(reshapeShapes[it.index()], shape);
-        if (!broadcastDims[it.index()].empty() || needsReshape) {
-            needsTransform = true;
-            needsTransformPerInput[it.index()] = true;
-        }
-    }
-
-    if (!needsTransform) {
-        return success();
-    }
-
-    SmallVector<AffineMap> newIndexingMaps = {outputMap, outputMap};
-    for (auto it : llvm::enumerate(inputs)) {
-        if (!needsTransformPerInput[it.index()]) {
-            continue;
-        }
-        broadcastInput(
-            srcOp, inputs[it.index()], broadcastDims[it.index()], reshapeShapes[it.index()],
-            outputShape, newIndexingMaps, rewriter
-        );
     }
 
     return success();

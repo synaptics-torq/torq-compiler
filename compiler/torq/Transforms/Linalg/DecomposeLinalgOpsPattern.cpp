@@ -197,25 +197,14 @@ class BfloatDivfPattern : public OpRewritePattern<linalg::GenericOp> {
         auto numerator = srcOp.getOperand(0);
         auto denominator = srcOp.getOperand(1);
         auto output = srcOp.getOutputs()[0];
+        auto maps = srcOp.getIndexingMapsArray();
 
-        SmallVector<Value> inputs = srcOp.getInputs();
-        if (succeeded(broadcastInputs(srcOp, inputs, rewriter))) {
-            LLVM_DEBUG(
-                llvm::dbgs() << "Broadcasted inputs for divf pattern in op: " << srcOp << "\n"
-            );
-            numerator = inputs[0];
-            denominator = inputs[1];
-        }
-
-        SmallVector<AffineMap> maps;
-        maps.append(
-            srcOp.getNumOperands(),
-            AffineMap::getMultiDimIdentityMap(
-                cast<RankedTensorType>(output.getType()).getRank(), rewriter.getContext()
-            )
+        auto denominatorType = cast<RankedTensorType>(denominator.getType());
+        Value recipInit = tensor::EmptyOp::create(
+            rewriter, srcOp.getLoc(), denominatorType.getShape(), denominatorType.getElementType()
         );
         auto recip = linalg::ElementwiseOp::create(
-                         rewriter, srcOp.getLoc(), ValueRange{denominator}, srcOp.getOutputs(),
+                         rewriter, srcOp.getLoc(), ValueRange{denominator}, ValueRange{recipInit},
                          linalg::ElementwiseKind::reciprocal
         )
                          .getResult(0);

@@ -1296,8 +1296,32 @@ def random_uniform_input_data(request, mlir_io_spec):
 
 
 @versioned_hashable_object_fixture
-def tweaked_random_input_data_ranges(mlir_io_spec, case_config):
+def input_data_range_from_mlir(mlir_model_file):
+    input_range = None
+    with open(mlir_model_file.file_path) as source:
+        for line in source:
+            parts = line.split()
+            if parts[:2] != ["//", "TORQ_INPUT_DATA_RANGE:"]:
+                continue
+            try:
+                if len(parts) != 4:
+                    raise ValueError("expected two bounds")
+                bounds = tuple(float(value) for value in parts[2:])
+                if not all(np.isfinite(value) for value in bounds) or bounds[0] >= bounds[1]:
+                    raise ValueError("invalid bounds")
+            except ValueError as exc:
+                raise ValueError(
+                    f"{mlir_model_file}: TORQ_INPUT_DATA_RANGE requires two finite bounds "
+                    "with lower < upper"
+                ) from exc
+            input_range = tuple(int(value) if value.is_integer() else value for value in bounds)
+    return input_range
 
+
+@versioned_hashable_object_fixture
+def tweaked_random_input_data_ranges(mlir_io_spec, case_config, input_data_range_from_mlir):
+
+    mlir_range = input_data_range_from_mlir.data
     random_ranges = []
     for tensor_type in mlir_io_spec.data.inputs:
 
@@ -1305,6 +1329,8 @@ def tweaked_random_input_data_ranges(mlir_io_spec, case_config):
 
         if "tweaked_input_data_range" in case_config:
             random_range = case_config["tweaked_input_data_range"]
+        elif mlir_range is not None:
+            random_range = mlir_range
         elif dtype in (np.int8, np.uint8, np.int16, np.uint16):
             # 8/16-bit inputs sweep their whole range; the upper bound is exclusive.
             info = np.iinfo(dtype)

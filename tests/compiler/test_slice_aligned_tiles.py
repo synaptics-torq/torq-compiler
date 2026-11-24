@@ -62,4 +62,5 @@ def test_slice_aligned_tile_step(torq_compiler, tmp_path, torch_ops_mlir, fixtur
     steps = [s for upper, s in loops if upper == domain]
     if not steps:
         pytest.fail(f"no scf.for over {domain} after torq-tile-and-fuse:\n{ir[:2000]}")
-    assert steps[0] == step
+    # Multiple operations can tile the same domain, so loop order is not a stable identifier.
+    assert step in steps, f"expected tile step {step} over {domain}; got {steps}"

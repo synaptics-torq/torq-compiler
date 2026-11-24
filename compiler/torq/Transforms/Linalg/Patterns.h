@@ -48,6 +48,10 @@ void populateUnitOutputStrideConvPatterns(MLIRContext *ctx, RewritePatternSet &p
 
 void populateOptimizeElementwiseBinaryOpPatterns(MLIRContext *context, RewritePatternSet &patterns);
 
+void populateBroadcastElementwiseBinaryOpPatterns(
+    MLIRContext *context, RewritePatternSet &patterns
+);
+
 void populateOptimizeSelectPatterns(MLIRContext *context, RewritePatternSet &patterns);
 
 void populateDecomposeLinalgOpsPatterns(MLIRContext *context, RewritePatternSet &patterns);

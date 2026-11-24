@@ -80,6 +80,15 @@ CASES = {
     ),
     "Elementwise_logical_not": partial(_make_unary, "Not", [4, 64], dtype=BOOL),
     "Elementwise_logical_and": partial(_make_binary, "And", [4, 64], [4, 64], dtype=BOOL),
+    "Elementwise_logical_and-broadcast": partial(
+        _make_binary, "And", [2, 20, 64], [1, 1, 1], dtype=BOOL
+    ),
     "Elementwise_logical_or": partial(_make_binary, "Or", [4, 64], [4, 64], dtype=BOOL),
+    "Elementwise_logical_or-broadcast": partial(
+        _make_binary, "Or", [2, 20, 64], [1, 20, 1], dtype=BOOL
+    ),
     "Elementwise_logical_xor": partial(_make_binary, "Xor", [4, 64], [4, 64], dtype=BOOL),
+    "Elementwise_logical_xor-broadcast": partial(
+        _make_binary, "Xor", [2, 20, 64], [2, 1, 1], dtype=BOOL
+    ),
 }
