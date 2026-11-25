@@ -11,15 +11,19 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/Debug.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #define DEBUG_TYPE "torq-precalc-i8-table-pattern"
@@ -84,19 +88,72 @@ static bool fitsSigned(int64_t value, unsigned width) {
     return value >= -limit && value < limit;
 }
 
+/// A scalar of the replay: an integer (carried at 64 bits) or an f32. The quantized frontends
+/// compute some int8 ops in f32 (e.g. the TFLite converter dequantizes, negates and requantizes
+/// the per-pixel mean of an int8 LayerNorm), so an i8 region can hold f32 intermediates.
+struct Scalar {
+    bool isFloat = false;
+    int64_t i = 0;
+    float f = 0.0f;
+
+    static Scalar ofInt(int64_t value) { return Scalar{false, value, 0.0f}; }
+    static Scalar ofFloat(float value) { return Scalar{true, 0, value}; }
+};
+
 /// The single scalar a shaped constant stands for, if it has one: either a splat or a tensor
-/// whose dimensions are all unit, as a rank-reduced broadcast constant is.
-static std::optional<int64_t> constantScalar(Value value) {
+/// whose dimensions are all unit, as a rank-reduced broadcast constant is. Integers and f32.
+static std::optional<Scalar> constantScalar(Value value) {
     DenseElementsAttr attr;
     if (!matchPattern(value, m_Constant(&attr)))
         return std::nullopt;
-    if (!attr.getElementType().isIntOrIndex())
+    if (!attr.isSplat() && attr.getNumElements() != 1)
         return std::nullopt;
-    if (attr.isSplat())
-        return attr.getSplatValue<APInt>().getSExtValue();
-    if (attr.getNumElements() == 1)
-        return (*attr.value_begin<APInt>()).getSExtValue();
+    Type elementType = attr.getElementType();
+    if (elementType.isIntOrIndex())
+        return Scalar::ofInt((*attr.value_begin<APInt>()).getSExtValue());
+    if (elementType.isF32())
+        return Scalar::ofFloat((*attr.value_begin<APFloat>()).convertToFloat());
     return std::nullopt;
+}
+
+/// The value arith.cmpf gives for `lhs` and `rhs` under `predicate`.
+static bool compareFloats(arith::CmpFPredicate predicate, float lhs, float rhs) {
+    bool unordered = std::isnan(lhs) || std::isnan(rhs);
+    switch (predicate) {
+    case arith::CmpFPredicate::AlwaysFalse:
+        return false;
+    case arith::CmpFPredicate::OEQ:
+        return !unordered && lhs == rhs;
+    case arith::CmpFPredicate::OGT:
+        return !unordered && lhs > rhs;
+    case arith::CmpFPredicate::OGE:
+        return !unordered && lhs >= rhs;
+    case arith::CmpFPredicate::OLT:
+        return !unordered && lhs < rhs;
+    case arith::CmpFPredicate::OLE:
+        return !unordered && lhs <= rhs;
+    case arith::CmpFPredicate::ONE:
+        return !unordered && lhs != rhs;
+    case arith::CmpFPredicate::ORD:
+        return !unordered;
+    case arith::CmpFPredicate::UEQ:
+        return unordered || lhs == rhs;
+    case arith::CmpFPredicate::UGT:
+        return unordered || lhs > rhs;
+    case arith::CmpFPredicate::UGE:
+        return unordered || lhs >= rhs;
+    case arith::CmpFPredicate::ULT:
+        return unordered || lhs < rhs;
+    case arith::CmpFPredicate::ULE:
+        return unordered || lhs <= rhs;
+    case arith::CmpFPredicate::UNE:
+        return unordered || lhs != rhs;
+    case arith::CmpFPredicate::UNO:
+        return unordered;
+    case arith::CmpFPredicate::AlwaysTrue:
+        return true;
+    }
+    return false;
 }
 
 /// Replays an i8-in/i8-out elementwise region at compile time, one activation value at a
@@ -111,6 +168,10 @@ static std::optional<int64_t> constantScalar(Value value) {
 /// disabled the torq result matches the llvm-cpu reference bit for bit. So a value an
 /// explicit trunci cannot hold is one this replay cannot predict, and the fold declines
 /// rather than guessing at the wrap.
+///
+/// f32 values are computed in f32, one IEEE operation per arith/math op, as the reference
+/// computes them. A NaN, or an arith.fptosi out of the range of its result, is a value the
+/// replay cannot predict either, and the fold declines.
 class RegionEvaluator {
   public:
     explicit RegionEvaluator(Value source) : source(source) {}
@@ -119,18 +180,21 @@ class RegionEvaluator {
     /// something this evaluator cannot replay.
     std::optional<int64_t> evaluate(Value root, int8_t activation) {
         env.clear();
-        env.try_emplace(source, int64_t(activation));
-        return evalValue(root);
+        env.try_emplace(source, Scalar::ofInt(activation));
+        auto result = evalValue(root);
+        if (!result || result->isFloat)
+            return std::nullopt;
+        return result->i;
     }
 
   private:
     /// A tensor-level value, collapsed to the one scalar it carries.
-    std::optional<int64_t> evalValue(Value value) {
+    std::optional<Scalar> evalValue(Value value) {
         auto cached = env.find(value);
         if (cached != env.end())
             return cached->second;
 
-        std::optional<int64_t> result;
+        std::optional<Scalar> result;
         if (auto scalar = constantScalar(value)) {
             result = scalar;
         }
@@ -155,7 +219,7 @@ class RegionEvaluator {
     /// time -- a region member by isElementwiseOnVarying, a constant arm by
     /// isCompileTimeScalar -- and the answer does not depend on the activation, so repeating
     /// it once per activation value would only rebuild the same matcher 256 times.
-    std::optional<int64_t> evalGeneric(linalg::GenericOp op) {
+    std::optional<Scalar> evalGeneric(linalg::GenericOp op) {
         Block *body = op.getBody();
         for (auto [operand, arg] : llvm::zip(op.getInputs(), body->getArguments())) {
             auto scalar = evalValue(operand);
@@ -176,22 +240,26 @@ class RegionEvaluator {
     /// A scalar bound by a block argument or an earlier body op, or one the body captured.
     /// The frontend hoists the scale and zero-point constants out of the bodies that use
     /// them, so a captured constant is the common case rather than the exception.
-    std::optional<int64_t> evalScalar(Value value) {
+    std::optional<Scalar> evalScalar(Value value) {
         auto it = env.find(value);
         if (it != env.end())
             return it->second;
-        if (auto constOp = value.getDefiningOp<arith::ConstantOp>())
+        if (auto constOp = value.getDefiningOp<arith::ConstantOp>()) {
             if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue()))
-                return intAttr.getValue().getSExtValue();
+                return Scalar::ofInt(intAttr.getValue().getSExtValue());
+            if (auto floatAttr = dyn_cast<FloatAttr>(constOp.getValue());
+                floatAttr && floatAttr.getType().isF32())
+                return Scalar::ofFloat(floatAttr.getValue().convertToFloat());
+        }
         return std::nullopt;
     }
 
     /// The closed set of body ops a quantized activation region is built from. Anything else
     /// fails the match rather than being approximated.
-    std::optional<int64_t> evalBodyOp(Operation *op) {
+    std::optional<Scalar> evalBodyOp(Operation *op) {
         if (op->getNumResults() != 1)
             return std::nullopt;
-        unsigned width = scalarWidth(op->getResult(0).getType());
+        Type resultType = op->getResult(0).getType();
 
         if (isa<arith::ConstantOp>(op))
             return evalScalar(op->getResult(0));
@@ -201,7 +269,7 @@ class RegionEvaluator {
             return evalApplyScale(applyScale);
 
         // Everything below takes its operands from the environment.
-        SmallVector<int64_t> operands;
+        SmallVector<Scalar> operands;
         for (Value operand : op->getOperands()) {
             auto scalar = evalScalar(operand);
             if (!scalar)
@@ -209,46 +277,148 @@ class RegionEvaluator {
             operands.push_back(*scalar);
         }
 
+        if (auto select = dyn_cast<arith::SelectOp>(op)) {
+            if (operands[0].isFloat)
+                return std::nullopt;
+            return operands[0].i ? operands[1] : operands[2];
+        }
+
+        bool anyFloat = llvm::any_of(operands, [](const Scalar &s) { return s.isFloat; });
+        if (anyFloat || isa<arith::SIToFPOp, arith::UIToFPOp>(op))
+            return evalFloatOp(op, operands);
+        if (!resultType.isIntOrIndex())
+            return std::nullopt;
+
+        unsigned width = scalarWidth(resultType);
+        SmallVector<int64_t> ints;
+        for (const Scalar &s : operands)
+            ints.push_back(s.i);
+
         // A widening cast keeps the value the carrier already holds.
         if (isa<arith::ExtSIOp, arith::IndexCastOp>(op))
-            return operands[0];
+            return Scalar::ofInt(ints[0]);
         if (isa<arith::ExtUIOp>(op)) {
             unsigned from = scalarWidth(op->getOperand(0).getType());
             if (from >= 64)
-                return operands[0];
-            return int64_t(uint64_t(operands[0]) & ((uint64_t(1) << from) - 1));
+                return Scalar::ofInt(ints[0]);
+            return Scalar::ofInt(int64_t(uint64_t(ints[0]) & ((uint64_t(1) << from) - 1)));
         }
         if (isa<arith::TruncIOp>(op)) {
-            if (!fitsSigned(operands[0], width))
+            if (!fitsSigned(ints[0], width))
                 return std::nullopt;
-            return operands[0];
+            return Scalar::ofInt(ints[0]);
         }
         int64_t result = 0;
         if (isa<arith::AddIOp>(op)) {
-            if (__builtin_add_overflow(operands[0], operands[1], &result))
+            if (__builtin_add_overflow(ints[0], ints[1], &result))
                 return std::nullopt;
-            return result;
+            return Scalar::ofInt(result);
         }
         if (isa<arith::SubIOp>(op)) {
-            if (__builtin_sub_overflow(operands[0], operands[1], &result))
+            if (__builtin_sub_overflow(ints[0], ints[1], &result))
                 return std::nullopt;
-            return result;
+            return Scalar::ofInt(result);
         }
         if (isa<arith::MulIOp>(op)) {
-            if (__builtin_mul_overflow(operands[0], operands[1], &result))
+            if (__builtin_mul_overflow(ints[0], ints[1], &result))
                 return std::nullopt;
-            return result;
+            return Scalar::ofInt(result);
         }
         if (isa<arith::MaxSIOp>(op))
-            return std::max(operands[0], operands[1]);
+            return Scalar::ofInt(std::max(ints[0], ints[1]));
         if (isa<arith::MinSIOp>(op))
-            return std::min(operands[0], operands[1]);
+            return Scalar::ofInt(std::min(ints[0], ints[1]));
+        return std::nullopt;
+    }
+
+    /// The f32 ops of a dequantize / compute / requantize chain: int to float casts, the f32
+    /// arithmetic, the rounding and clamping of the float to int cast, and the cast itself.
+    std::optional<Scalar> evalFloatOp(Operation *op, ArrayRef<Scalar> operands) {
+        auto floatOf = [](const Scalar &s) -> std::optional<float> {
+            if (!s.isFloat)
+                return std::nullopt;
+            return s.f;
+        };
+        auto checked = [](float value) -> std::optional<Scalar> {
+            if (std::isnan(value))
+                return std::nullopt;
+            return Scalar::ofFloat(value);
+        };
+
+        if (isa<arith::SIToFPOp>(op)) {
+            if (operands[0].isFloat || !op->getResult(0).getType().isF32())
+                return std::nullopt;
+            return Scalar::ofFloat(static_cast<float>(operands[0].i));
+        }
+        if (isa<arith::UIToFPOp>(op)) {
+            if (operands[0].isFloat || !op->getResult(0).getType().isF32())
+                return std::nullopt;
+            unsigned from = scalarWidth(op->getOperand(0).getType());
+            uint64_t bits = from >= 64 ? uint64_t(operands[0].i)
+                                       : uint64_t(operands[0].i) & ((uint64_t(1) << from) - 1);
+            return Scalar::ofFloat(static_cast<float>(bits));
+        }
+        if (auto cmp = dyn_cast<arith::CmpFOp>(op)) {
+            auto lhs = floatOf(operands[0]);
+            auto rhs = floatOf(operands[1]);
+            if (!lhs || !rhs)
+                return std::nullopt;
+            return Scalar::ofInt(compareFloats(cmp.getPredicate(), *lhs, *rhs) ? 1 : 0);
+        }
+        if (isa<arith::FPToSIOp>(op)) {
+            auto value = floatOf(operands[0]);
+            Type resultType = op->getResult(0).getType();
+            if (!value || !resultType.isInteger() || std::isnan(*value))
+                return std::nullopt;
+            unsigned width = resultType.getIntOrFloatBitWidth();
+            double truncated = std::trunc(double(*value));
+            double limit = std::ldexp(1.0, int(width) - 1);
+            // Out of the range of the result is poison: there is no value to bake in.
+            if (truncated < -limit || truncated >= limit)
+                return std::nullopt;
+            return Scalar::ofInt(static_cast<int64_t>(truncated));
+        }
+
+        // f32 in, f32 out
+        if (!op->getResult(0).getType().isF32())
+            return std::nullopt;
+        SmallVector<float> values;
+        for (const Scalar &s : operands) {
+            auto value = floatOf(s);
+            if (!value)
+                return std::nullopt;
+            values.push_back(*value);
+        }
+        if (isa<arith::AddFOp>(op))
+            return checked(values[0] + values[1]);
+        if (isa<arith::SubFOp>(op))
+            return checked(values[0] - values[1]);
+        if (isa<arith::MulFOp>(op))
+            return checked(values[0] * values[1]);
+        if (isa<arith::DivFOp>(op))
+            return checked(values[0] / values[1]);
+        if (isa<arith::NegFOp>(op))
+            return checked(-values[0]);
+        if (isa<math::RoundEvenOp>(op))
+            return checked(std::nearbyint(values[0]));
+        // NaNs are already refused, so these only need the sign of zero right: maximumf
+        // prefers +0 and minimumf -0, as the IEEE maximum and minimum do.
+        if (isa<arith::MaximumFOp, arith::MaxNumFOp>(op)) {
+            if (values[0] == values[1])
+                return checked(std::signbit(values[0]) ? values[1] : values[0]);
+            return checked(std::max(values[0], values[1]));
+        }
+        if (isa<arith::MinimumFOp, arith::MinNumFOp>(op)) {
+            if (values[0] == values[1])
+                return checked(std::signbit(values[0]) ? values[0] : values[1]);
+            return checked(std::min(values[0], values[1]));
+        }
         return std::nullopt;
     }
 
     /// A lookup into a constant table. The table is captured from outside the body, so it is
     /// read from the op rather than from the environment.
-    std::optional<int64_t> evalExtract(tensor::ExtractOp op) {
+    std::optional<Scalar> evalExtract(tensor::ExtractOp op) {
         DenseElementsAttr table;
         if (!matchPattern(op.getTensor(), m_Constant(&table)))
             return std::nullopt;
@@ -258,34 +428,35 @@ class RegionEvaluator {
             return std::nullopt;
 
         auto offset = evalScalar(op.getIndices()[0]);
-        if (!offset)
+        if (!offset || offset->isFloat)
             return std::nullopt;
         // A replay must not read past the table the graph carries: an out-of-range index is
         // undefined at runtime, so there is no value to bake in.
-        if (*offset < 0 || *offset >= table.getNumElements())
+        if (offset->i < 0 || offset->i >= table.getNumElements())
             return std::nullopt;
-        return (*(table.value_begin<APInt>() + *offset)).getSExtValue();
+        return Scalar::ofInt((*(table.value_begin<APInt>() + offset->i)).getSExtValue());
     }
 
-    std::optional<int64_t> evalApplyScale(tosa::ApplyScaleOp op) {
+    std::optional<Scalar> evalApplyScale(tosa::ApplyScaleOp op) {
         auto value = evalScalar(op.getValue());
         auto multiplier = evalScalar(op.getMultiplier());
         auto shift = evalScalar(op.getShift());
-        if (!value || !multiplier || !shift)
+        if (!value || !multiplier || !shift || value->isFloat || multiplier->isFloat ||
+            shift->isFloat)
             return std::nullopt;
         // Replaying apply_scale needs a shift the specification allows, and a multiplier the
         // i32 operand can hold.
-        if (*shift < 0 || *shift > 62 || !fitsSigned(*multiplier, 32))
+        if (shift->i < 0 || shift->i > 62 || !fitsSigned(multiplier->i, 32))
             return std::nullopt;
-        return int64_t(constantFoldApplyScale32(
-            *value, static_cast<int32_t>(*multiplier), static_cast<int32_t>(*shift),
+        return Scalar::ofInt(int64_t(constantFoldApplyScale32(
+            value->i, static_cast<int32_t>(multiplier->i), static_cast<int32_t>(shift->i),
             op.getRoundingMode() == tosa::RoundingMode::DOUBLE_ROUND
-        ));
+        )));
     }
 
     Value source;
     /// Both tensor-level values and body scalars, cleared for each activation value.
-    DenseMap<Value, int64_t> env;
+    DenseMap<Value, Scalar> env;
 };
 
 /// The region a single lookup table can replace: every generic between one varying i8 value
@@ -406,10 +577,14 @@ static bool isCopyOrLookup(linalg::GenericOp op) {
 
 /// Whether the region may take `op` over rather than read its result as the activation. A
 /// generic something outside the region also reads has to stay: absorbing it would leave
-/// both forms in the graph instead of replacing one.
+/// both forms in the graph instead of replacing one. Several uses by one op are fine: a
+/// square (x * x) reads the same value twice.
 static bool isAbsorbable(Value operand) {
     auto producer = operand.getDefiningOp<linalg::GenericOp>();
-    return producer && producer.getResult(0).hasOneUse();
+    if (!producer || producer.getResult(0).use_empty())
+        return false;
+    Operation *user = *producer.getResult(0).getUsers().begin();
+    return llvm::all_of(producer.getResult(0).getUsers(), [&](Operation *u) { return u == user; });
 }
 
 /// Collect the region between `source` and `root`, absorbing every generic on the way.
@@ -534,6 +709,83 @@ static std::optional<I8TableRegion> matchI8TableRegion(linalg::GenericOp root) {
     return std::nullopt;
 }
 
+/// Whether `op` only rescales its one input: integer and float casts, zero-point and scale
+/// arithmetic with constants, rounding and clamping. The NSS kernel of an elementwise binary
+/// op applies such rescales to its inputs and its output itself.
+static bool isRescaleOnly(linalg::GenericOp op) {
+    if (op.getNumDpsInputs() != 1)
+        return false;
+    return llvm::all_of(op.getBody()->without_terminator(), [](Operation &bodyOp) {
+        if (isa<arith::ConstantOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
+                arith::UIToFPOp, arith::FPToSIOp, tosa::ApplyScaleOp, math::RoundEvenOp>(bodyOp))
+            return true;
+        if (!isa<
+                arith::AddIOp, arith::SubIOp, arith::MaxSIOp, arith::MinSIOp, arith::AddFOp,
+                arith::SubFOp, arith::MulFOp, arith::DivFOp, arith::MaximumFOp, arith::MinimumFOp,
+                arith::MaxNumFOp, arith::MinNumFOp>(bodyOp))
+            return false;
+        return llvm::any_of(bodyOp.getOperands(), [](Value operand) {
+            return matchPattern(operand, m_Constant());
+        });
+    });
+}
+
+/// Whether one NSS kernel computes the region faster than a table lookup: a single add or
+/// sub of the activation with itself or with a constant, or a mul of the activation with
+/// itself, the other generics only rescaling (e.g. a TOSA add of two rescales of one input).
+/// The elementwise binary kernels do the rescales themselves and run faster than the table,
+/// most of all on one slice (SR200). Anything more, a lookup, a min/max or a second
+/// arithmetic op, is cheaper as a table.
+///
+/// In f32 only the multiply by a constant, which the QDQ multiply lowering runs on the NSS:
+/// another f32 op may have no NSS lowering and fall back to the host. A region that
+/// broadcasts its activation stays a table too: the table runs at the activation's shape,
+/// while the kernel would materialize its i32 operands at the output's shape (the ConvNeXt
+/// LayerNorm scale then no longer fits LRAM).
+static bool isOneKernelRegion(const I8TableRegion &region) {
+    if (!region.sourceMap.isIdentity())
+        return false;
+    // The values computed from the activation, members in producer-to-consumer order
+    // (discovery puts every consumer before its producers, and each member has one consumer).
+    llvm::SmallPtrSet<Value, 8> fromSource{region.source};
+    linalg::GenericOp combine;
+    for (linalg::GenericOp member : llvm::reverse(region.members)) {
+        if (llvm::any_of(member.getDpsInputs(), [&](Value in) { return fromSource.contains(in); }))
+            fromSource.insert(member.getResult(0));
+        if (isRescaleOnly(member))
+            continue;
+        if (combine || member.getNumDpsInputs() != 2)
+            return false;
+        combine = member;
+    }
+    if (!combine)
+        return false;
+
+    // One arithmetic op, with the casts and the zero points of its inputs (an add or sub of a
+    // constant) that the rescales folded into it
+    Operation *op = nullptr;
+    for (Operation &bodyOp : combine.getBody()->without_terminator()) {
+        if (isa<arith::ConstantOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(bodyOp))
+            continue;
+        if (isa<arith::AddIOp, arith::SubIOp>(bodyOp) &&
+            matchPattern(bodyOp.getOperand(1), m_Constant()))
+            continue;
+        if (op)
+            return false;
+        op = &bodyOp;
+    }
+    auto isFromSource = [&](Value in) { return fromSource.contains(in); };
+    if (isa_and_nonnull<arith::AddIOp, arith::SubIOp>(op))
+        return true;
+    // An integer multiply by a constant tensor (e.g. a DenseNet batch norm scale of shape
+    // 1x1x1xC) does not fuse with the rescale of its activation, whose i16 result then goes
+    // through XRAM: the table, which fuses with the next conv, is faster there
+    if (isa_and_nonnull<arith::MulIOp>(op))
+        return llvm::all_of(combine.getDpsInputs(), isFromSource);
+    return isa_and_nonnull<arith::MulFOp>(op) &&
+           !llvm::all_of(combine.getDpsInputs(), isFromSource);
+}
+
 /// Precompute an i8-in/i8-out elementwise region into a single 256-entry lookup table: the
 /// activation takes 256 values, so however many ops the region holds it has only 256
 /// possible results. What goes away with the region are the i16/i32 tensors its intermediate
@@ -549,6 +801,10 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
         if (!region)
             return rewriter.notifyMatchFailure(
                 root, "not an i8-in/i8-out elementwise region of one activation"
+            );
+        if (isOneKernelRegion(*region))
+            return rewriter.notifyMatchFailure(
+                root, "one elementwise kernel computes the region faster than a table"
             );
         LLVM_DEBUG(
             llvm::dbgs() << "[PreCalcI8Table] " << region->members.size()
@@ -571,62 +827,95 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
             table[i] = static_cast<int8_t>(*value);
         }
 
-        // A region that gives the same answer for every activation value is a constant, not
-        // a table. Rewriting it leaves a generic that only yields that constant, and the
-        // backend has no table op to lower it to, so the ops the frontend emitted have to
-        // stay -- they do compile.
-        if (llvm::all_equal(table))
-            return rewriter.notifyMatchFailure(root, "region does not depend on the activation");
-
         Location loc = root.getLoc();
         auto outType = cast<RankedTensorType>(root.getResult(0).getType());
         auto i8Type = rewriter.getIntegerType(8);
         rewriter.setInsertionPoint(root);
 
-        auto tableType = RankedTensorType::get({kTableSize}, i8Type);
-        Value tableConst = arith::ConstantOp::create(
-            rewriter, loc, DenseElementsAttr::get(tableType, llvm::ArrayRef(table))
-        );
+        // A region that gives the same answer for every activation value is a constant, not
+        // a table: fill the result with it. E.g. a quantized LayerNorm whose per-pixel scale
+        // saturates, which would otherwise run its f32 dequantize / requantize chain.
+        if (llvm::all_equal(table)) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[PreCalcI8Table] constant region of " << region->members.size()
+                             << " generics: " << int(table[0]) << "\n"
+            );
+            Value value =
+                arith::ConstantOp::create(rewriter, loc, rewriter.getIntegerAttr(i8Type, table[0]));
+            Value empty =
+                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();
+            Value fill = linalg::FillOp::create(rewriter, loc, value, empty).getResult(0);
+            rewriter.replaceOp(root, fill);
+            for (linalg::GenericOp member : region->members) {
+                if (member != root && member.getResult(0).use_empty())
+                    rewriter.eraseOp(member);
+            }
+            return success();
+        }
 
-        // An elementwise generic mapping each i8 activation to table[value + 128]. It runs at
-        // the activation's shape: the table lowering reads its input as a dense tensor of the
-        // output's shape, so a region that broadcasts the activation is broadcast after the
-        // lookup instead.
-        auto sourceType = cast<RankedTensorType>(region->source.getType());
-        auto lookupType = RankedTensorType::get(sourceType.getShape(), i8Type);
-        auto identityMap = rewriter.getMultiDimIdentityMap(lookupType.getRank());
-        SmallVector<AffineMap> maps{identityMap, identityMap};
-        SmallVector<utils::IteratorType> iterTypes(
-            lookupType.getRank(), utils::IteratorType::parallel
-        );
-        Value init =
-            tensor::EmptyOp::create(rewriter, loc, lookupType.getShape(), i8Type).getResult();
+        // A region that gives back every activation value unchanged, e.g. a dequantize and a
+        // quantize with the same scale and zero point around a reshape, is no table at all.
+        // Not when it broadcasts the activation: the broadcast left alone, read from the
+        // activation's producer, then no longer tiles (the ConvNeXt LayerNorm scale on SR200,
+        // whose trained weights make it an identity, failed LRAM allocation).
+        bool isIdentity = region->sourceMap.isIdentity() &&
+                          llvm::all_of(llvm::seq<int>(0, kTableSize), [&](int i) {
+                              return table[i] == int8_t(i - kTableBias);
+                          });
 
-        auto lookupOp = linalg::GenericOp::create(
-            rewriter, loc, TypeRange{lookupType}, ValueRange{region->source}, ValueRange{init},
-            maps, iterTypes
-        );
-        Block *body = rewriter.createBlock(
-            &lookupOp.getRegion(), lookupOp.getRegion().end(), TypeRange{i8Type, i8Type},
-            SmallVector<Location>(2, loc)
-        );
-        rewriter.setInsertionPointToStart(body);
-        Value index = arith::IndexCastOp::create(
-            rewriter, loc, rewriter.getIndexType(), body->getArgument(0)
-        );
-        Value biased = arith::AddIOp::create(
-            rewriter, loc, index, arith::ConstantIndexOp::create(rewriter, loc, kTableBias)
-        );
-        linalg::YieldOp::create(
-            rewriter, loc,
-            tensor::ExtractOp::create(rewriter, loc, tableConst, ValueRange{biased}).getResult()
-        );
+        Value result = region->source;
+        if (isIdentity) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[PreCalcI8Table] identity region of " << region->members.size()
+                             << " generics\n"
+            );
+        }
+        else {
+            auto tableType = RankedTensorType::get({kTableSize}, i8Type);
+            Value tableConst = arith::ConstantOp::create(
+                rewriter, loc, DenseElementsAttr::get(tableType, llvm::ArrayRef(table))
+            );
 
-        Value result = lookupOp.getResult(0);
+            // An elementwise generic mapping each i8 activation to table[value + 128]. It runs
+            // at the activation's shape: the table lowering reads its input as a dense tensor
+            // of the output's shape, so a region that broadcasts the activation is broadcast
+            // after the lookup instead.
+            auto sourceType = cast<RankedTensorType>(region->source.getType());
+            auto lookupType = RankedTensorType::get(sourceType.getShape(), i8Type);
+            auto identityMap = rewriter.getMultiDimIdentityMap(lookupType.getRank());
+            SmallVector<AffineMap> maps{identityMap, identityMap};
+            SmallVector<utils::IteratorType> iterTypes(
+                lookupType.getRank(), utils::IteratorType::parallel
+            );
+            Value init =
+                tensor::EmptyOp::create(rewriter, loc, lookupType.getShape(), i8Type).getResult();
+
+            auto lookupOp = linalg::GenericOp::create(
+                rewriter, loc, TypeRange{lookupType}, ValueRange{region->source}, ValueRange{init},
+                maps, iterTypes
+            );
+            Block *body = rewriter.createBlock(
+                &lookupOp.getRegion(), lookupOp.getRegion().end(), TypeRange{i8Type, i8Type},
+                SmallVector<Location>(2, loc)
+            );
+            rewriter.setInsertionPointToStart(body);
+            Value index = arith::IndexCastOp::create(
+                rewriter, loc, rewriter.getIndexType(), body->getArgument(0)
+            );
+            Value biased = arith::AddIOp::create(
+                rewriter, loc, index, arith::ConstantIndexOp::create(rewriter, loc, kTableBias)
+            );
+            linalg::YieldOp::create(
+                rewriter, loc,
+                tensor::ExtractOp::create(rewriter, loc, tableConst, ValueRange{biased}).getResult()
+            );
+            rewriter.setInsertionPointAfter(lookupOp);
+            result = lookupOp.getResult(0);
+        }
+
         if (!region->sourceMap.isIdentity()) {
             // Broadcast the looked-up values to the root's shape, through the map the region
             // read the activation with.
-            rewriter.setInsertionPointAfter(lookupOp);
             auto rootMap = rewriter.getMultiDimIdentityMap(outType.getRank());
             Value broadcastInit =
                 tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();

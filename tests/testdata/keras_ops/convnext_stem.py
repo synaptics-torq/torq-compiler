@@ -6,8 +6,9 @@ the conv's NCHW layout to that expand_shape.
 
 At 112x112x3 to 28x28x96, tile-and-fuse cuts the channel sums into tiles of rows and a remainder
 tile on SR200. Their accumulators are slices of the tile loop's zero-filled tensor, which the
-reduce lowering must trace to run them on the NPU. The case disables the CSS, so a sum that falls
-back to it fails the compile.
+reduce lowering must trace to run them on the NPU. The f32 parts of the converter's int8 LayerNorm
+are int8 to int8 chains, which become lookup tables. The case disables the host and the CSS, so a
+sum or an f32 chain that falls back to them fails the compile.
 """
 
 import tensorflow as tf
@@ -37,9 +38,6 @@ CASES = {
     "convnext_stem_112x112x3_c96": functional((112, 112, 3), _stem(96)),
 }
 
-# The f32 parts of the LayerNorm still run on the host, so only the CSS is disabled
 CONFIG = {
-    "convnext_stem_112x112x3_c96": {
-        "compiler_options": ["--torq-convert-dtypes", "--torq-disable-host", "--torq-disable-css"]
-    }
+    "convnext_stem_112x112x3_c96": {"compiler_options": ["--torq-disable-host", "--torq-disable-css"]}
 }
