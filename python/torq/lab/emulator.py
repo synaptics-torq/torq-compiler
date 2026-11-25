@@ -271,6 +271,7 @@ def _start(args, log_dir):
                 **os.environ, "QEMU_BUILD_DIR": str(qemu_bin),
                 "ADB_PORT": str(adb_port), "SSH_PORT": str(ssh_port),
             }
+            env["QEMU_ICOUNT"] = "shift=0,sleep=off" if args.fast_sleep else "shift=0,sleep=on"
             log = log_dir / f"{index}.log"
             record = log_dir / f"{index}.emulator-pid"
             address = _emulator_serial.socket_path(log_dir, index, create=True)
@@ -448,6 +449,10 @@ def main(argv=None):
     start.add_argument(
         "--qemu-bin-dir", type=Path, default=os.environ.get("QEMU_BUILD_DIR") or _qemu_dir() / "bin",
         help="Directory containing qemu-system-aarch64 (default: QEMU_BUILD_DIR or the cached installation)",
+    )
+    start.add_argument(
+        "--fast-sleep", action="store_true", default=False,
+        help="Run QEMU with -icount shift=0,sleep=off so idle CPUs jump to timers (default: sleep=on)",
     )
     start.add_argument("--timeout", type=_positive_int, default=600, help="ADB readiness timeout in seconds (default: 600)")
     stop = commands.add_parser("stop", help="Stop emulators recorded in the log directory")

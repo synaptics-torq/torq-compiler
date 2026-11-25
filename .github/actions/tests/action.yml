@@ -149,7 +149,7 @@ runs:
           nohup bash -eo pipefail -c '
             # its output (adb_devices=...) is the step output of "Wait for the emulated Astra SL boards"
             timeout 15m python3 -m torq.lab emulator start \
-                --num-instances "$EMULATOR_COUNT" \
+                --num-instances "$EMULATOR_COUNT" --fast-sleep \
                 --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build
           ' > "$RUNNER_TEMP/emulators.out" 2> "$RUNNER_TEMP/emulators.err" < /dev/null
           echo $? > "$RUNNER_TEMP/emulators.rc"
