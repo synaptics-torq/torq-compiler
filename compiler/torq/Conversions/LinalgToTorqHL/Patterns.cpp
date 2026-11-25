@@ -1091,14 +1091,70 @@ static bool isScfAccumulator(Value value) {
     return isa<scf::ForOp>(blockArg.getOwner()->getParentOp());
 }
 
+// Whether `arg`, a carried tensor of `forOp`, is read and written one disjoint slot per
+// iteration, as a tile-and-fuse loop over parallel dims does: its only uses are slices read at
+// the offsets of the one insert_slice the loop yields, and that slot is offset by the loop index
+// along a dim whose size is the loop step. Each slot then still holds the loop init when it is
+// read. Returns the dim the slots are offset along, or nullopt.
+static std::optional<unsigned> getDisjointSlotDim(scf::ForOp forOp, BlockArgument arg) {
+    auto step = getConstantIntValue(forOp.getStep());
+    if (!step || *step <= 0)
+        return std::nullopt;
+    auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+    Value yielded = yield.getOperand(arg.getArgNumber() - forOp.getNumInductionVars());
+    auto insert = yielded.getDefiningOp<tensor::InsertSliceOp>();
+    if (!insert || insert.getDest() != arg)
+        return std::nullopt;
+    std::optional<unsigned> slotDim;
+    for (auto [dim, offset, size] :
+         llvm::enumerate(insert.getMixedOffsets(), insert.getMixedSizes())) {
+        auto sizeValue = getConstantIntValue(size);
+        if (dyn_cast<Value>(offset) == forOp.getInductionVar() && sizeValue == *step)
+            slotDim = dim;
+    }
+    if (!slotDim || !llvm::all_of(insert.getMixedStrides(), isOneInteger))
+        return std::nullopt;
+    for (OpOperand &use : arg.getUses()) {
+        if (use.getOwner() == insert.getOperation())
+            continue;
+        auto extract = dyn_cast<tensor::ExtractSliceOp>(use.getOwner());
+        if (!extract || extract.getMixedOffsets() != insert.getMixedOffsets() ||
+            extract.getMixedSizes() != insert.getMixedSizes() ||
+            extract.getMixedStrides() != insert.getMixedStrides())
+            return std::nullopt;
+    }
+    return slotDim;
+}
+
+// The loop init a slice of a disjoint-slot loop result reads, when the slice lies past the
+// last slot the loop writes (e.g. the remainder tile after a loop over the whole tiles).
+static Value getUnwrittenLoopInit(tensor::ExtractSliceOp slice) {
+    auto result = dyn_cast<OpResult>(slice.getSource());
+    auto forOp = result ? dyn_cast<scf::ForOp>(result.getOwner()) : nullptr;
+    if (!forOp)
+        return {};
+    BlockArgument arg = forOp.getRegionIterArgs()[result.getResultNumber()];
+    std::optional<unsigned> dim = getDisjointSlotDim(forOp, arg);
+    auto lb = getConstantIntValue(forOp.getLowerBound());
+    auto ub = getConstantIntValue(forOp.getUpperBound());
+    if (!dim || !lb || !ub || *lb < 0)
+        return {};
+    auto offset = getConstantIntValue(slice.getMixedOffsets()[*dim]);
+    if (!offset || *offset < *ub)
+        return {};
+    return forOp.getInitArgs()[result.getResultNumber()];
+}
+
 // The value a reduction init comes from, looking through slices, casts, reshapes and
 // scf.forall shared outputs, which is how tile-and-fuse hands a tile its part of
 // the init. Also looks through the loops of ReductionTilingPass: they write each
-// slot of their buffer once, so a slot a tile reads still holds the loop init.
+// slot of their buffer once, so a slot a tile reads still holds the loop init. The
+// same holds for a tile-and-fuse scf.for over parallel dims (getDisjointSlotDim).
 static Value getInitSource(Value value) {
     while (true) {
         if (auto slice = value.getDefiningOp<tensor::ExtractSliceOp>()) {
-            value = slice.getSource();
+            Value unwritten = getUnwrittenLoopInit(slice);
+            value = unwritten ? unwritten : slice.getSource();
             continue;
         }
         if (auto cast = value.getDefiningOp<tensor::CastOp>()) {
@@ -1130,7 +1186,8 @@ static Value getInitSource(Value value) {
                 }
             }
             auto forOp = dyn_cast<scf::ForOp>(parent);
-            if (forOp && forOp->hasAttr(TORQ_REDUCTION_TILING_LOOP)) {
+            if (forOp && arg != forOp.getInductionVar() &&
+                (forOp->hasAttr(TORQ_REDUCTION_TILING_LOOP) || getDisjointSlotDim(forOp, arg))) {
                 if (OpOperand *init = forOp.getTiedLoopInit(arg)) {
                     value = init->get();
                     continue;

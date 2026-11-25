@@ -3,6 +3,11 @@
 The LayerNorm reduces over the channels of the conv output, and its mean and variance are
 expanded back to rank 4 (1xHxW -> 1xHxWx1) to be broadcast. The transpose layout pass propagates
 the conv's NCHW layout to that expand_shape.
+
+At 112x112x3 to 28x28x96, tile-and-fuse cuts the channel sums into tiles of rows and a remainder
+tile on SR200. Their accumulators are slices of the tile loop's zero-filled tensor, which the
+reduce lowering must trace to run them on the NPU. The case disables the CSS, so a sum that falls
+back to it fails the compile.
 """
 
 import tensorflow as tf
@@ -29,4 +34,12 @@ def _stem(filters):
 
 CASES = {
     "convnext_stem_32x32x3_c16": functional((32, 32, 3), _stem(16)),
+    "convnext_stem_112x112x3_c96": functional((112, 112, 3), _stem(96)),
+}
+
+# The f32 parts of the LayerNorm still run on the host, so only the CSS is disabled
+CONFIG = {
+    "convnext_stem_112x112x3_c96": {
+        "compiler_options": ["--torq-convert-dtypes", "--torq-disable-host", "--torq-disable-css"]
+    }
 }
