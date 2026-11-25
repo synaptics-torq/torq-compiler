@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "PassesDetail.h"
+#include "torq/Codegen/CompileInvocationUtils.h"
 
 #include "torq/Codegen/LramAddressSpace.h"
 #include "torq/Codegen/LramAllocation.h"
@@ -36,9 +37,12 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Threading.h"
 
+#include <unordered_map>
+
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <queue>
 #include <tuple>
@@ -287,10 +291,15 @@ struct LramBuffer {
 
   private:
     bool accessedBetween(OpIdx from, OpIdx to, torq_hl::ArgAccessBitfield how) const {
-        return llvm::any_of(accesses, [&](const Access &access) {
-            return from <= access.opIdx && access.opIdx < to &&
-                   bitEnumContainsAny(access.access, how);
+        const auto *it = llvm::partition_point(accesses, [&](const Access &access) {
+            return access.opIdx < from;
         });
+        for (; it != accesses.end() && it->opIdx < to; ++it) {
+            if (bitEnumContainsAny(it->access, how)) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -572,12 +581,15 @@ class PlacementSimulation {
     SmallVector<BufferIdx> deferredFills_;
     // Last-resort recovery, enabled only after the ordinary replans have failed.
     bool recoverFragmentation_;
+    // the op of the events swept last
+    OpIdx lastOpIdx_ = -1;
 
+  public:
     // With `spillFilledAfterUse`, a filled buffer is resident only while in use: it is
     // spilled at the end of each use after its fill and reloaded at the next.
     PlacementSimulation(
         ArrayRef<LramBuffer> buffers, int64_t usable, ArrayRef<Operation *> ops,
-        bool spillFilledAfterUse, bool recoverFragmentation
+        bool spillFilledAfterUse, bool recoverFragmentation = false
     )
         : buffers_(buffers), ops_(ops), occupancy_(buffers, usable), copyHoldsFrom_(buffers.size()),
           recoverFragmentation_(recoverFragmentation) {
@@ -601,6 +613,21 @@ class PlacementSimulation {
         }
     }
 
+    // Sweep the remaining events, compacting at each of `forcedCompactions` (ascending,
+    // none of them at or before lastSweptOp()) as well. `atOp`, if given, sees the
+    // simulation before each op's events: a copy of it resumes the sweep from there. False
+    // when the buffers pinned at some op cannot coexist; failure() says why.
+    bool sweep(
+        ArrayRef<ForcedCompaction> forcedCompactions,
+        llvm::function_ref<void(const PlacementSimulation &)> atOp = nullptr
+    );
+    OpIdx lastSweptOp() const { return lastOpIdx_; }
+    const PlacementFailure &failure() const { return failure_; }
+    Placement takePlacement() {
+        return Placement{occupancy_.takeBirthOffsets(), std::move(schedule_)};
+    }
+
+  private:
     // Release the resident `idx` and schedule its swap-out at `opIdx`.
     void swapOut(BufferIdx idx, OpIdx opIdx);
     // Schedule the swap-in of `idx` at `opIdx`, at the offset it is placed at.
@@ -633,26 +660,6 @@ class PlacementSimulation {
     // Place `idx` at `opIdx`. Spill under byte pressure, compact once, and then
     // spill under fragmentation. False when nothing more can be spilled.
     bool place(BufferIdx idx, OpIdx opIdx);
-    // Sweep the events, compacting at each of `forcedCompactions` (ascending) as well.
-    // False when the buffers pinned at some op cannot coexist.
-    bool sweep(ArrayRef<ForcedCompaction> forcedCompactions);
-
-  public:
-    // Place `buffers` in [0, usable), or return nullopt and describe in `failure` why no
-    // placement exists.
-    static std::optional<Placement>
-    run(ArrayRef<LramBuffer> buffers, int64_t usable, ArrayRef<ForcedCompaction> forcedCompactions,
-        PlacementFailure &failure, ArrayRef<Operation *> ops, bool spillFilledAfterUse,
-        bool recoverFragmentation = false) {
-        PlacementSimulation simulation(
-            buffers, usable, ops, spillFilledAfterUse, recoverFragmentation
-        );
-        if (!simulation.sweep(forcedCompactions)) {
-            failure = simulation.failure_;
-            return std::nullopt;
-        }
-        return Placement{simulation.occupancy_.takeBirthOffsets(), std::move(simulation.schedule_)};
-    }
 };
 
 } // namespace
@@ -899,15 +906,20 @@ bool PlacementSimulation::place(BufferIdx idx, OpIdx opIdx) {
     return true;
 }
 
-bool PlacementSimulation::sweep(ArrayRef<ForcedCompaction> forcedCompactions) {
-    OpIdx lastOpIdx = -1;
+bool PlacementSimulation::sweep(
+    ArrayRef<ForcedCompaction> forcedCompactions,
+    llvm::function_ref<void(const PlacementSimulation &)> atOp
+) {
     while (!events_.empty()) {
+        if (atOp && events_.top().opIdx != lastOpIdx_) {
+            atOp(*this);
+        }
         Event event = events_.top();
         events_.pop();
-        if (event.opIdx != lastOpIdx) {
+        if (event.opIdx != lastOpIdx_) {
             // the space the earlier ops released is free from here
             placeDeferredFills(event.opIdx);
-            lastOpIdx = event.opIdx;
+            lastOpIdx_ = event.opIdx;
         }
         // a forced compaction precedes the events of the op it applies at
         while (!forcedCompactions.empty() && forcedCompactions.front().opIdx <= event.opIdx) {
@@ -1120,25 +1132,66 @@ static std::optional<Placement> planPlacement(
     ArrayRef<LramBuffer> buffers, int64_t usable, bool replan, Block *body,
     bool spillFilledAfterUse, PlacementFailure *lastFailure = nullptr
 ) {
-    // each attempt adds one forced compaction; a stack of repeated layers needs a few per layer
-    constexpr int maxReplans = 256;
+    // The search terminates without a fixed limit: each retry either forces a compaction
+    // at an op no compaction is forced at yet, or gives a forced compaction its buffer to
+    // place first, which happens once per compaction. So there are at most twice as many
+    // retries as ops, and forceCompaction returns false when nothing is left to try.
     SmallVector<Operation *> ops(llvm::make_pointer_range(*body));
     SmallVector<ForcedCompaction> forcedCompactions;
     PlacementFailure failure;
-    for (int attempt = 0; attempt <= maxReplans; attempt++) {
-        failure = PlacementFailure();
-        auto placement = PlacementSimulation::run(
-            buffers, usable, forcedCompactions, failure, ops, spillFilledAfterUse
-        );
-        if (placement) {
-            return placement;
+    // A retry sweeps what the attempt before it swept up to the first compaction it changes,
+    // so it resumes from the latest snapshot before that op. Once a retry is needed, the
+    // sweep is snapshotted every `spacing` ops, and the latest few snapshots are kept.
+    const OpIdx spacing = ops.size() / 256 + 1;
+    constexpr size_t kMaxSnapshots = 8;
+    const PlacementSimulation fresh(buffers, usable, ops, spillFilledAfterUse);
+    std::deque<PlacementSimulation> snapshots;
+    OpIdx changedAt = -1;
+    for (size_t attempt = 0;; ++attempt) {
+        if (attempt > 2 * ops.size()) {
+            body->getParentOp()->emitWarning("LRAM re-planning exceeded its progress bound");
+            break;
         }
+        while (!snapshots.empty() && snapshots.back().lastSweptOp() >= changedAt) {
+            snapshots.pop_back();
+        }
+        PlacementSimulation simulation = snapshots.empty() ? fresh : snapshots.back();
+        OpIdx nextSnapshot = simulation.lastSweptOp() + spacing;
+        auto takeSnapshot = [&](const PlacementSimulation &at) {
+            if (at.lastSweptOp() >= nextSnapshot) {
+                if (snapshots.size() == kMaxSnapshots) {
+                    snapshots.pop_front();
+                }
+                snapshots.push_back(at);
+                nextSnapshot = at.lastSweptOp() + spacing;
+            }
+        };
+        llvm::function_ref<void(const PlacementSimulation &)> atOp = nullptr;
+        if (replan && attempt > 0) {
+            atOp = takeSnapshot;
+        }
+        auto pending = ArrayRef(forcedCompactions).drop_while([&](const ForcedCompaction &forced) {
+            return forced.opIdx <= simulation.lastSweptOp();
+        });
+        if (simulation.sweep(pending, atOp)) {
+            return simulation.takePlacement();
+        }
+        failure = simulation.failure();
         if (!replan || failure.cause != PlacementFailure::Cause::Fragmentation) {
             break;
         }
+        SmallVector<ForcedCompaction> before(forcedCompactions);
         if (!forceCompaction(buffers, failure, forcedCompactions)) {
             break;
         }
+        auto changed = std::mismatch(
+            forcedCompactions.begin(), forcedCompactions.end(), before.begin(), before.end(),
+            [](const ForcedCompaction &a, const ForcedCompaction &b) {
+                return a.opIdx == b.opIdx && a.failingOpIdx == b.failingOpIdx &&
+                       a.placeFirst == b.placeFirst;
+            }
+        );
+        changedAt = changed.first != forcedCompactions.end() ? changed.first->opIdx : -1;
     }
     if (replan && failure.cause == PlacementFailure::Cause::Fragmentation) {
         // Earlier-point compactions can miss a layout because they keep their
@@ -1146,13 +1199,11 @@ static std::optional<Placement> planPlacement(
         // boundary, before those operands become pinned. The usual simulation and
         // swap schedule still validate every subsequent use and async lifetime.
         // If it fails too, report the last ordinary replan's failure, not this run's.
-        PlacementFailure recoveryFailure;
-        auto placement = PlacementSimulation::run(
-            buffers, usable, forcedCompactions, recoveryFailure, ops, spillFilledAfterUse,
-            /*recoverFragmentation=*/true
+        PlacementSimulation recovery(
+            buffers, usable, ops, spillFilledAfterUse, /*recoverFragmentation=*/true
         );
-        if (placement) {
-            return placement;
+        if (recovery.sweep(forcedCompactions)) {
+            return recovery.takePlacement();
         }
     }
     if (lastFailure) {
@@ -1234,12 +1285,16 @@ static std::optional<Placement> planCheapestPlacement(
         // the probe plans plainly: a tile must not fit only by the spills' traffic
         return plain;
     }
+    // nothing beats a plain plan that transfers nothing
+    int64_t plainBytes = plain ? swapTraffic(plain->schedule).transferred : 0;
+    if (plain && plainBytes == 0) {
+        return plain;
+    }
     std::optional<Placement> spilled =
         planPlacement(buffers, usable, replan, body, /*spillFilledAfterUse=*/true);
     if (!plain || !spilled) {
         return plain ? plain : spilled;
     }
-    int64_t plainBytes = swapTraffic(plain->schedule).transferred;
     int64_t spilledBytes = swapTraffic(spilled->schedule).transferred;
     LLVM_DEBUG(
         llvm::dbgs() << "plain plan transfers " << plainBytes
@@ -1471,13 +1526,65 @@ assignAddressesToXramAllocs(FunctionOpInterface funcOp, int64_t startAddress) {
     return lastUsedAddress;
 }
 
-static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
+// A hash of what the code of slice invocation `op` depends on, see haveSameSliceCode.
+static size_t hashSliceCode(torq_hl::CreateInvocationOp op) {
+    llvm::hash_code hash = llvm::hash_combine(
+        op.getExecutorIdAttr(), op->getAttr(kSliceCfgSizeAttr), op->getAttr(kSliceNdlSizeAttr)
+    );
+    if (auto program = op.getProgram().getDefiningOp<torq_hl::ProgramOp>()) {
+        program.getBody().walk([&](Operation *nested) {
+            hash = llvm::hash_combine(
+                hash,
+                OperationEquivalence::computeHash(
+                    nested, OperationEquivalence::ignoreHashValue,
+                    OperationEquivalence::ignoreHashValue, OperationEquivalence::IgnoreLocations
+                )
+            );
+        });
+    }
+    return hash;
+}
 
-    int64_t startAddress = clXramStartAddress;
+// True if slice invocations `a` and `b` compile to the same code, so they can share one XRAM
+// code section. Slice programs reference LRAM data and their own XRAM NDL section only, so
+// besides the program body the code depends on the executor, the CFG/NDL split and the LRAM
+// placement of the code and of every argument (see CompileSliceInvocationsPass). The
+// program name does not affect the code, so the bodies are compared, not the program ops.
+// The executor is compared conservatively: the slice id is passed to the descriptor generator,
+// which uses it for task bookkeeping, so identical programs on different slices keep separate
+// sections.
+static bool haveSameSliceCode(torq_hl::CreateInvocationOp a, torq_hl::CreateInvocationOp b) {
+    auto programA = a.getProgram().getDefiningOp<torq_hl::ProgramOp>();
+    auto programB = b.getProgram().getDefiningOp<torq_hl::ProgramOp>();
+    auto startA = findStartProgramOp(a);
+    auto startB = findStartProgramOp(b);
+    if (!programA || !programB || failed(startA) || failed(startB) ||
+        a.getExecutorIdAttr() != b.getExecutorIdAttr() ||
+        a->getAttr(kSliceCfgSizeAttr) != b->getAttr(kSliceCfgSizeAttr) ||
+        a->getAttr(kSliceNdlSizeAttr) != b->getAttr(kSliceNdlSizeAttr) ||
+        programA.getBlockSizesAttr() != programB.getBlockSizesAttr() ||
+        programA.getArgAccessesAttr() != programB.getArgAccessesAttr())
+        return false;
+    auto placement = [](torq_hl::StartProgramOp start) {
+        SmallVector<std::pair<Type, std::optional<int64_t>>> values;
+        for (Value value : start.getCodeSections())
+            values.emplace_back(value.getType(), getLramAddress(value));
+        for (Value value : start.getArgs())
+            values.emplace_back(value.getType(), getLramAddress(value));
+        return values;
+    };
+    return placement(*startA) == placement(*startB) &&
+           OperationEquivalence::isRegionEquivalentTo(
+               &programA.getBody(), &programB.getBody(), OperationEquivalence::IgnoreLocations
+           );
+}
 
-    startAddress = align_ceil(startAddress, HwInfo::xram_page_size);
+static FailureOr<int64_t>
+assignInitializedXramAddresses(FunctionOpInterface funcOp, int64_t startAddress) {
+    // slice invocations already placed, by hashSliceCode
+    std::unordered_map<size_t, SmallVector<torq_hl::CreateInvocationOp>> sliceCodes;
 
-    // initializeed data pass: pack CreateInvocationOp code sections and ConstOp at
+    // initialized data pass: pack CreateInvocationOp code sections and ConstOp at
     // 4-byte alignment so the whole region can later be mapped as a single SG
     for (auto &op : funcOp.getFunctionBody().getOps()) {
 
@@ -1491,6 +1598,18 @@ static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
 
             auto type = mlir::cast<MemRefType>(codeSection.getType());
 
+            // a slice invocation whose code another one already has shares its section
+            if (createInvocationOp->hasAttr(kSliceCfgSizeAttr)) {
+                auto &placed = sliceCodes[hashSliceCode(createInvocationOp)];
+                auto same = llvm::find_if(placed, [&](torq_hl::CreateInvocationOp other) {
+                    return haveSameSliceCode(other, createInvocationOp);
+                });
+                if (same != placed.end()) {
+                    createInvocationOp.setXramCodeAddress(*same->getXramCodeAddress());
+                    continue;
+                }
+                placed.push_back(createInvocationOp);
+            }
             createInvocationOp.setXramCodeAddress(startAddress);
 
             startAddress = align_ceil(startAddress + getEncodedTotalSizeBytes(type), 4);
@@ -1533,25 +1652,10 @@ static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
         }
     }
 
-    // uninitialized data pass: allocate addresses for Xram memref.alloc operations
-    // while aggressively reusing addresses as soon as a memref is de-allocated
-    auto maybeNextStartAddress = assignAddressesToXramAllocs(funcOp, startAddress);
+    return startAddress;
+}
 
-    if (failed(maybeNextStartAddress)) {
-        return failure();
-    }
-
-    startAddress = *maybeNextStartAddress;
-
-    // reseve a chunk of memory at the end of the model, but before the bindings
-    // where we will be able to store NSS programs
-    int64_t nssProgramBase = startAddress;
-
-    Builder builder(funcOp.getContext());
-    funcOp->setAttr("torq-nss-program-base", builder.getI64IntegerAttr(nssProgramBase));
-
-    startAddress = startAddress + clMaxNssProgramsSize;
-
+static LogicalResult assignXramBindingsAndViews(FunctionOpInterface funcOp, int64_t startAddress) {
     // binding pass: place each MapBindingOp on its own page(s) after the body
     // so that each binding can be IOMMU-mapped independently without sharing a
     // page with the body or any other binding
@@ -1603,6 +1707,8 @@ static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
         }
     }
 
+    if (bindingBase > HwInfo::xram_size)
+        return funcOp.emitError("XRAM size exceeded while assigning binding addresses");
     reserveXramArea(funcOp, bindingBase);
 
     // The body pass above only visits top-level ops, which is where program_code
@@ -1624,6 +1730,22 @@ static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
     }
 
     return success();
+}
+
+static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
+    auto initializedEnd = assignInitializedXramAddresses(
+        funcOp, align_ceil(clXramStartAddress, HwInfo::xram_page_size)
+    );
+    if (failed(initializedEnd))
+        return failure();
+    auto scratchEnd = assignAddressesToXramAllocs(funcOp, *initializedEnd);
+    if (failed(scratchEnd))
+        return failure();
+    if (clMaxNssProgramsSize < 0 || *scratchEnd > HwInfo::xram_size - clMaxNssProgramsSize)
+        return funcOp.emitError("XRAM size exceeded while reserving NSS programs");
+    Builder builder(funcOp.getContext());
+    funcOp->setAttr("torq-nss-program-base", builder.getI64IntegerAttr(*scratchEnd));
+    return assignXramBindingsAndViews(funcOp, *scratchEnd + clMaxNssProgramsSize);
 }
 
 // compute the backward slice of operations that the given operation depends on

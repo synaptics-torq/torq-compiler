@@ -63,8 +63,9 @@ isBoxTileOfCollapsedDim(ArrayRef<int64_t> srcDims, OpFoldResult offset, OpFoldRe
     int64_t fullSize = 1;
     for (int64_t dim : dims)
         fullSize *= dim;
-    // A whole tile can only start at 0, even when the offset is not folded to a constant
-    if (*staticSize == fullSize)
+    // A single element is always a box. A whole tile can only start at 0,
+    // even when the offset is not folded to a constant.
+    if (*staticSize == 1 || *staticSize == fullSize)
         return true;
     std::optional<int64_t> staticOffset = getConstantIntValue(offset);
     if (!staticOffset)

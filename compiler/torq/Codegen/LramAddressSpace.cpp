@@ -12,6 +12,12 @@ LramAddressSpace::LramAddressSpace(int64_t usable) : free_(allocator_) {
     free_.insert(0, usable, 0);
 }
 
+LramAddressSpace::LramAddressSpace(const LramAddressSpace &other) : free_(allocator_) {
+    for (auto range = other.free_.begin(); range.valid(); ++range) {
+        free_.insert(range.start(), range.stop(), 0);
+    }
+}
+
 void LramAddressSpace::claim(FreeRanges::iterator &range, int64_t offset, int64_t size) {
     if (range.stop() - range.start() == size) {
         range.erase();

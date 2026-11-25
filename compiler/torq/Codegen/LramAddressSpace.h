@@ -28,6 +28,9 @@ class LramAddressSpace {
 
   public:
     explicit LramAddressSpace(int64_t usable);
+    // the free ranges live in the map's own allocator, so a copy re-inserts them
+    LramAddressSpace(const LramAddressSpace &other);
+    LramAddressSpace &operator=(const LramAddressSpace &) = delete;
 
     // Returns the placed offset, or -1 if no free range fits `size`.
     int64_t allocate(int64_t size);

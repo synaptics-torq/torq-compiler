@@ -82,6 +82,7 @@ have:
 | An MLIR file (TOSA, linalg, StableHLO) | ``tests/testdata/tosa_ops/`` (or ``linalg_ops/``, ``stablehlo_ops/``) | [MLIR file](#mlir-file) |
 | A whole model, and its layers | the model test of its format, in ``tests/models/`` | [A model and its layers](#a-model-and-its-layers) |
 | A compiler behavior to check, without running the model | a regression test in ``tests/compiler/`` | [Compiler regression test](#compiler-regression-test) |
+| The output IR or a diagnostic of one pass, on hand-written IR | a lit test in ``tests/compiler/lit/`` | [Pass test (lit)](#pass-test-lit) |
 
 Then run the new tests on both chips, ``--torq-chips sl2610-v1,sr200-v1``.
 
@@ -178,6 +179,32 @@ compiler options in a comment:
 
 For other checks, add a test module to ``tests/compiler/``, with a test function that uses the
 ``torq_compiler`` fixture (the path of ``torq-compile``) and checks the output. Keep these tests fast and give them the ``ci`` marker.
+
+### Pass test (lit)
+
+A lit test runs one pass, or a short pipeline, on hand-written IR with ``iree-opt`` and checks the output with ``FileCheck``. Write one when the input that reaches the pass is hard to produce from a model or an op case, when you need to check the IR rather than the numerical results, or to check a diagnostic. When an op case can show the bug, prefer it: it also checks the results on the simulator.
+
+Add an ``.mlir`` file to ``tests/compiler/lit/``. Its ``RUN:`` lines give the command, and its ``CHECK:`` lines the expected output:
+
+```
+// RUN: iree-opt %s --torq-hw=SL2610 --pass-pipeline="builtin.module(func.func(torq-assign-lram-addresses))" | FileCheck %s
+```
+
+Prefix the command with ``not`` (a lit builtin) when it must fail, and match ``2>&1`` to check its diagnostic. Use FileCheck variables (``[[#ADDR:]]``, ``[[#ADDR+64]]``) rather than absolute addresses, so the test does not depend on the memory layout of the chip.
+
+``tests/compiler/test_lit.py`` runs each file as one ``ci`` test:
+
+```
+$ pytest tests/compiler/test_lit.py
+$ pytest tests/compiler/test_lit.py -k lram-compaction
+```
+
+To run a file with ``lit`` directly, put ``iree-opt`` and ``FileCheck`` of your build in the ``PATH``:
+
+```
+$ export PATH=$PWD/../iree-build/third_party/iree/tools:$PWD/../iree-build/third_party/iree/llvm-project/bin:$PATH
+$ lit -v tests/compiler/lit/lram-compaction.mlir
+```
 
 ## Change the settings of a case
 

@@ -103,7 +103,8 @@ class MulOpPattern : public OpRewritePattern<linalg::GenericOp> {
 
         int32_t input1Zp = 0;
         Operation *mulOp = getElementwiseBinaryOp(srcOp, /*allow constants*/ true);
-        if (!mulOp)
+        bool hasInput1Zp = !mulOp;
+        if (hasInput1Zp)
             mulOp = matchMulWithInput1Zp(srcOp, input1Zp);
         if (!mulOp) {
             return rewriter.notifyMatchFailure(srcOp, "Not an elementwise binary op");
@@ -128,6 +129,9 @@ class MulOpPattern : public OpRewritePattern<linalg::GenericOp> {
 
         auto lhs = mulOp->getOperand(0);
         auto rhs = mulOp->getOperand(1);
+        // matchMulWithInput1Zp matched `(input1 - zp) * input2`: input1Offset below applies zp.
+        if (hasInput1Zp)
+            lhs = lhs.getDefiningOp<arith::SubIOp>().getLhs();
 
         // A constant operand may be inlined in the body, an outer constant
         // referenced from it, a single-element constant tensor input, or a
@@ -136,6 +140,8 @@ class MulOpPattern : public OpRewritePattern<linalg::GenericOp> {
         // already carries the cast the body applies, so the 1-element tensor
         // built here is exactly what the old direct-constant path built.
         auto constValue = [&](Value v) -> Value {
+            if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+                v = ext.getIn();
             if (auto f = traceToConstFloat(srcOp, v, SplatPolicy::SingleElement))
                 // The traced value carries the body's element semantics, which
                 // is the input element type for a type-correct mulf/muli.
@@ -164,6 +170,8 @@ class MulOpPattern : public OpRewritePattern<linalg::GenericOp> {
 
         // True when constValue(v) succeeds, without creating the constant.
         auto isConst = [&](Value v) {
+            if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+                v = ext.getIn();
             return traceToConstFloat(srcOp, v, SplatPolicy::SingleElement).has_value() ||
                    (isa<IntegerType>(input1ElementType) &&
                     traceToConstInt(srcOp, v, SplatPolicy::SingleElement).has_value());

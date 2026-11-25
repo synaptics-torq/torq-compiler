@@ -41,6 +41,6 @@ set(IREE_INPUT_STABLEHLO ON)
 add_subdirectory(third_party/iree)
 
 add_custom_target(torq
-  DEPENDS torq_rt_cm iree-compile torq-compile torq-mlir-lsp-server iree-run-module torq-run-module iree-c-embed-data iree-flatcc-cli iree-opt third_party/iree/compiler/bindings/python/all third_party/iree/runtime/bindings/python/all
+  DEPENDS torq_rt_cm iree-compile torq-compile torq-mlir-lsp-server iree-run-module torq-run-module iree-c-embed-data iree-flatcc-cli iree-opt FileCheck third_party/iree/compiler/bindings/python/all third_party/iree/runtime/bindings/python/all
   COMMENT "Building Torq project with IREE"
 )

@@ -121,7 +121,7 @@ static DenseElementsAttr convertCodeDataToElementsAttr(
     return DenseElementsAttr::get(tensorType, elements);
 }
 
-static void replaceDescriptorOpsWithGlobals(
+static LogicalResult replaceDescriptorOpsWithGlobals(
     IRRewriter &rewriter, SmallVector<torq_hl::DescriptorOp> &descriptorOps
 ) {
 
@@ -130,6 +130,9 @@ static void replaceDescriptorOpsWithGlobals(
     unsigned globalCounter = 0;
 
     llvm::DenseMap<Attribute, memref::GlobalOp> globalOps;
+
+    // The code placed at each XRAM address, see the check below.
+    llvm::DenseMap<uint64_t, Attribute> codeAtAddress;
 
     for (auto descriptorOp : descriptorOps) {
 
@@ -141,6 +144,16 @@ static void replaceDescriptorOpsWithGlobals(
         auto memrefType = cast<MemRefType>(codeSection.getType());
         auto initialValue =
             convertCodeDataToElementsAttr(rewriter, descriptorOp.getCodeAttr(), memrefType);
+
+        // AssignAddresses gives slice invocations one code section when it decides they compile
+        // to the same code. Different code at one address would overwrite each other at runtime.
+        auto [placed, inserted] =
+            codeAtAddress.try_emplace(descriptorOp.getXramCodeAddress(), initialValue);
+        if (!inserted && placed->second != initialValue) {
+            return descriptorOp.emitOpError("has different code than another descriptor at XRAM "
+                                            "address ")
+                   << descriptorOp.getXramCodeAddress();
+        }
 
         if (!globalOps.contains(initialValue)) {
 
@@ -187,6 +200,7 @@ static void replaceDescriptorOpsWithGlobals(
 
         globalCounter++;
     }
+    return success();
 }
 
 // Creates two globals in LRAM used to store NSS program being executed and next program
@@ -266,7 +280,9 @@ void CreateGlobalsPass::runOnOperation() {
 
     // Replace all the torq_hl.descriptor operations with memref.get_global and create corresponding
     // memref.global for the descriptor
-    replaceDescriptorOpsWithGlobals(rewriter, descriptorOps);
+    if (failed(replaceDescriptorOpsWithGlobals(rewriter, descriptorOps))) {
+        return signalPassFailure();
+    }
 }
 
 } // namespace

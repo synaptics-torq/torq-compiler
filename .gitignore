@@ -26,3 +26,7 @@ compiler/build
 /third_party/qemu-prebuilt/
 /qemu-build
 /aws-fpga
+
+# lit outputs (tests/compiler/lit)
+/tests/compiler/lit/Output/
+/tests/compiler/lit/.lit_test_times.txt

@@ -977,18 +977,45 @@ replaceUnfusedProducersWithArgs(func::FuncOp funcOp, const DenseMap<Value, Probe
     return success();
 }
 
+// True if `moduleOp` has a collapse of several non-unit dims into a batch dim, as in
+// [B, D, K, N] -> [B*D, K, N]. A tile of such a batch is a box of the source (whole rows of D,
+// or a slice inside one row) only for some sizes, and the collapse_shape tiling interface can
+// only prove that for a constant size. With a symbolic size it slices the covering box of whole
+// rows, so a symbolic memory probe charges whole rows for any tile and rejects tiles that fit.
+// Probes of such modules are therefore tiled with each candidate's concrete sizes instead.
+static bool needsConcreteProbe(ModuleOp moduleOp) {
+    return moduleOp
+        .walk([](tensor::CollapseShapeOp op) {
+            if (op.getType().getRank() != 3)
+                return WalkResult::advance();
+            auto group = op.getReassociationIndices().front();
+            int nonUnit = llvm::count_if(group, [&](int64_t dim) {
+                return op.getSrcType().getDimSize(dim) != 1;
+            });
+            return nonUnit > 1 ? WalkResult::interrupt() : WalkResult::advance();
+        })
+        .wasInterrupted();
+}
+
 // "symbolically" tile and fuse everything in the only function in `moduleOp`.
 // Tile sizes are non-constant (hence "symbolically"), and are the first
 // arguments of the only function in the module. The producers left outside the
 // tile loop then become arguments, see replaceUnfusedProducersWithArgs.
-llvm::LogicalResult
-tileModuleForMemoryCheck(ModuleOp moduleOp, const TilingInfo &tilingInfo, size_t tileSizesCount) {
+// With `concreteSizes` it tiles with those instead, see needsConcreteProbe.
+llvm::LogicalResult tileModuleForMemoryCheck(
+    ModuleOp moduleOp, const TilingInfo &tilingInfo, size_t tileSizesCount,
+    ArrayRef<OpFoldResult> concreteSizes = {}
+) {
     OpBuilder builder(moduleOp->getContext());
 
     auto funcOp = cast<func::FuncOp>(&moduleOp.getBody()->front());
     auto clonedConsumerOp = cast<func::ReturnOp>(&funcOp.getFunctionBody().front().back())
                                 .getOperand(0)
                                 .getDefiningOp();
+
+    // Left untiled: checkTileFitsInMemory tiles it with each candidate's sizes.
+    if (concreteSizes.empty() && needsConcreteProbe(moduleOp))
+        return success();
 
     // Initially set all tile sizes to 0 (don't tile).
     SmallVector<OpFoldResult> tileSizes(tileSizesCount, builder.getIndexAttr(0));
@@ -1001,7 +1028,7 @@ tileModuleForMemoryCheck(ModuleOp moduleOp, const TilingInfo &tilingInfo, size_t
         tileSizes[domain] = arg;
 
     scf::SCFTileAndFuseOptions options{};
-    options.tilingOptions.setTileSizes(tileSizes);
+    options.tilingOptions.setTileSizes(concreteSizes.empty() ? tileSizes : concreteSizes);
     addTileAndFuseCleanupPatterns(moduleOp->getContext(), options);
 
     // The kinds need the untiled consumer, which the tiling replaces.
@@ -1610,6 +1637,7 @@ llvm::FailureOr<bool> TileAndFusePass::checkTileFitsInMemory(
     funcOp.setName(funcName.str());
 
     builder.setInsertionPointToStart(&funcOp.getFunctionBody().front());
+    SmallVector<OpFoldResult> concreteSizes(sizes.size(), builder.getIndexAttr(0));
     auto tileSizeArgs = llvm::make_range(
         funcOp.getFunctionBody().args_begin(),
         funcOp.getFunctionBody().args_begin() + tilingInfo.tilingOrder.size()
@@ -1631,7 +1659,11 @@ llvm::FailureOr<bool> TileAndFusePass::checkTileFitsInMemory(
         );
 
         arg.replaceAllUsesWith(size);
+        concreteSizes[domain] = builder.getIndexAttr(*maybeSize);
     }
+    if (needsConcreteProbe(*fixedModuleOp) &&
+        failed(tileModuleForMemoryCheck(*fixedModuleOp, tilingInfo, sizes.size(), concreteSizes)))
+        return failure();
 
     // Tile sizes were function args. Charge live-activation slices at the tile
     // shape, preserving position-dependent sizes for full-position checks.

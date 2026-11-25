@@ -190,6 +190,16 @@ CASES = {
     # two inputs
     "matmul-notile-m3-k127-n80-bf16": partial(_make_matmul, [2, 3, 127], [2, 127, 80]),
     "matmul-notile-m7-k113-n80-bf16": partial(_make_matmul, [2, 7, 113], [2, 113, 80]),
+    # Tiles of a collapsed batch [B, D, ...] -> [B*D, ...] that wrap past a row of D must stay
+    # correct, and memory probes of such a batch must not degrade the tile search into tiny tiles
+    # (equal_n, where another domain has the size of the collapsed batch, then exceeds the compile
+    # timeout).
+    "matmul_collapsed_batch_51x1024": partial(
+        _make_matmul, [51, 1024, 1, 3], [1024, 3, 1], weight_value=0.25
+    ),
+    "matmul_collapsed_batch_equal_n": partial(
+        _make_matmul, [2, 97, 8, 256], [97, 256, 194], weight_value=0.0625
+    ),
 }
 
 # matmulinteger: ONNX DynamicQuantizeLinear tensors are always f32, so the DQL -> MatMulInteger
@@ -213,6 +223,16 @@ CONFIG = {
     "matmul_dql_q8_0_odd_tile": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_splat_tiled": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_zero_tiled": {"reference": "onnx_fp32_reference_results"},
+    "matmul_collapsed_batch_51x1024": {
+        "input_range": [0, 2],
+        "compiler_options": ["--torq-disable-slicing"],
+        "reference": "numpy_matmul_const_weight_reference_results",
+    },
+    "matmul_collapsed_batch_equal_n": {
+        "input_range": [0, 2],
+        "compiler_options": ["--torq-disable-slicing"],
+        "reference": "numpy_matmul_const_weight_reference_results",
+    },
     "matmulinteger_depthwise_conv": {
         "compiler_options": [
             "--torq-disable-host", "--torq-disable-css", "--torq-convert-dtypes",

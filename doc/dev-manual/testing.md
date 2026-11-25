@@ -13,6 +13,8 @@ The testing documentation has four pages:
 | Understand how the framework works, from pytest fixtures to CI | [Testing Architecture](testing_architecture.md) |
 | Look up a marker, an option, a file format or a CI label | [Testing Reference](testing_reference.md) |
 
+Checks of a single compiler pass on hand-written IR are lit tests, in ``tests/compiler/lit/``; see [Pass test (lit)](testing_howto.md#pass-test-lit).
+
 Opt-in suites that are not run by default are in [More testing](more_testing.md).
 
 ## Tutorial: your first test case

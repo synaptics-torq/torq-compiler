@@ -22,6 +22,8 @@ cp ${BUILD_DIR}/third_party/iree/tools/iree-c-embed-data   ${INSTALL_DIR}/tools/
 cp ${BUILD_DIR}/third_party/iree/tools/iree-flatcc-cli     ${INSTALL_DIR}/tools/
 cp ${BUILD_DIR}/third_party/iree/tools/torq-compile        ${INSTALL_DIR}/tools/
 cp ${BUILD_DIR}/third_party/iree/tools/iree-opt            ${INSTALL_DIR}/tools/
+# FileCheck runs the compiler lit tests (tests/compiler/lit)
+cp ${BUILD_DIR}/third_party/iree/llvm-project/bin/FileCheck ${INSTALL_DIR}/tools/
 cp ${BUILD_DIR}/third_party/torq-hw/rt/torq_rt_cm          ${INSTALL_DIR}/tools/
 cp ${BUILD_DIR}/runtime/tools/torq-run-module              ${INSTALL_DIR}/tools/
 

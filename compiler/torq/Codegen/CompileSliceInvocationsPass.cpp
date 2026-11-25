@@ -420,11 +420,6 @@ static LogicalResult compileProgram(
     return success();
 }
 
-// Exact CFG/NDL split of a slice program, recorded by SizeSliceCodeSections before
-// XRAM layout and honoured by CompileSliceInvocations.
-constexpr StringLiteral kSliceCfgSizeAttr = "torq.slice_cfg_size";
-constexpr StringLiteral kSliceNdlSizeAttr = "torq.slice_ndl_size";
-
 // Everything needed to compile the slice program of an invocation.
 struct SliceInvocationInputs {
     torq_hl::ProgramOp programOp;
@@ -614,13 +609,15 @@ static LogicalResult compileInvocation(torq_hl::CreateInvocationOp createInvocat
 
     auto xramAddress = *maybeXramCodeAddress;
 
-    // compile once the program to figure out the real cfg/ndl sizes
-    if (failed(compileProgram(lramAddress, xramAddress, cfgSize, ndlSize, slc, programOp, mapping)
+    // Only a standalone invocation needs another sizing run. The normal
+    // pipeline already recorded the exact split before XRAM placement.
+    if (!createInvocationOp->hasAttr(kSliceCfgSizeAttr) &&
+        failed(compileProgram(lramAddress, xramAddress, cfgSize, ndlSize, slc, programOp, mapping)
         )) {
         return createInvocationOp->emitOpError("Failed to compile slice program");
     }
 
-    // re-compile again to get the actual bitstream, this time with the exact sizes
+    // Generate the bitstream with the exact sizes and its assigned address.
     SmallVector<int8_t> code(ndlSize + cfgSize, 0);
     if (failed(compileProgram(
             lramAddress, xramAddress, cfgSize, ndlSize, slc, programOp, mapping, &code

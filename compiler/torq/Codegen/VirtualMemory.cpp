@@ -84,6 +84,9 @@ class VirtualBuffer : public VirtualObject {
     Value swappedOutValue_;
     Operation *fill_ = nullptr;
 
+    // Every residency change goes through here to keep VirtualMemory::residentBytes.
+    void setPhysical(Value physical);
+
     // The load that last filled the buffer. The original is its only torq_hl.load user,
     // since a fill is the buffer's only write; a repeated one writes the physical alloc.
     Operation *fill() {
@@ -100,9 +103,7 @@ class VirtualBuffer : public VirtualObject {
     }
 
   public:
-    VirtualBuffer(VirtualMemory &vm, Value value)
-        : VirtualObject(vm, value, /*physical=*/value),
-          size_(getEncodedTotalSizeBytes(cast<MemRefType>(value.getType()))) {}
+    VirtualBuffer(VirtualMemory &vm, Value value);
 
     VirtualBuffer &root() override { return *this; }
 
@@ -208,6 +209,8 @@ class VirtualMemory {
     const torq_hl::MemorySpace swapMemSpace;
     const int64_t addressBase;
     SwapStatistics stats;
+    // the bytes of the buffers resident now
+    int64_t residentBytes = 0;
     // Fills the plan cancelled, until the rewrite moves or erases them.
     llvm::SmallPtrSet<Operation *, 8> cancelledFills;
     // Buffers the plan leaves out from their alloc, their fill cancelled there.
@@ -243,7 +246,7 @@ class VirtualMemory {
             buffer->deferFromBirth();
         }
         objects_.try_emplace(virtualValue, std::move(buffer));
-        assert(residentBytes() <= capacity && "resident bytes exceed the capacity");
+        assert(residentBytes <= capacity && "resident bytes exceed the capacity");
     }
 
     void addAlias(Value virtualValue) {
@@ -253,18 +256,18 @@ class VirtualMemory {
             virtualValue, std::make_unique<VirtualAlias>(*this, virtualValue, parent)
         );
     }
-
-    int64_t residentBytes() const {
-        int64_t bytes = 0;
-        for (const auto &[value, object] : objects_) {
-            VirtualBuffer &root = object->root();
-            if (&root == object.get() && !root.isSwappedOut()) {
-                bytes += root.size();
-            }
-        }
-        return bytes;
-    }
 };
+
+VirtualBuffer::VirtualBuffer(VirtualMemory &vm, Value value)
+    : VirtualObject(vm, value, /*physical=*/value),
+      size_(getEncodedTotalSizeBytes(cast<MemRefType>(value.getType()))) {
+    vm.residentBytes += size_;
+}
+
+void VirtualBuffer::setPhysical(Value physical) {
+    vm().residentBytes += (physical ? size_ : 0) - (isSwappedOut() ? 0 : size_);
+    VirtualObject::setPhysical(physical);
+}
 
 void VirtualBuffer::cancelFill() {
     vm().cancelledFills.insert(fill());
@@ -314,7 +317,7 @@ void VirtualBuffer::swapIn(IRRewriter &rewriter, Location loc, const Swap &swap)
     }
 
     setPhysical(physicalAlloc);
-    assert(vm().residentBytes() <= vm().capacity && "resident bytes exceed the capacity");
+    assert(vm().residentBytes <= vm().capacity && "resident bytes exceed the capacity");
 
     LLVM_DEBUG({
         llvm::dbgs() << "Swapped in buffer ";

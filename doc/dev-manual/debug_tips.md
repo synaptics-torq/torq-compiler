@@ -76,15 +76,7 @@
   $ streamlit run webapps/buffer_viewer/buffer_viewer.py PATH/TO/DUMP_DIR
   ```
 
-- To run lit style tests use the following commands:
-
-  ```{code} shell
-
-  $ export PATH=${PATH}:${PWD}/../iree-build/llvm-project/bin:${PWD}/../iree-build/third_party/iree/tools
-      
-  $ llvm-lit path_to_test_case.mlir
-
-  ```
+- To run lit tests, see [Pass test (lit)](testing_howto.md#pass-test-lit).
 
 - To disassemble the RISC-V binary images used on the CSS use the command:
 
