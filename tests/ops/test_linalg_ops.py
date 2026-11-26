@@ -1,7 +1,7 @@
 import pytest
 
 from torq.testing.comparison import compare_test_results
-from torq.testing.cases import get_test_cases_from_files
+from torq.testing.cases import Case, get_test_cases_from_files
 from torq.testing.iree import list_mlir_files
 
 
@@ -13,10 +13,10 @@ HOST_CSS_DIR = "linalg_ops_host_css"
 
 @pytest.fixture(params=get_test_cases_from_files(
     list_mlir_files("linalg_ops") + list_mlir_files(HOST_CSS_DIR)
-))
-def case_config(request, chip_config):
-
-    next_chip = (chip_config.data['target'] != "SL2610")
+) + [Case("sub-f32-column-8x4-css.mlir", next(
+    p for p in list_mlir_files(HOST_CSS_DIR) if p.name == "sub-f32-column-8x4.mlir"
+))])
+def case_config(request):
 
     no_negative_input = [
         'sqrt',
@@ -57,6 +57,11 @@ def case_config(request, chip_config):
         extra_args["torq_compiler_options"].append("--torq-enable-reciprocal-inf")
     if any(s in request.param.data.name for s in need_input_type_tc):
         extra_args["torq_compiler_options"].append("--iree-input-type=linalg-torq")
+    # Run the same strided input through CSS as well as the host.
+    if request.param.name == "sub-f32-column-8x4-css.mlir":
+        extra_args["torq_compiler_options"].extend([
+            "--torq-disable-host", "--torq-disable-slices",
+        ])
     # Force every linalg_ops case onto the NSS/slice path so we fail loudly if a
     # future change silently routes it to the host/CSS fallback. Cases that
     # legitimately require host/CSS live under linalg_ops_host_css/ and are

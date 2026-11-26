@@ -140,6 +140,10 @@ static LogicalResult updateCreateInvocation(
             // written as if dense, silently corrupting the buffer. Fail loudly
             // instead. Host programs get strided arguments copied to and from a
             // dense buffer by the runtime.
+            //
+            // Internal check: the default pipeline stages every CSS input to a dense DTCM
+            // buffer (AssignOperationsToCpuPrograms), so only hand-written torq_hl IR can
+            // reach this (synaptics-torq/torq-compiler-dev#2796).
             if (executor == torq_hl::Executor::CSS && !isContiguousRowMajor(memRefArg.getType())) {
                 return startProgramOp.emitError()
                        << "argument #" << idx << " is not statically contiguous, which the "
