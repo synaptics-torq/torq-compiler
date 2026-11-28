@@ -1065,7 +1065,7 @@ def TorqHl_CallProgramOp: TorqHL_Op<"call_program", [DestinationStyleOpInterface
 
 }
 
-def TorqHl_GetBlockOp: TorqHL_Op<"get_block"> {
+def TorqHl_GetBlockOp: TorqHL_Op<"get_block", [Pure]> {
   let summary = "Get a XRAM memref containing a given block of an invocation";
 
   let arguments = (ins

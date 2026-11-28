@@ -141,14 +141,6 @@ static void addOperandRange(Value value, Hazards &hazards) {
     }
 }
 
-// torq_hl.get_block and the memref accessors only compute an address from their operands. They do
-// not carry the Pure trait, so isMemoryEffectFree turns them down, and they are exactly what sits
-// between an output and the input we want to pair it with.
-static bool isAddressAccessor(Operation *op) {
-    return isa<
-        torq_hl::GetBlockOp, memref::SubViewOp, memref::GetGlobalOp, memref::ReinterpretCastOp>(op);
-}
-
 // Ops that reach neither LRAM nor XRAM, so an input may be moved over them for free. Everything
 // else has to be understood before we move anything past it, which is what collectRanges enforces.
 // Waits are not here: collectRanges handles them, because a wait ends a program that may still be
@@ -157,7 +149,7 @@ static bool cannotTouchMemory(Operation *op) {
     return isa<torq_hw::DmaInStartOp, torq_hw::DmaOutStartOp, torq_hw::NextOp,
                torq_hw::SliceProfilingOp, torq_hw::DispatchProfilingOp, torq_hw::GetAddressOp,
                torq_hw::GetFunctionBlockOp, torq_hw::GetCSSTaskBlockOp>(op) ||
-           isMemoryEffectFree(op) || isAddressAccessor(op);
+           isMemoryEffectFree(op);
 }
 
 // The ranges a started program reaches: a slice program, a CSS program or a cDMA copy.
@@ -348,8 +340,7 @@ collectDefinitionsToHoist(Operation *cfg, Operation *target, DominanceInfo &dom)
         }
 
         Operation *def = v.getDefiningOp();
-        if (!def || def->getBlock() != target->getBlock() ||
-            !(isMemoryEffectFree(def) || isAddressAccessor(def))) {
+        if (!def || def->getBlock() != target->getBlock() || !isMemoryEffectFree(def)) {
             LLVM_DEBUG({
                 llvm::dbgs() << "torq-pair-dma-channels: cannot hoist ";
                 if (def) {
