@@ -254,6 +254,9 @@ class VMFBInferenceRunner(InferenceRunner):
             vm_module = iree_rt.VmModule.wrap_buffer(instance, self._mmap)
             _ctx = iree_rt.SystemContext(vm_modules=[hal_module, vm_module])
             module = _ctx.modules[vm_module.name]
+            # Creating the context copied the code segments and constants to device memory.
+            # Drop the pages of the mapping; the few that are read later are paged in again.
+            self._mmap.madvise(mmap_mod.MADV_DONTNEED)
             self._logger.debug("'%s' preloaded via mmap + madvise", str(self._model_path))
 
         self._function_names = list(vm_module.function_names)
