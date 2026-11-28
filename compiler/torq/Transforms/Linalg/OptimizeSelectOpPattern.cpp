@@ -184,12 +184,26 @@ class BroadcastSelectOpPattern : public OpRewritePattern<linalg::GenericOp> {
 
         SmallVector<Value> inputs(srcOp.getInputs().begin(), srcOp.getInputs().end());
 
+        // Configure all inputs to broadcast the innermost axis.
         SmallVector<AffineMap> inputMaps;
         if (failed(broadcastInputs(srcOp, inputs, inputMaps, rewriter, BroadcastMode::Innermost))) {
             return rewriter.notifyMatchFailure(
                 srcOp, "select op broadcast pattern failed to broadcast inputs\n"
             );
         }
+
+        // Rewrite the selector (input 0) which is only reshaped (broadcast done in the kernel)
+        SmallVector<Value> selector{srcOp.getInputs()[0]};
+        SmallVector<AffineMap> selectorMaps;
+        if (failed(
+                broadcastInputs(srcOp, selector, selectorMaps, rewriter, BroadcastMode::ReshapeOnly)
+            )) {
+            return rewriter.notifyMatchFailure(
+                srcOp, "select op broadcast pattern failed to broadcast selector\n"
+            );
+        }
+        inputs[0] = selector[0];
+        inputMaps[0] = selectorMaps[0];
 
         SmallVector<AffineMap> newIndexingMaps(inputMaps);
         newIndexingMaps.push_back(srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0)));

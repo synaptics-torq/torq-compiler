@@ -327,6 +327,10 @@ LogicalResult broadcastInputs(
         int64_t numElements = type.getNumElements();
         // Torq HL ops accept single-element rank 0/1 operands as is.
         if (mode == BroadcastMode::ReshapeOnly && numElements == 1 && type.getRank() <= 1) {
+            // The input may have been collapsed to rank 0 above: drop the constant map results.
+            if (type.getRank() == 0) {
+                inputMaps[idx] = AffineMap::get(outputMap.getNumDims(), 0, {}, ctx);
+            }
             continue;
         }
         if (numElements != ShapedType::getNumElements(reshapeShape)) {
