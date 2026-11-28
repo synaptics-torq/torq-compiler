@@ -6,95 +6,30 @@
 
 #include "Patterns.h"
 
-#include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/EncodingUtils.h"
 #include "torq/Utils/Kernel.h"
 #include "torq/Utils/TorqUtils.h"
-
-#include "llvm/Support/Debug.h"
-
-#include <numeric>
 
 #define DEBUG_TYPE "torq-lower-torqhl-add"
 
 namespace mlir::syna::torq {
 
-// Input 1 is loaded from the data path, and Input 2, which is a scalar constant, is loaded
+// Input 1 is loaded from the data path, while Input 2, which is a scalar constant, is loaded
 // once as bias/scale. The ALU multiplies Input 1 by the scalar weight (-1 for `c - x`).
-// The dense inner dimensions of Input 1 are vectorized, and the other dimensions are
-// iterated with their own strides.
-FailureOr<Operation *> buildScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params);
+static Operation *buildScalarTaskOp(torq_hl::AddOp op, PatternRewriter &rewriter) {
+    const auto shift = op.getShiftFactor();
+    const auto min = op.getOutputMin();
+    const auto max = op.getOutputMax();
+    const auto zp = op.getOutputZp();
 
-// ALU is working with MUL and ACC operations on 32 input pixels at a time.
-// The 2 inputs are loaded from 2 different addresses. For non-fp32 data, each
-// input value is copied in two nearby ALU entries and multiplied by the same
-// 16-bits weight (4 weights bytes in total precomputed in lram). fp32 data
-// cannot use the MUL mode, which only takes 16-bit weights, so it is added
-// with the accumulate mode's implicit unit weights instead.
-FailureOr<Operation *> buildNonScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params);
+    Slice slice("add-scalar");
+    LData input(op.getInput1());
+    LData output(op.getInit());
+    LData weights(op.getWeights());
+    LData biasScale(op.getScaleBias());
 
-LogicalResult convertToHw(torq_hl::AddOp op, PatternRewriter &rewriter);
-
-template <>
-LogicalResult AddPattern::transform(torq_hl::AddOp addOp, PatternRewriter &rewriter) const {
-
-    BinaryOpParams<torq_hl::AddOp> params(addOp, rewriter);
-    if (failed(prepareParams(params))) {
-        return failure();
-    }
-
-    // Input and output dimensions should match (except for broadcasting)
-    // Special case: when output segmentation is enabled, the height dimension
-    // can be larger by 1 (e.g., input = 1x64x33x64xi8 and output = 1x64x34x64xi8).
-
-    FailureOr<Operation *> sliceTaskOp = failure();
-
-    if (addOp.getRhsIsScalar() && params.input2Shape.size() == 1) {
-        // Case 1: Input2 is scalar and is treated as bias/scale.
-        sliceTaskOp = buildScalarTaskOp(params);
-    }
-    else {
-        // Case 2: Both inputs are non-scalar tensors.
-        // input2 is loaded as a data tensor here, so element types must match.
-        if (params.type1.getElementType() != params.type2.getElementType())
-            return addOp.emitError("Add input element types must match");
-
-        sliceTaskOp = buildNonScalarTaskOp(params);
-    }
-
-    if (failed(sliceTaskOp)) {
-        return failure();
-    }
-    rewriter.replaceOp(addOp, *sliceTaskOp);
-
-    return success();
-}
-
-// The scalar paths fold the scalar into the bias: only the weight of input 1 is used
-static LData scalarWeight(BinaryOpParams<torq_hl::AddOp> &params) {
-    return LData(params.op.getWeights()).subviewDim(0, 0, 1);
-}
-
-// All the items use the same bias and scale
-static LData scalarBiasScale(BinaryOpParams<torq_hl::AddOp> &params) {
-    int biasNum = biasScaleWidth(getDType(params.inputElementType));
-    return LData(params.op.getScaleBias()).subviewDim(0, 0, biasNum);
-}
-
-FailureOr<Operation *> buildScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params) {
-    Slice slice(params.op.getName().str());
-
-    auto shift = params.op.getShiftFactor();
-    auto min = params.op.getOutputMin();
-    auto max = params.op.getOutputMax();
-    auto zp = params.op.getOutputZp();
-
-    LData input(params.op.getInput1());
-    LData output(params.op.getInit());
-    LData weights = scalarWeight(params);
-    LData biasScale = scalarBiasScale(params);
-    WData wdata = slice.wram.load(weights);
-    BData bdata = slice.bram.load(biasScale);
+    // Make sure we have one single bias/scale
+    assert(biasScale.dim(0) == biasScaleWidth(input.elementType()));
 
     // Dimensions of the input data for processing
     struct In : Vectorized {
@@ -106,6 +41,8 @@ FailureOr<Operation *> buildScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params)
     int vectorSize = slice.alu.iWidth(input.elementType(), weights.elementType());
     input.fuse(denseDims).vectorize(vectorSize);
 
+    WData wdata = slice.wram.load(weights[0]);
+    BData bdata = slice.bram.load(biasScale);
     For(auto ndd = slice.iterate(input.dims(In::NonDenseDims, In::Vectors))) {
         For(auto iv = slice.iterate(input.dim(In::Vectors))) {
             IData idata = slice.iram.load(input[ndd][iv]);
@@ -117,74 +54,48 @@ FailureOr<Operation *> buildScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params)
         }
     }
 
-    return slice.createOp(params.rewriter, params.loc);
+    return slice.createOp(rewriter, op.getLoc());
 }
 
-FailureOr<Operation *> buildNonScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &params) {
-    auto op = params.op;
+// Segmented output may pad H by one row (e.g., in: 1x64x33x64xi8, out: 1x64x34x64xi8)
+// Match the input height in a temporary so broadcastAs still validates the other axes.
+static void broadcastInputAs(LData &input, LData &output, bool segmented) {
+    LData broadcastTarget = output;
+    bool paddedSegmentHeight = segmented && input.shape().size() == output.shape().size() &&
+                               input.shape().size() > 2 && input.dim(2) + 1 == output.dim(2);
+    if (paddedSegmentHeight) {
+        broadcastTarget.getShape()[2].count = input.dim(2);
+    }
+    input.broadcastAs(broadcastTarget);
+}
+
+// The 2 inputs are loaded from 2 different addresses.
+static Operation *buildNonScalarTaskOp(torq_hl::AddOp op, PatternRewriter &rewriter) {
     const auto shift = op.getShiftFactor();
     const auto min = op.getOutputMin();
     const auto max = op.getOutputMax();
     const auto zp = op.getOutputZp();
 
     // Define data tensors
-    LData input1(params.input1);
-    LData input2(params.input2);
-    LData output(params.init);
+    LData input1(op.getInput1());
+    LData input2(op.getInput2());
+    LData output(op.getInit());
     LData weights(op.getWeights());
     LData biasScale(op.getScaleBias());
     assert(weights.dim(0) == 2);
+    assert(biasScale.dims().size() == 1);
     assert(biasScale.dim(0) == biasScaleWidth(input1.elementType()));
 
-    auto broadcastInput = [&](LData &input) {
-        bool paddedSegmentHeight = op.getSegmentOutput() &&
-                                   input.shape().size() == output.shape().size() &&
-                                   input.shape().size() > 2 && input.dim(2) + 1 == output.dim(2);
-        if (paddedSegmentHeight) {
-            // Segmented output may pad H by one row. Match the input height in a temporary
-            // target so broadcastAs still validates the other axes; keep the real output shape
-            // unchanged for the subsequent parity partitioning.
-            LData broadcastTarget = output;
-            broadcastTarget.getShape()[2].count = input.dim(2);
-            input.broadcastAs(broadcastTarget);
-            return;
-        }
-        input.broadcastAs(output);
-    };
-    broadcastInput(input1);
-    broadcastInput(input2);
+    broadcastInputAs(input1, output, op.getSegmentOutput());
+    broadcastInputAs(input2, output, op.getSegmentOutput());
 
-    // The ALU MUL mode only supports 16-bit weights, so fp32 tensors are added
-    // with the accumulate mode, whose implicit weights are 1.0 (exact for f32).
-    // It cannot apply a -1.0: the sign-invert accumulate (SACC) alternates
-    // [1, -1, 1, -1, ...] within a single data load, and the two tensors are
-    // loaded separately here. AddOpPattern (createBf16Add) checks the weight
-    // constant and rejects any non-unit-weight f32 tensor-tensor op before the
+    // fp32 data cannot use the MUL mode so it is added with the accumulate mode instead.
+    // This mode cannot apply a -1.0 (SACC alternates sign within a single data load).
+    // AddOpPattern (createBf16Add) rejects any non-unit-weight f32 tensor-tensor op before the
     // torq_hl.add is created, so those fall back to the host. At this stage the
-    // weights are a slice-program argument DMA'd to LRAM rather than an
-    // inspectable constant, so assert the producer's "sub" label instead of
-    // failing the compilation.
+    // weights are not inspectable, so just assert the op name instead.
     const bool isFp32 = input1.elementType() == DType::fp32;
-    if (isFp32) {
-        assert(
-            op.getName() != "sub" && "f32 tensor-vs-tensor sub must be rejected in AddOpPattern"
-        );
-    }
-
-    // A per-channel scale_bias arrives as the 2-D [channels, pairWidth] table. Serving it needs
-    // the channel dimension blocked and the BRAM reloaded per block, the way FMAPattern /
-    // Conv2DToHw / DWToHw do; the single load below would read only the first block. This was an
-    // assert, which a release build compiles out and then reads past the table, so check it.
-    if (biasScale.dims().size() != 1) {
-        LLVM_DEBUG(
-            llvm::dbgs() << "add: per-channel scale_bias needs blocked BRAM loads, not supported\n"
-        );
-        return failure();
-    }
-    if (biasScale.dim(0) != biasScaleWidth(input1.elementType())) {
-        LLVM_DEBUG(llvm::dbgs() << "add: unexpected scale_bias width\n");
-        return failure();
-    }
+    assert((!isFp32 || op.getName() == "add") && "f32 elementwise only supports add");
 
     // Dimensions of the input data for processing
     struct In : Vectorized {
@@ -212,7 +123,7 @@ FailureOr<Operation *> buildNonScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &para
                          : slice.alu.iWidth(input1.elementType(), weights.elementType());
     input1.fuse(denseDims).vectorize(vectorSize);
     input2.fuse(denseDims).vectorize(vectorSize);
-    auto input = stack(params.rewriter, input1, input2);
+    auto input = stack(rewriter, input1, input2);
 
     WData wdata = isFp32 ? WData({}, DType::none) : slice.wram.load(weights);
     BData bdata = slice.bram.load(biasScale);
@@ -235,7 +146,15 @@ FailureOr<Operation *> buildNonScalarTaskOp(BinaryOpParams<torq_hl::AddOp> &para
         }
     }
 
-    return slice.createOp(params.rewriter, params.loc);
+    return slice.createOp(rewriter, op.getLoc());
+}
+
+template <>
+LogicalResult AddPattern::transform(torq_hl::AddOp addOp, PatternRewriter &rewriter) const {
+    auto sliceTaskOp = addOp.getRhsIsScalar() ? buildScalarTaskOp(addOp, rewriter)
+                                              : buildNonScalarTaskOp(addOp, rewriter);
+    rewriter.replaceOp(addOp, sliceTaskOp);
+    return success();
 }
 
 } // namespace mlir::syna::torq

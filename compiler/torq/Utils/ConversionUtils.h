@@ -431,61 +431,6 @@ llvm::SmallVector<ShapeStrideTuple> groupAsDenseDims(
 
 std::vector<int8_t> genD2SWeights(size_t result_size);
 
-// Generic struct capturing everything for a 2-input op needs
-template <typename BinaryOpTy> struct BinaryOpParams {
-
-    BinaryOpParams(BinaryOpTy op_, PatternRewriter &rewriter_)
-        : op(op_), rewriter(rewriter_), ctx(rewriter_.getContext()), loc(op_.getLoc()) {}
-
-    BinaryOpTy op;
-    PatternRewriter &rewriter;
-    MLIRContext *ctx;
-    Location loc;
-
-    // inputs + init/output
-    Value input1, input2, init;
-    MemRefType type1, type2, initType, outputType;
-
-    // input element info
-    mlir::Type inputElementType;
-    uint32_t inputElementSize; // bytes per element
-
-    // shape/offset
-    llvm::ArrayRef<int64_t> input1Shape, input2Shape, outputShape;
-    uint64_t inputOffset;      // raw byte offset from memref
-    uint64_t inputOffsetBytes; // #elements total
-
-    // strides
-    SmallVector<int64_t> input1Strides, input2Strides, outputStrides;
-};
-
-template <typename OpTy> LogicalResult prepareParams(BinaryOpParams<OpTy> &P) {
-
-    P.input1 = P.op.getInput1();
-    P.input2 = P.op.getInput2();
-    P.init = P.op.getInit();
-    P.type1 = llvm::dyn_cast<MemRefType>(P.input1.getType());
-    P.type2 = llvm::dyn_cast<MemRefType>(P.input2.getType());
-    P.outputType = llvm::dyn_cast<MemRefType>(P.init.getType());
-
-    // Scalar rhs is folded into weights/scale_bias, so type2 may differ from
-    // type1; the non-scalar path enforces the match where input2 is used.
-    P.inputElementType = P.type1.getElementType();
-    P.inputElementSize = P.inputElementType.getIntOrFloatBitWidth() / 8;
-
-    P.input1Shape = P.type1.getShape();
-    P.input2Shape = P.type2.getShape();
-    P.input1Strides = getEncodedStridesElements(P.type1);
-    P.input2Strides = getEncodedStridesElements(P.type2);
-    P.inputOffset = 0;
-    P.inputOffsetBytes = P.inputOffset * P.inputElementSize;
-
-    P.outputShape = P.outputType.getShape();
-    P.outputStrides = getEncodedStridesElements(P.outputType);
-
-    return success();
-}
-
 bool isWideKernel1DValidConv(mlir::syna::torq_hl::Conv2DOp op);
 bool hasEkLoweringConv(mlir::syna::torq_hl::Conv2DOp op);
 bool hasEkLoweringConv(mlir::syna::torq_hl::DepthwiseConv2DOp op);
