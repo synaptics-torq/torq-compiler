@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "TorqHw.h"
 #include "torq_kernel_uapi.h"
 
@@ -21,7 +23,12 @@ namespace synaptics {
 
 class TorqAstraMachinaLinux: public TorqHw {
   public:
-    TorqAstraMachinaLinux(uint32_t xramStartAddr, size_t xramSize);
+    // Contiguous mode: one dmabuf backing the whole region; MappedRegions
+    // mode: buffers are mapped with mapDeviceBufferAt() and xramSize is a
+    // virtual span for bounds checks.
+    TorqAstraMachinaLinux(
+        uint32_t xramStartAddr, size_t xramSize,
+        TorqHwXramMode xramMode = TorqHwXramMode::Contiguous);
     ~TorqAstraMachinaLinux();
 
     bool open() override;
@@ -50,6 +57,9 @@ class TorqAstraMachinaLinux: public TorqHw {
         const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
     ) override;
 
+    std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
+    void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) override;
+
     bool isHwCompatible(int32_t hwId) const override;
 
   private:
@@ -72,6 +82,13 @@ class TorqAstraMachinaLinux: public TorqHw {
     uint32_t _networkId{kInvalidNetworkId};
     bool _networkActive{false};
 
+    const TorqHwXramMode _xramMode;
+    struct XramRegion { uint32_t addr; size_t size; TorqDeviceBuffer buffer; };
+    std::vector<XramRegion> _regions;
+
+    // Host pointer for [addr, addr+size) in MappedRegions mode, or nullptr.
+    uint8_t *regionHostPtr(uint32_t addr, size_t size) const;
+
     bool wfi() override;
     bool cli() override;
     bool writeReg32(uint32_t addr, uint32_t data) override;
@@ -82,6 +99,7 @@ class TorqAstraMachinaLinux: public TorqHw {
     void alignXram();
 
     bool createNetwork();
+    bool createNetworkWithPrimary(int dmabufFd, uint32_t xramAddr);
     bool startNetwork();
     bool runNetwork(uint32_t codeEntry);
     bool waitNetwork(uint32_t waitBits);

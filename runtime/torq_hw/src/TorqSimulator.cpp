@@ -16,6 +16,9 @@
 #include "iree/hal/local/executable_library.h"
 #include "iree/base/tooling/flags.h"
 
+#include <sys/mman.h>
+
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 
@@ -38,10 +41,29 @@ bool TorqSimulator::open() {
         return false;
     }
 
-    cm = torq_cm_open(_xram.data(), _xramStartAddr, _xram.size());
+    // One fixed host mapping for the whole XRAM span: the cmodel indexes it
+    // directly by address, so the base pointer must never move. In
+    // MappedRegions mode the span is reserved PROT_NONE and committed per
+    // mapDeviceBufferAt(); in Contiguous mode it is committed up front.
+    int prot = PROT_NONE;
+    if (_xramMode == TorqHwXramMode::Contiguous) {
+        prot = PROT_READ | PROT_WRITE;
+    }
+    void *p = mmap(nullptr, _xramSize, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+        cerr << "Failed to reserve XRAM span of " << _xramSize << " bytes" << endl;
+        return false;
+    }
+    _xram = static_cast<uint8_t *>(p);
+    _xramMapped = _xramSize;
+    if (_xramMode == TorqHwXramMode::Contiguous) {
+        memset(_xram, 0x77, _xramSize);
+    }
+
+    cm = torq_cm_open(_xram, _xramStartAddr, _xramSize);
 
     torq_cm__set_css_cpu_code(cm, &run_cpu_mpact_binary);
-    
+
     if (!cm) {
         cerr << "Failed to open CModel" << endl;
         return false;
@@ -58,8 +80,22 @@ void TorqSimulator::setDumpDirectory(std::string dump_dir) {
     }
 }
 
-bool TorqSimulator::close() { 
-    return torq_cm_close(cm) >= 0;
+bool TorqSimulator::close() {
+    int rc = cm ? torq_cm_close(cm) : 0;
+    cm = nullptr;
+    if (_xram) {
+        munmap(_xram, _xramMapped);
+        _xram = nullptr;
+        _xramMapped = 0;
+    }
+    return rc >= 0;
+}
+
+TorqSimulator::~TorqSimulator() {
+    if (_xram) {
+        munmap(_xram, _xramMapped);
+        _xram = nullptr;
+    }
 }
 
 Timer::Duration TorqSimulator::waitTimeout() {
@@ -87,30 +123,30 @@ bool TorqSimulator::readLram32(uint32_t addr, uint32_t &data) const {
 }
 
 bool TorqSimulator::writeXram(uint32_t addr, size_t size, const void *dataIn) {
-    if (addr + size > _xram.size() + _xramStartAddr) {
-        cerr << "Out of range write" << " addr " << addr << " size " << size << " _xram.size() "
-             << _xram.size() << " _xramStartAddr " << _xramStartAddr << endl;
+    if (addr < _xramStartAddr || addr + size > _xramSize + _xramStartAddr) {
+        cerr << "Out of range write" << " addr " << addr << " size " << size << " _xramSize "
+             << _xramSize << " _xramStartAddr " << _xramStartAddr << endl;
         return false;
     }
-    uint8_t *p = _xram.data() + (size_t)addr - _xramStartAddr;
+    uint8_t *p = _xram + (size_t)addr - _xramStartAddr;
     memcpy(p, dataIn, size);
     return true;
 }
 
 bool TorqSimulator::readXram(uint32_t addr, size_t size, void *dataOut) const {
-    if (addr + size > _xram.size() + _xramStartAddr) {
-        cerr << "Out of range read " << " addr " << addr << " size " << size << " _xram.size() "
-             << _xram.size() << " _xramStartAddr " << _xramStartAddr << endl;
+    if (addr < _xramStartAddr || addr + size > _xramSize + _xramStartAddr) {
+        cerr << "Out of range read " << " addr " << addr << " size " << size << " _xramSize "
+             << _xramSize << " _xramStartAddr " << _xramStartAddr << endl;
         return false;
     }
-    const uint8_t *p = _xram.data() + addr - _xramStartAddr;
+    const uint8_t *p = _xram + addr - _xramStartAddr;
     memcpy(dataOut, p, size);
     return true;
 }
 
 
 const void * TorqSimulator::startXramReadAccess(uint32_t addr) const {
-    return _xram.data() + addr - _xramStartAddr;
+    return _xram + addr - _xramStartAddr;
 }
 
 bool TorqSimulator::endXramReadAccess() {
@@ -118,11 +154,50 @@ bool TorqSimulator::endXramReadAccess() {
 }
 
 void * TorqSimulator::startXramWriteAccess(uint32_t addr) {
-    return _xram.data() + addr - _xramStartAddr;
+    return _xram + addr - _xramStartAddr;
 }
 
 bool TorqSimulator::endXramWriteAccess() {
     return true;
+}
+
+std::optional<TorqDeviceBuffer> TorqSimulator::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    if (_xramMode != TorqHwXramMode::MappedRegions) {
+        return std::nullopt;
+    }
+    // Commit the pages backing [xramAddr, xramAddr+size). The whole span is
+    // reserved, so this is mprotect + the 0x77 canary fill. Callers map all
+    // of an executable's regions before writing any data, so the fill never
+    // clobbers live contents.
+    const size_t page = 4096;
+    size_t begin = (size_t)xramAddr - _xramStartAddr;
+    size_t alignedBegin = begin & ~(page - 1);
+    size_t alignedEnd = (begin + size + page - 1) & ~(page - 1);
+    if (alignedEnd > _xramSize) {
+        cerr << "mapDeviceBufferAt out of span: addr " << xramAddr << " size " << size << endl;
+        return std::nullopt;
+    }
+    if (mprotect(_xram + alignedBegin, alignedEnd - alignedBegin, PROT_READ | PROT_WRITE) != 0) {
+        cerr << "mapDeviceBufferAt mprotect failed: " << strerror(errno) << endl;
+        return std::nullopt;
+    }
+    memset(_xram + begin, 0x77, size);
+    TorqDeviceBuffer buffer{};
+    buffer.handle = TORQ_HW_INVALID_FD;
+    buffer.mapped = _xram + begin;
+    buffer.requestedSize = size;
+    buffer.allocatedSize = alignedEnd - alignedBegin;
+    buffer.mode = TORQ_HW_DEVICE_BUFFER_MODE_MALLOC;
+    return buffer;
+}
+
+void TorqSimulator::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
+    // The pages belong to the shared span; decommit them instead of freeing.
+    if (buffer.mapped) {
+        size_t alignedBegin = ((size_t)xramAddr - _xramStartAddr) & ~(size_t)4095;
+        mprotect(_xram + alignedBegin, buffer.allocatedSize, PROT_NONE);
+    }
+    buffer.mapped = nullptr;
 }
 
 } // namespace synaptics

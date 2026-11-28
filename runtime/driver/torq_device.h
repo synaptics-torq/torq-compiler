@@ -10,6 +10,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/local/executable_loader.h"
+#include "TorqMemoryMapBridge.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,10 @@ iree_status_t iree_hal_torq_device_create(
     iree_hal_allocator_t* device_allocator, iree_allocator_t host_allocator,
     iree_hal_device_t** out_device);
 bool iree_hal_torq_device_is_dmabuf_mode(iree_hal_device_t* device);
+
+// Returns the device's memory map of the shared XRAM address space (borrowed
+// pointer, owned by the device).
+TorqMemoryMapC* iree_hal_torq_device_memory_map(iree_hal_device_t* device);
 
 #ifdef __cplusplus
 }  // extern "C"

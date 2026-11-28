@@ -12,25 +12,33 @@ namespace synaptics {
 
 class TorqAwsFpga: public TorqHw {
   public:
-    TorqAwsFpga(uint32_t xramStartAddr, size_t xramSize)
-        : TorqHw(Type::AWS_FPGA), _xramStartAddr(xramStartAddr), _xramSize(xramSize) {}
+    TorqAwsFpga(uint32_t xramStartAddr, size_t xramSize,
+                TorqHwXramMode xramMode = TorqHwXramMode::Contiguous)
+        : TorqHw(Type::AWS_FPGA), _xramStartAddr(xramStartAddr), _xramSize(xramSize),
+          _xramMode(xramMode) {}
 
     bool open() override;
     bool close() override;
     Timer::Duration waitTimeout() override { return Timer::Duration(10000000); }
-    
+
     bool writeXram(uint32_t addr, size_t size, const void *dataIn) override;
     bool readXram(uint32_t addr, size_t size, void *dataOut) const override;
     const void * startXramReadAccess(uint32_t xramAddr) const override;
     bool endXramReadAccess() override;
     void * startXramWriteAccess(uint32_t xramAddr) override;
-    bool endXramWriteAccess() override;        
+    bool endXramWriteAccess() override;
+
+    // The DDR window is mapped in full at open(), so a mapped buffer is pure
+    // bookkeeping; the descriptor carries no userspace mapping.
+    std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
 
   private:
     /// XRAM start address
     const uint32_t _xramStartAddr;
     /// XRAM size
     const size_t _xramSize;
+    /// XRAM addressing mode
+    const TorqHwXramMode _xramMode;
 
     typedef int PciHandle;
     PciHandle xram_pci_hdl{-1};

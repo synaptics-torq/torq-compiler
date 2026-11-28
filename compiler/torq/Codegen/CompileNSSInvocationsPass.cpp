@@ -243,7 +243,7 @@ static LogicalResult processNssTask(
 
 static LogicalResult compileInvocation(
     torq_hl::CreateInvocationOp createInvocationOp, SmallVector<int32_t> &blockSizes,
-    SmallVector<int8_t> *code = nullptr
+    SmallVector<int8_t> *code = nullptr, SmallVector<torq_addr_word_t> *addrWords = nullptr
 ) {
 
     auto programOp = createInvocationOp.getProgram().getDefiningOp<torq_hl::ProgramOp>();
@@ -357,6 +357,37 @@ static LogicalResult compileInvocation(
     if (code) {
         if (failed(updateCode(_npu, xramCodeAddress, *code))) {
             return failure();
+        }
+        if (addrWords) {
+            // Scan the assembled bitstream for address-carrying words and
+            // translate the records to code-blob offsets; verify each one by
+            // reading the blob word back.
+            auto scanned = _npu.getAddrWords();
+            if (!scanned) {
+                return createInvocationOp.emitError("malformed NSS CFG bitstream");
+            }
+            for (auto &w : *scanned) {
+                int64_t blobOffset = (int64_t)w.xram_addr - xramCodeAddress + w.offset_bytes;
+                if (blobOffset < 0 || blobOffset + 4 > (int64_t)code->size()) {
+                    return createInvocationOp.emitError(
+                        "recorded address word outside the code blob"
+                    );
+                }
+                uint32_t readback;
+                memcpy(&readback, code->data() + blobOffset, 4);
+                if (readback != w.value) {
+                    return createInvocationOp.emitError(
+                        "recorded address word mismatch in the code blob"
+                    );
+                }
+                torq_addr_word_t rec = w;
+                rec.xram_addr = 0;
+                rec.offset_bytes = (uint32_t)blobOffset;
+                addrWords->push_back(rec);
+                LLVM_DEBUG(llvm::dbgs() << "addr word: blob+0x"
+                                        << llvm::utohexstr((uint32_t)blobOffset) << " tag=" << w.tag
+                                        << " value=0x" << llvm::utohexstr(w.value) << "\n";);
+            }
         }
     }
 
@@ -614,11 +645,21 @@ static LogicalResult createDescriptors(torq_hl::CreateInvocationOp createInvocat
 
     SmallVector<int32_t> blockSizes;
     SmallVector<int8_t> code(totalSize, 0);
+    SmallVector<torq_addr_word_t> addrWords;
 
     // compile the invocation to get the bitstream
-    if (failed(compileInvocation(createInvocationOp, blockSizes, &code))) {
+    if (failed(compileInvocation(createInvocationOp, blockSizes, &code, &addrWords))) {
         return failure();
     }
+
+    LLVM_DEBUG({
+        llvm::dbgs() << "*** " << createInvocationOp.getName() << ": " << addrWords.size()
+                     << " XRAM address words recorded\n";
+        for (auto &w : addrWords) {
+            llvm::dbgs() << "    blob+0x" << llvm::utohexstr(w.offset_bytes) << " tag=" << w.tag
+                         << " value=0x" << llvm::utohexstr(w.value) << "\n";
+        }
+    });
 
     IRRewriter rewriter(createInvocationOp);
 
@@ -637,6 +678,19 @@ static LogicalResult createDescriptors(torq_hl::CreateInvocationOp createInvocat
     );
 
     descriptorOp->setAttr("torq-job-id", jobId);
+
+    // Attach the recorded XRAM address words (blob offset, tag, baked value)
+    // so the serializer can emit relocation records for them.
+    if (!addrWords.empty()) {
+        SmallVector<Attribute> words;
+        words.reserve(addrWords.size());
+        for (auto &w : addrWords) {
+            words.push_back(torq_hl::AddrWordAttr::get(
+                createInvocationOp.getContext(), w.offset_bytes, w.tag, w.value
+            ));
+        }
+        descriptorOp->setAttr("torq_addr_words", rewriter.getArrayAttr(words));
+    }
 
     rewriter.replaceAllUsesWith(createInvocationOp.getInvocation(), descriptorOp.getInvocation());
     rewriter.eraseOp(createInvocationOp);

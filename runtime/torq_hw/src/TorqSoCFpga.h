@@ -16,7 +16,10 @@ namespace synaptics {
 
 class TorqSoCFpga: public TorqHw {
   public:
-    TorqSoCFpga(uint32_t xramStartAddr, size_t xramSize): TorqHw(Type::SOC_FPGA), _xramStartAddr(xramStartAddr), _xramSize(xramSize) {}
+    TorqSoCFpga(uint32_t xramStartAddr, size_t xramSize,
+                TorqHwXramMode xramMode = TorqHwXramMode::Contiguous)
+        : TorqHw(Type::SOC_FPGA), _xramStartAddr(xramStartAddr), _xramSize(xramSize),
+          _xramMode(xramMode) {}
 
     bool open() override;
     bool close() override;
@@ -27,12 +30,18 @@ class TorqSoCFpga: public TorqHw {
     bool endXramReadAccess() override;
     void * startXramWriteAccess(uint32_t xramAddr) override;
     bool endXramWriteAccess() override;
-    
+
+    // The DDR window is mapped in full at open(), so a mapped buffer is pure
+    // bookkeeping; the descriptor carries no userspace mapping.
+    std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
+
   private:
     /// XRAM start address
     const uint32_t _xramStartAddr;
     /// XRAM size
     const size_t _xramSize;
+    /// XRAM addressing mode
+    const TorqHwXramMode _xramMode;
 
     typedef int PciHandle;
     PciHandle xram_pci_hdl{-1};

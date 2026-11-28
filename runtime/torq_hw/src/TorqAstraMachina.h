@@ -14,6 +14,8 @@
 
 namespace synaptics {
 
-std::unique_ptr<TorqHw> getAstraMachina(uint32_t xramStartAddr, size_t xramSize);
+std::unique_ptr<TorqHw> getAstraMachina(
+    uint32_t xramStartAddr, size_t xramSize,
+    TorqHwXramMode xramMode = TorqHwXramMode::Contiguous);
 
 } // namespace synaptics

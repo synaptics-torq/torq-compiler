@@ -58,6 +58,7 @@ extern const char* FLAG_torq_fill_memory;
 extern bool        FLAG_torq_explicit_dmabuf_sync;
 extern bool        FLAG_torq_enable_css_logs;
 extern bool        FLAG_torq_skip_hardware_compatibility_check;
+extern int         FLAG_torq_rebase;
 
 }  // namespace io
 }  // namespace synaptics

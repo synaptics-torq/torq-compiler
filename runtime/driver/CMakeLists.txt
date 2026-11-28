@@ -44,6 +44,7 @@ set(torq_srcs
     torq_driver.c
     torq_event.c
     torq_profile_scope.cc
+    TorqMemoryMap.cc
     TorqExecutable.cc
     TorqIO.cc
     TorqDump.cc

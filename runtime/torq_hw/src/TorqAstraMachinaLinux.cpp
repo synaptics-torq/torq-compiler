@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <cstring>
+#include <vector>
 
 extern "C" {
   #include <sys/types.h>
@@ -32,8 +33,8 @@ using namespace std;
 
 namespace synaptics {
 
-std::unique_ptr<TorqHw> getAstraMachina(uint32_t xramStartAddr, size_t xramSize) {
-    return std::make_unique<TorqAstraMachinaLinux>(xramStartAddr, xramSize);
+std::unique_ptr<TorqHw> getAstraMachina(uint32_t xramStartAddr, size_t xramSize, TorqHwXramMode xramMode) {
+    return std::make_unique<TorqAstraMachinaLinux>(xramStartAddr, xramSize, xramMode);
 }
 
 TorqAstraMachinaLinux::~TorqAstraMachinaLinux() {
@@ -45,7 +46,8 @@ TorqAstraMachinaLinux::~TorqAstraMachinaLinux() {
     close();
 }
 
-TorqAstraMachinaLinux::TorqAstraMachinaLinux(uint32_t xramStartAddr, size_t xramSize): TorqHw(Type::ASTRA_MACHINA), _xramStartAddr(xramStartAddr), _xramSize(xramSize) {
+TorqAstraMachinaLinux::TorqAstraMachinaLinux(uint32_t xramStartAddr, size_t xramSize, TorqHwXramMode xramMode)
+    : TorqHw(Type::ASTRA_MACHINA), _xramStartAddr(xramStartAddr), _xramSize(xramSize), _xramMode(xramMode) {
     _xramVBase = NULL;
     alignXram();
 }
@@ -82,6 +84,13 @@ bool TorqAstraMachinaLinux::open() {
     }
     _dmaHeapNodeAcquired = true;
 
+    // In MappedRegions mode the address space starts empty: the network is
+    // created lazily when the first buffer is mapped (mapDeviceBufferAt).
+    if (_xramMode == TorqHwXramMode::MappedRegions) {
+        _open_timer.start();
+        return true;
+    }
+
     if (!setupXramSpace()) {
         cerr << "Failed to configure xram memory" << endl;
         close();
@@ -107,7 +116,13 @@ bool TorqAstraMachinaLinux::close() {
     if (_networkId != kInvalidNetworkId) {
         destroyNetwork();
     }
-    TorqHw::freeDeviceBuffer(_xramBuffer);
+    for (auto &region : _regions) {
+        TorqHw::freeDeviceBuffer(region.buffer);
+    }
+    _regions.clear();
+    if (_xramMode == TorqHwXramMode::Contiguous) {
+        TorqHw::freeDeviceBuffer(_xramBuffer);
+    }
     _dmabufHandle = kInvalidFd;
     _xramVBase = nullptr;
     if (_dmaHeapNodeAcquired) {
@@ -203,6 +218,9 @@ const void * TorqAstraMachinaLinux::startXramReadAccess(uint32_t addr) const {
     if (!startXramAccess()) {
         return nullptr;
     }
+    if (_xramMode == TorqHwXramMode::MappedRegions) {
+        return regionHostPtr(addr, 1);
+    }
     return reinterpret_cast<const void*>(_xramVBase + _alignOffset + (addr - _xramStartAddr));
 }
 
@@ -216,6 +234,9 @@ void * TorqAstraMachinaLinux::startXramWriteAccess(uint32_t addr) {
     if (!startXramAccess()) {
         return nullptr;
     }
+    if (_xramMode == TorqHwXramMode::MappedRegions) {
+        return regionHostPtr(addr, 1);
+    }
     return reinterpret_cast<void*>(_xramVBase + _alignOffset + (addr - _xramStartAddr));
 }
 
@@ -226,10 +247,20 @@ bool TorqAstraMachinaLinux::endXramWriteAccess() {
 
 
 bool TorqAstraMachinaLinux::writeXram(uint32_t addr, size_t size, const void *dataIn) {
-    const uint8_t *p = _xramVBase + _alignOffset + (addr - _xramStartAddr);
-    if ((p < _xramVBase) || (p + size) > (_xramVBase + _xramSizeAligned)) {
-        cerr << "xram_write:acessing memory out of bounds\n";
-        return false;
+    uint8_t *p;
+    if (_xramMode == TorqHwXramMode::MappedRegions) {
+        p = regionHostPtr(addr, size);
+        if (!p) {
+            cerr << "xram_write: no mapped region covers addr 0x" << std::hex << addr
+                 << " size " << std::dec << size << "\n";
+            return false;
+        }
+    } else {
+        p = _xramVBase + _alignOffset + (addr - _xramStartAddr);
+        if ((p < _xramVBase) || (p + size) > (_xramVBase + _xramSizeAligned)) {
+            cerr << "xram_write:acessing memory out of bounds\n";
+            return false;
+        }
     }
 
     if (!startXramAccess()) {
@@ -240,10 +271,20 @@ bool TorqAstraMachinaLinux::writeXram(uint32_t addr, size_t size, const void *da
 }
 
 bool TorqAstraMachinaLinux::readXram(uint32_t addr, size_t size, void *dataOut) const {
-    const uint8_t *p = _xramVBase + _alignOffset + (addr - _xramStartAddr);
-    if ((p < _xramVBase) || (p + size) > (_xramVBase + _xramSizeAligned)) {
-        cerr << "xram_read:acessing memory out of bounds\n";
-        return false;
+    const uint8_t *p;
+    if (_xramMode == TorqHwXramMode::MappedRegions) {
+        p = regionHostPtr(addr, size);
+        if (!p) {
+            cerr << "xram_read: no mapped region covers addr 0x" << std::hex << addr
+                 << " size " << std::dec << size << "\n";
+            return false;
+        }
+    } else {
+        p = _xramVBase + _alignOffset + (addr - _xramStartAddr);
+        if ((p < _xramVBase) || (p + size) > (_xramVBase + _xramSizeAligned)) {
+            cerr << "xram_read:acessing memory out of bounds\n";
+            return false;
+        }
     }
 
     if (!startXramAccess()) {
@@ -385,10 +426,84 @@ bool TorqAstraMachinaLinux::detachBinding(
     return ioctl(_torqDevNode, TORQ_IOCTL_DETACH_BINDING, &req) == 0;
 }
 
+uint8_t *TorqAstraMachinaLinux::regionHostPtr(uint32_t addr, size_t size) const {
+    for (const auto &region : _regions) {
+        if (addr >= region.addr && addr + size <= region.addr + region.size) {
+            return static_cast<uint8_t *>(region.buffer.mapped) + (addr - region.addr);
+        }
+    }
+    return nullptr;
+}
+
+std::optional<TorqDeviceBuffer> TorqAstraMachinaLinux::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    if (_xramMode != TorqHwXramMode::MappedRegions) {
+        return std::nullopt;
+    }
+
+    auto buffer = allocateDeviceBuffer(size);
+    if (!buffer) {
+        return std::nullopt;
+    }
+
+    if (_networkId == kInvalidNetworkId) {
+        // First mapped buffer becomes the network's primary dmabuf.
+        if (!createNetworkWithPrimary(buffer->handle, xramAddr)) {
+            TorqHw::freeDeviceBuffer(*buffer);
+            return std::nullopt;
+        }
+    } else {
+        // The kernel requires a started network to attach; mappings persist
+        // across stop/start, so wrap the attach in a temporary start/stop
+        // when no dispatch is in flight.
+        const bool startedHere = !_networkActive;
+        if (startedHere && !startNetwork()) {
+            TorqHw::freeDeviceBuffer(*buffer);
+            return std::nullopt;
+        }
+        bool ok = attachBinding(*buffer, xramAddr, 0, size);
+        if (startedHere) {
+            stopNetwork();
+            _networkActive = false;
+        }
+        if (!ok) {
+            TorqHw::freeDeviceBuffer(*buffer);
+            return std::nullopt;
+        }
+    }
+
+    _regions.push_back({xramAddr, size, *buffer});
+    return buffer;
+}
+
+void TorqAstraMachinaLinux::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
+    for (auto it = _regions.begin(); it != _regions.end(); ++it) {
+        if (it->addr == xramAddr && it->buffer.handle == buffer.handle) {
+            if (it != _regions.begin() && _networkId != kInvalidNetworkId) {
+                // Primary regions are torn down with the network itself.
+                const bool startedHere = !_networkActive;
+                if (startedHere && startNetwork()) {
+                    detachBinding(it->buffer, it->addr, 0, it->size);
+                    stopNetwork();
+                    _networkActive = false;
+                } else if (!startedHere) {
+                    detachBinding(it->buffer, it->addr, 0, it->size);
+                }
+            }
+            _regions.erase(it);
+            break;
+        }
+    }
+    TorqHw::freeDeviceBuffer(buffer);
+}
+
 bool TorqAstraMachinaLinux::createNetwork() {
+    return createNetworkWithPrimary(_dmabufHandle, _xramStartAddr);
+}
+
+bool TorqAstraMachinaLinux::createNetworkWithPrimary(int dmabufFd, uint32_t xramAddr) {
     torq_create_network_req createReq;
-    createReq.xram_start = _xramStartAddr;
-    createReq.dmabuf_fd = _dmabufHandle;
+    createReq.xram_start = xramAddr;
+    createReq.dmabuf_fd = dmabufFd;
     createReq.network_id = kInvalidNetworkId;
 
     int ret = ioctl(_torqDevNode, TORQ_IOCTL_CREATE_NETWORK, &createReq);
@@ -407,7 +522,10 @@ bool TorqAstraMachinaLinux::startNetwork() {
 
     LOGD << "Starting network " << _networkId;
 
-    int kMaxRetries = 5;
+    // A back-to-back runner can find the device still busy while a previous
+    // process's network teardown drains (slow under emulation). Retry with a
+    // capped exponential backoff: 20ms doubling to 1280ms, about 2.5s in total.
+    int kMaxRetries = 8;
     int kRetryDelayMs = 20;
     int ret = -1;
     for (int i = 0; i < kMaxRetries; ++i) {
@@ -419,16 +537,19 @@ bool TorqAstraMachinaLinux::startNetwork() {
             cerr << "Failed to start network via IOCTL: " << strerror(errno) << endl;
             return false;
         }
-
-        LOGD << "device busy, retrying in " << kRetryDelayMs << "ms...";
-        usleep(kRetryDelayMs * 1000);
         if (i == kMaxRetries - 1) {
             cerr << "Failed to start network, device busy after " << kMaxRetries << " retries." << endl;
             return false;
         }
+        LOGD << "device busy, retrying in " << kRetryDelayMs << "ms...";
+        usleep(kRetryDelayMs * 1000);
+        if (kRetryDelayMs < 1280) {
+            kRetryDelayMs *= 2;
+        }
     }
 
     LOGD << "Network " << _networkId << " started successfully";
+    _networkActive = true;
     return true;
 }
 
@@ -484,6 +605,7 @@ bool TorqAstraMachinaLinux::stopNetwork() {
     }
 
     LOGD << "Network " << _networkId << " stopped successfully";
+    _networkActive = false;
     return true;
 }
 

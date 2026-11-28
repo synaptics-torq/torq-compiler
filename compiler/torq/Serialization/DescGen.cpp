@@ -1,6 +1,7 @@
 #include "DescGen.h"
 
 #include "torq_api.h"
+#include "torq_nss_regs_struct.h"
 
 #include <iostream>
 #include <sstream>
@@ -722,6 +723,126 @@ const torq_bitstream_segment_t *DescGen::getBitstream() const {
     torq_bitstream_segment_t *bitstream{};
     torq_get_bitstream(_d, &bitstream);
     return bitstream;
+}
+
+// CFG bitstream grammar (third_party/torq-hw/ct/torq_api.c): a stream of
+// 32-bit words.
+//   - register block: header 0x10000000|(n<<16)|reg_offset (bit 31 marks the
+//     last block of the stream), then n payload words; an empty block (n == 0)
+//     is followed by one bare command word
+//   - wait word: 0x60000000|wait_flags; bit 31 (making it 0xE...) marks the
+//     last command of the stream
+//   - link word: 0x70000000|next_descriptor_laddr (low 24 bits)
+// This scanner runs on NSS programs only; those carry CFG segments and
+// nothing else (DMA NDLs fold into the CFG stream as register blocks).
+// Slice programs are not scanned: their CFG addresses are known from
+// SliceTask::write's output parameters. A segment that does not start with
+// a block header therefore means the bitstream grammar changed underneath
+// us; reject it instead of silently skipping it.
+
+// Register-block offsets and payload word positions, all from the hardware
+// register layout headers.
+static constexpr uint32_t kDmaXrBlock = offsetof(torq_nss_regs_t, DMA.DMA_XR);
+static constexpr uint32_t kDmaXwBlock = offsetof(torq_nss_regs_t, DMA.DMA_XW);
+static constexpr uint32_t kSlc0CfgBlock = offsetof(torq_nss_regs_t, SLC0.DE_REGS.DE_CFG);
+static constexpr uint32_t kSlc1CfgBlock = offsetof(torq_nss_regs_t, SLC1.DE_REGS.DE_CFG);
+static constexpr uint32_t kXrSrcWord =
+    (offsetof(torq_nss_regs_t, DMA.DMA_XR.SRC.HEAD) - kDmaXrBlock) / 4;
+static constexpr uint32_t kXwDstWord =
+    (offsetof(torq_nss_regs_t, DMA.DMA_XW.DST.HEAD) - kDmaXwBlock) / 4;
+// the CFG sub-block is five words (bus, strd, llen, laddr, xlen/nd): laddr is word 3
+static constexpr uint32_t kXrLaddrWord =
+    (offsetof(torq_nss_regs_t, DMA.DMA_XR.CFG) - kDmaXrBlock) / 4 + 3;
+static constexpr uint32_t kXwLaddrWord =
+    (offsetof(torq_nss_regs_t, DMA.DMA_XW.CFG) - kDmaXwBlock) / 4 + 3;
+
+std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
+    std::vector<torq_addr_word_t> out;
+    // the bitstream list is prepended per segment (reverse generation order);
+    // scan in generation order so the record sequence is deterministic
+    std::vector<const torq_bitstream_segment_t *> segments;
+    for (const torq_bitstream_segment_t *seg = getBitstream(); seg; seg = seg->next) {
+        segments.push_back(seg);
+    }
+    for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+        const torq_bitstream_segment_t *seg = *it;
+        if (seg->xram_addr == AddressConstants::NONE) {
+            continue; // dry-run segment, never serialized
+        }
+        if (seg->size < 4 || (seg->size & 3)) {
+            return std::nullopt;
+        }
+        const uint32_t *w = reinterpret_cast<const uint32_t *>(seg->data);
+        size_t nwords = seg->size / 4;
+        uint32_t firstTag = w[0] >> 28;
+        if (firstTag != 0x1 && firstTag != 0x9) {
+            return std::nullopt; // NSS programs carry CFG segments only
+        }
+        size_t i = 0;
+        while (i < nwords) {
+            uint32_t word = w[i];
+            switch (word >> 28) {
+            case 0x1:
+            case 0x9: { // register block (0x9 = last-block marker)
+                uint32_t n = (word >> 16) & 0xfff;
+                uint32_t a = word & 0xffff;
+                if (i + 1 + n > nwords) {
+                    return std::nullopt;
+                }
+                if (a == kDmaXrBlock && kXrSrcWord < n) {
+                    out.push_back(
+                        {seg->xram_addr, (uint32_t)(i + 1 + kXrSrcWord) * 4, TORQ_AW_DMA_XR_SRC,
+                         w[i + 1 + kXrSrcWord]}
+                    );
+                    if (kXrLaddrWord < n) {
+                        out.push_back(
+                            {seg->xram_addr, (uint32_t)(i + 1 + kXrLaddrWord) * 4,
+                             TORQ_AW_DMA_XR_LADDR, w[i + 1 + kXrLaddrWord]}
+                        );
+                    }
+                }
+                else if (a == kDmaXwBlock && kXwDstWord < n) {
+                    out.push_back(
+                        {seg->xram_addr, (uint32_t)(i + 1 + kXwDstWord) * 4, TORQ_AW_DMA_XW_DST,
+                         w[i + 1 + kXwDstWord]}
+                    );
+                    if (kXwLaddrWord < n) {
+                        out.push_back(
+                            {seg->xram_addr, (uint32_t)(i + 1 + kXwLaddrWord) * 4,
+                             TORQ_AW_DMA_XW_LADDR, w[i + 1 + kXwLaddrWord]}
+                        );
+                    }
+                }
+                else if ((a == kSlc0CfgBlock || a == kSlc1CfgBlock) && n >= 1) {
+                    out.push_back({seg->xram_addr, (uint32_t)(i + 1) * 4, TORQ_AW_SLC_CFG, w[i + 1]}
+                    );
+                }
+                i += 1 + n;
+                if (n == 0) {
+                    if (i >= nwords) {
+                        return std::nullopt;
+                    }
+                    i += 1; // bare command word after an empty block
+                }
+                break;
+            }
+            case 0x6: // wait
+            case 0xE: // wait with last-command marker
+                i += 1;
+                break;
+            case 0x7: // link
+                out.push_back({seg->xram_addr, (uint32_t)i * 4, TORQ_AW_LINK_LADDR, word});
+                i += 1;
+                break;
+            default:
+                return std::nullopt; // unknown word kind: fail loudly, never desync silently
+            }
+        }
+        if (i != nwords) {
+            return std::nullopt;
+        }
+    }
+    return out;
 }
 
 } // namespace mlir::syna::torq

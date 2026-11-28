@@ -86,25 +86,26 @@ void TorqHw::printNssRegs() {
     }
 }
 
-std::unique_ptr<TorqHw> newTorqHw(std::string hw_type, uint32_t xram_start_addr, size_t xram_size) {
+std::unique_ptr<TorqHw> newTorqHw(std::string hw_type, uint32_t xram_start_addr, size_t xram_size,
+                                  TorqHwXramMode xramMode) {
 #ifdef ENABLE_SIMULATOR
     if (hw_type == "sim") {
-        return std::unique_ptr<TorqHw>(new TorqSimulator(xram_start_addr, xram_size));
+        return std::unique_ptr<TorqHw>(new TorqSimulator(xram_start_addr, xram_size, xramMode));
     }
 #endif
 #ifdef ENABLE_AWS_FPGA
     if (hw_type == "aws_fpga") {
-        return std::unique_ptr<TorqHw>(new TorqAwsFpga(xram_start_addr, xram_size));
+        return std::unique_ptr<TorqHw>(new TorqAwsFpga(xram_start_addr, xram_size, xramMode));
     }
 #endif
 #ifdef ENABLE_SOC_FPGA
     if (hw_type == "soc_fpga") {
-        return std::unique_ptr<TorqHw>(new TorqSoCFpga(xram_start_addr, xram_size));
+        return std::unique_ptr<TorqHw>(new TorqSoCFpga(xram_start_addr, xram_size, xramMode));
     }
 #endif
 #ifdef ENABLE_ASTRA_MACHINA
     if (hw_type == "astra_machina") {
-        return getAstraMachina(xram_start_addr, xram_size);
+        return getAstraMachina(xram_start_addr, xram_size, xramMode);
     }
 #endif
     LOGE << hw_type << ": Torq Hardware not supported";
@@ -124,6 +125,14 @@ bool TorqHw::detachBinding(
 ) {
     auto *data = static_cast<uint8_t *>(buffer.mapped) + dataOffset;
     return readXram(xramAddr, size, data);
+}
+
+std::optional<TorqDeviceBuffer> TorqHw::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    return std::nullopt;
+}
+
+void TorqHw::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
+    freeDeviceBuffer(buffer);
 }
 
 constexpr uint32_t cssDebugBufferDataSize = 16 - 8; // 16 bytes total, 8 bytes for read/write counters, 8 bytes for payload

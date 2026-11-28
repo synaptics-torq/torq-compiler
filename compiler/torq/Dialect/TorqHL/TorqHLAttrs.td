@@ -303,4 +303,21 @@ def TorqHL_InvocationAttr: AttrDef<TorqHL_Dialect, "Invocation", []>
   
 }
 
+
+// One address-carrying word in a serialized code blob: byte offset within the
+// code section, the address-word tag (TORQ_AW_*), and the baked compile-time
+// value. Attached to a DescriptorOp as an ArrayAttr of these; the serializer
+// turns each into a relocation record.
+def TorqHL_AddrWordAttr: AttrDef<TorqHL_Dialect, "AddrWord", []>
+{
+  let mnemonic = "addr_word";
+  let parameters = (ins
+    "uint32_t": $offset,
+    "uint32_t": $tag,
+    "uint32_t": $value
+  );
+
+  let assemblyFormat = "`<` $offset `,` $tag `,` $value `>`";
+}
+
 #endif // TORQHL_DIALECT_IR_TORQHLATTRS

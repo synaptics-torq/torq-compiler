@@ -30,7 +30,10 @@ int devNode;
 bool TorqSoCFpga::open() {
     _fpga_lock.lock();
 
-    if ((_xramStartAddr + _xramSize) > DDR_MAP_REGION) {
+    // In MappedRegions mode the span is the address space, not a buffer; the
+    // mapping below has a fixed size regardless.
+    if (_xramMode != TorqHwXramMode::MappedRegions &&
+        (_xramStartAddr + _xramSize) > DDR_MAP_REGION) {
         cerr << "Requested xram region is out of mapped region" << endl;
         return false;
     }
@@ -130,6 +133,24 @@ void * TorqSoCFpga::startXramWriteAccess(uint32_t addr) {
 
 bool TorqSoCFpga::endXramWriteAccess() {
     return true;
+}
+
+std::optional<TorqDeviceBuffer> TorqSoCFpga::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    if (_xramMode != TorqHwXramMode::MappedRegions) {
+        return std::nullopt;
+    }
+    // The DDR window is mapped in full at open() and writeXram/readXram
+    // address it directly, so there is no per-buffer kernel object to create.
+    // Return a descriptor with no userspace mapping (unmaps as a no-op).
+    if ((uint64_t)xramAddr + size > DDR_MAP_REGION) {
+        cerr << "mapDeviceBufferAt out of range" << endl;
+        return std::nullopt;
+    }
+    TorqDeviceBuffer buffer{};
+    buffer.handle = TORQ_HW_INVALID_FD;
+    buffer.requestedSize = size;
+    buffer.allocatedSize = size;
+    return buffer;
 }
 
 bool TorqSoCFpga::writeXram(uint32_t addr, size_t size, const void *dataIn) {

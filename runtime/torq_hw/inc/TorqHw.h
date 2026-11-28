@@ -123,6 +123,16 @@ class TorqHw {
         const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
     );
 
+    /// allocate a device buffer and map it into the XRAM address space at
+    /// xramAddr (permanently, until unmapDeviceBuffer). Used by the shared
+    /// address-space path, where every executable's sections live in their
+    /// own buffers instead of one pre-sized contiguous region. The default
+    /// implementation fails: hardware types without mapping support only
+    /// accept executables with baked addresses.
+    virtual std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size);
+    /// unmap and free a buffer previously mapped with mapDeviceBufferAt
+    virtual void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer);
+
     // Get elapsed time since last start()
     /// @return duration in microseconds
     Timer::Duration getTimeSinceStart() const { return _start_timer.get(); }
@@ -198,6 +208,14 @@ class TorqHw {
     void setupCssDebugBuffer();
 };
 
-std::unique_ptr<TorqHw> newTorqHw(std::string hw_type, uint32_t xram_start_addr, size_t xram_size);
+/// XRAM backing model selected at construction.
+///   Contiguous: one pre-sized contiguous XRAM region (legacy per-executable path).
+///   MappedRegions: an initially empty address space; memory is mapped with
+///   mapDeviceBufferAt() as executables load (shared per-device address space).
+enum class TorqHwXramMode { Contiguous, MappedRegions };
+
+std::unique_ptr<TorqHw> newTorqHw(
+    std::string hw_type, uint32_t xram_start_addr, size_t xram_size,
+    TorqHwXramMode xramMode = TorqHwXramMode::Contiguous);
 
 } // namespace synaptics

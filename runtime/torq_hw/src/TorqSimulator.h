@@ -14,11 +14,19 @@ namespace synaptics {
 
 class TorqSimulator: public TorqHw {
   public:
-    TorqSimulator(uint32_t xram_start_addr, size_t xram_size)
-        // Init memory to some non-null value. Kernels must not rely on uninitialized memory being at 0.
-        // We use 0x77 which is visually visible and a big value as both an int and a float exponent
-        // so it is more likely to show up in the results if used by mistake.
-        : TorqHw(Type::SIMULATOR), _xramStartAddr(xram_start_addr), _xram(xram_size, (uint8_t)0x77) {}
+    // Contiguous mode: XRAM is one contiguous host allocation of xram_size,
+    // filled with the 0x77 canary. MappedRegions mode: xram_size is a virtual
+    // span reserved PROT_NONE and committed per mapDeviceBufferAt(); the
+    // cmodel still sees one fixed base pointer. We use 0x77 which is visually
+    // visible and a big value as both an int and a float exponent so it is
+    // more likely to show up in the results if used by mistake.
+    TorqSimulator(
+        uint32_t xram_start_addr, size_t xram_size,
+        TorqHwXramMode xramMode = TorqHwXramMode::Contiguous)
+        : TorqHw(Type::SIMULATOR), _xramStartAddr(xram_start_addr), _xramSize(xram_size),
+          _xramMode(xramMode) {}
+
+    ~TorqSimulator() override;
 
     bool open() override;
     bool close() override;
@@ -31,6 +39,9 @@ class TorqSimulator: public TorqHw {
     void * startXramWriteAccess(uint32_t xramAddr) override;
     bool endXramWriteAccess() override;
 
+    std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
+    void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) override;
+
     void setDumpDirectory(std::string dump_dir) override;
 
   private:
@@ -39,8 +50,14 @@ class TorqSimulator: public TorqHw {
 
     /// XRAM start address
     const uint32_t _xramStartAddr;
-    /// XRAM content
-    std::vector<uint8_t> _xram;
+    /// XRAM size (bytes); a virtual span in MappedRegions mode
+    const size_t _xramSize;
+    const TorqHwXramMode _xramMode;
+    /// XRAM content: one mmap'ed region. Contiguous mode commits the whole
+    /// span at open(); MappedRegions mode reserves PROT_NONE and commits at
+    /// mapDeviceBufferAt().
+    uint8_t* _xram{nullptr};
+    size_t _xramMapped{0};
     /// directory where to dump the CModel data
     std::string _dump_dir{};
 

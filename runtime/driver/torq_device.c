@@ -36,6 +36,10 @@ typedef struct iree_hal_torq_device_t {
   iree_hal_allocator_t* device_allocator;
   bool is_dmabuf_mode;
 
+  // The device's map of the shared XRAM address space, used by
+  // relocation-enabled executables. Owned by the device.
+  TorqMemoryMapC* memoryMap;
+
   // Optional provider used for creating/configuring collective channels.
   iree_hal_channel_provider_t* channel_provider;
 
@@ -68,6 +72,11 @@ static iree_hal_torq_device_t* iree_hal_torq_device_cast(
 bool iree_hal_torq_device_is_dmabuf_mode(iree_hal_device_t* base_device) {
   iree_hal_torq_device_t* device = iree_hal_torq_device_cast(base_device);
   return device->is_dmabuf_mode;
+}
+
+TorqMemoryMapC* iree_hal_torq_device_memory_map(iree_hal_device_t* base_device) {
+  iree_hal_torq_device_t* device = iree_hal_torq_device_cast(base_device);
+  return device->memoryMap;
 }
 
 void iree_hal_torq_device_params_initialize(
@@ -134,6 +143,7 @@ iree_status_t iree_hal_torq_device_create(
         device->loaders[i] = loaders[i];
         iree_hal_executable_loader_retain(device->loaders[i]);
       }
+      device->memoryMap = torq_memory_map_create((iree_hal_device_t*)device);
     }
   }
 
@@ -150,6 +160,10 @@ static void iree_hal_torq_device_destroy(iree_hal_device_t* base_device) {
   iree_hal_torq_device_t* device = iree_hal_torq_device_cast(base_device);
   iree_allocator_t host_allocator = iree_hal_device_host_allocator(base_device);
   IREE_TRACE_ZONE_BEGIN(z0);
+
+  // The memory map owns the hardware context the executables ran on; every
+  // executable is gone by the time the device is destroyed.
+  torq_memory_map_destroy(device->memoryMap);
 
   for (iree_host_size_t i = 0; i < device->loader_count; ++i) {
     iree_hal_executable_loader_release(device->loaders[i]);

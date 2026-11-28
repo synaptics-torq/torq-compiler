@@ -7,6 +7,7 @@
 
 #include <cassert>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,27 @@ typedef void *TorqHandle;
 enum AddressConstants : uint32_t {
     NONE = 1,             ///< No address
     APPEND = (uint32_t)~0 ///< Append to the current address
+};
+
+// One address-carrying word inside an assembled NSS CFG bitstream, found by
+// scanning the stream (see DescGen::getAddrWords). xram_addr is the XRAM
+// address of the segment holding the word; offset_bytes is the word's byte
+// offset within that segment; value is the baked address stored there.
+struct torq_addr_word_t {
+    uint32_t xram_addr;
+    uint32_t offset_bytes;
+    uint32_t tag;
+    uint32_t value;
+};
+
+enum {
+    TORQ_AW_NONE = 0,
+    TORQ_AW_DMA_XR_SRC = 1,   // DMA_XR.SRC.HEAD.a (XRAM read base)
+    TORQ_AW_DMA_XW_DST = 2,   // DMA_XW.DST.HEAD.a (XRAM write base)
+    TORQ_AW_DMA_XR_LADDR = 3, // DMA_XR.CFG.laddr (LRAM, 24-bit field)
+    TORQ_AW_DMA_XW_LADDR = 4, // DMA_XW.CFG.laddr (LRAM, 24-bit field)
+    TORQ_AW_LINK_LADDR = 5,   // next-descriptor link word (LRAM, 24-bit field)
+    TORQ_AW_SLC_CFG = 6       // SLC DE_CFG.desc (LRAM slice program, 24-bit field)
 };
 
 class Ndl {
@@ -331,6 +353,10 @@ class DescGen {
     int endCfg();
 
     const torq_bitstream_segment_t *getBitstream() const;
+
+    /// Address-carrying words found by scanning the assembled CFG bitstream
+    /// (empty optional when a stream is malformed).
+    std::optional<std::vector<torq_addr_word_t>> getAddrWords() const;
 
   private:
     TorqHandle _d;

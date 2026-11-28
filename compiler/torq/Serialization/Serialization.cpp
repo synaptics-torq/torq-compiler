@@ -33,6 +33,7 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -64,6 +65,18 @@ static llvm::cl::opt<bool> clEnableBufferDebugInfo(
     "torq-enable-buffer-debug-info", llvm::cl::desc("Add buffer debug information to the model"),
     llvm::cl::init(false)
 );
+
+// Emit relocation metadata: every XRAM address word inside NSS CFG
+// blobs is poisoned (0xDEAD0000|offset) and recorded in the relocation table
+// so the runtime can patch it at load/record time.
+static llvm::cl::opt<bool> clEmitRelocations(
+    "torq-emit-relocations", llvm::cl::desc("Emit relocation records for XRAM address words"),
+    llvm::cl::init(true)
+);
+
+// Poison pattern written into every relocation-covered word (an
+// unpatched word must fault loudly, not silently hold a stale address).
+static constexpr uint32_t kRelocPoisonBase = 0xDEAD0000;
 
 // i2/i4 bit-packed (4/2 per byte). Keep in sync with getStorageBitWidth.
 static bool shouldPackSubByteIntegerBitWidth(int64_t bitWidth) {
@@ -118,6 +131,11 @@ class Serializer {
 
     FailureOr<flatbuffers_uint8_vec_ref_t> serializeHostCode(mlir::FunctionOpInterface funcOp);
 
+    // Resolve all pending relocations (once every segment/binding/alloc range
+    // is known) and append the relocation table entries. Fails loudly when a
+    // baked address matches no known range.
+    LogicalResult resolveRelocations();
+
     LogicalResult processConstOp(torq_hl::ConstOp &op);
 
     LogicalResult processGlobalOp(memref::GlobalOp &globalOp);
@@ -136,6 +154,26 @@ class Serializer {
     iree_compiler::FlatbufferBuilder &_builder;
     SmallVector<iree_hal_torq_Segment_ref_t> _segments;
     AddressResolver _addressResolver;
+
+    // relocation emission state (active only with
+    // --torq-emit-relocations):
+    // parallel to _segments: (xram_address, size) of each emitted segment
+    SmallVector<std::pair<uint32_t, uint32_t>> _segmentRanges;
+    // a relocation whose target is resolved once all ranges are known
+    struct PendingRelocation {
+        uint32_t sectionIndex; // segment the patched word lives in
+        uint32_t byteOffset;   // word offset within that segment's data
+        uint32_t value;        // baked address the compiler wrote there
+    };
+    SmallVector<PendingRelocation> _pendingRelocations;
+    SmallVector<iree_hal_torq_Relocation_ref_t> _relocations;
+    // (binding vector position, xram address, size) for target resolution
+    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _bindingRanges;
+    // (alloc id, xram address, size) for target resolution
+    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _allocRanges;
+    // executable-global NSS descriptor-region LRAM addresses (program entries
+    // plus block-link targets), collected before descriptors are serialized
+    llvm::DenseSet<uint32_t> _lramDescriptorAddrs;
 
     int _nssBlockSize = 0;
     int _nssProgramCount = 0;
@@ -368,7 +406,11 @@ Serializer::addSegment(uint32_t xramAddress, mlir::DenseTypedElementsAttr data, 
                             ? computePackedSubByteIntegerSize(data.getNumElements(), bitWidth)
                             : torq::div_ceil(bitWidth, 8) * data.getNumElements();
 
-        _segments.push_back(iree_hal_torq_Segment_create(_builder, xramAddress, dataSize, dataRef));
+        _segments.push_back(iree_hal_torq_Segment_create(
+            _builder, xramAddress, dataSize, dataRef,
+            isCode ? iree_hal_torq_SectionKind_Relocatable : iree_hal_torq_SectionKind_ReadOnly
+        ));
+        _segmentRanges.emplace_back(xramAddress, dataSize);
 
         return success();
     }
@@ -384,7 +426,10 @@ Serializer::addSegment(uint32_t xramAddress, mlir::DenseTypedElementsAttr data, 
 
             auto size = computePackedSubByteIntegerSize(data.getNumElements(), bitWidth);
 
-            _segments.push_back(iree_hal_torq_Segment_create(_builder, xramAddress, size, dataRef));
+            _segments.push_back(iree_hal_torq_Segment_create(
+                _builder, xramAddress, size, dataRef, iree_hal_torq_SectionKind_ReadOnly
+            ));
+            _segmentRanges.emplace_back(xramAddress, size);
             return success();
         }
 
@@ -393,7 +438,11 @@ Serializer::addSegment(uint32_t xramAddress, mlir::DenseTypedElementsAttr data, 
         auto dataRef =
             flatbuffers_uint8_vec_create(_builder, (const uint8_t *)data.getRawData().data(), size);
 
-        _segments.push_back(iree_hal_torq_Segment_create(_builder, xramAddress, size, dataRef));
+        _segments.push_back(iree_hal_torq_Segment_create(
+            _builder, xramAddress, size, dataRef,
+            isCode ? iree_hal_torq_SectionKind_Relocatable : iree_hal_torq_SectionKind_ReadOnly
+        ));
+        _segmentRanges.emplace_back(xramAddress, size);
 
         return success();
     }
@@ -403,13 +452,15 @@ LogicalResult Serializer::addUninitializedSegment(uint32_t xramAddress, int size
 
     if (iree_hal_torq_Segment_start(_builder) ||
         iree_hal_torq_Segment_xram_address_add(_builder, xramAddress) ||
-        iree_hal_torq_Segment_size_add(_builder, size)) {
+        iree_hal_torq_Segment_size_add(_builder, size) ||
+        iree_hal_torq_Segment_kind_add(_builder, iree_hal_torq_SectionKind_Uninitialized)) {
         return failure();
     }
 
     auto segmentRef = iree_hal_torq_Segment_end(_builder);
 
     _segments.push_back(segmentRef);
+    _segmentRanges.emplace_back(xramAddress, size);
 
     return success();
 }
@@ -568,11 +619,100 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
 
     const uint8_t *codePtr = reinterpret_cast<const uint8_t *>(codeDataRef.data());
 
-    auto dataRef = flatbuffers_uint8_vec_create(_builder, codePtr, codeDataRef.size());
+    uint32_t segmentIndex = _segments.size();
 
-    _segments.push_back(
-        iree_hal_torq_Segment_create(_builder, codeAddr, codeDataRef.size(), dataRef)
-    );
+    ArrayAttr addrWords;
+    if (clEmitRelocations) {
+        addrWords = descriptorOp->getAttrOfType<ArrayAttr>("torq_addr_words");
+    }
+
+    if (!addrWords) {
+        auto dataRef = flatbuffers_uint8_vec_create(_builder, codePtr, codeDataRef.size());
+
+        _segments.push_back(iree_hal_torq_Segment_create(
+            _builder, codeAddr, codeDataRef.size(), dataRef, iree_hal_torq_SectionKind_Relocatable
+        ));
+        _segmentRanges.emplace_back(codeAddr, codeDataRef.size());
+
+        return success();
+    }
+
+    // Poison every relocation-covered word (0xDEAD0000|offset): an unpatched
+    // word must fault loudly at runtime instead of silently holding a stale
+    // address. Targets are resolved later (resolveRelocations) once all
+    // ranges are known.
+    SmallVector<uint8_t> data(codePtr, codePtr + codeDataRef.size());
+
+    // Two-slot contract: the LRAM addresses that must move when the
+    // runtime places descriptor regions at a different slot are the
+    // block-link words and the block-load DILW/DOLR addresses. The
+    // descriptor-region addresses are computed executable-globally (one
+    // program's loader DMA can target another program's entry slot): every
+    // program's entry plus every link target. LRAM allocations are disjoint,
+    // so membership by value is exact (data-buffer and slice-program
+    // addresses stay baked).
+    constexpr uint32_t kLramAddrMask = 0x00FFFFFF;
+    constexpr uint32_t kRelocPoisonLram = 0xDEAD00; // beyond any real LRAM offset
+
+    uint32_t lramEntry = descriptorOp.getExecutorCodeAddress() & kLramAddrMask;
+
+    llvm::DenseSet<uint32_t> descriptorAddrs;
+    descriptorAddrs.insert(lramEntry);
+    for (Attribute attr : addrWords) {
+        auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
+        if (word && word.getTag() == TORQ_AW_LINK_LADDR) {
+            descriptorAddrs.insert(word.getValue() & kLramAddrMask);
+        }
+    }
+    // union with the executable-global set collected in serializeFunction
+    descriptorAddrs.insert(_lramDescriptorAddrs.begin(), _lramDescriptorAddrs.end());
+
+    for (Attribute attr : addrWords) {
+        auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
+        if (!word) {
+            return descriptorOp.emitError("torq_addr_words must hold #torq_hl.addr_word attributes"
+            );
+        }
+        uint32_t offset = word.getOffset();
+        uint32_t tag = word.getTag();
+        uint32_t value = word.getValue();
+        if (offset + 4 > data.size()) {
+            return descriptorOp.emitError("torq_addr_words offset out of range");
+        }
+        uint32_t readback;
+        memcpy(&readback, data.data() + offset, 4);
+        if (readback != value) {
+            return descriptorOp.emitError("torq_addr_words value does not match the blob word");
+        }
+
+        if (tag == TORQ_AW_DMA_XR_SRC || tag == TORQ_AW_DMA_XW_DST) {
+            uint32_t poison = kRelocPoisonBase | (offset & 0xFFFF);
+            memcpy(data.data() + offset, &poison, 4);
+            _pendingRelocations.push_back({segmentIndex, offset, value});
+            continue;
+        }
+
+        bool swappable = tag == TORQ_AW_LINK_LADDR ||
+                         ((tag == TORQ_AW_DMA_XR_LADDR || tag == TORQ_AW_DMA_XW_LADDR) &&
+                          descriptorAddrs.contains(value & kLramAddrMask));
+        if (swappable) {
+            // addend carries the baked LRAM address; the runtime maps it
+            // to the live slot base in the 24-bit field at patch time
+            _relocations.push_back(iree_hal_torq_Relocation_create(
+                _builder, segmentIndex, offset, kLramAddrMask,
+                iree_hal_torq_RelocTarget_LramDescriptor, 0, value & kLramAddrMask
+            ));
+            uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
+            memcpy(data.data() + offset, &poisoned, 4);
+        }
+    }
+
+    auto dataRef = flatbuffers_uint8_vec_create(_builder, data.data(), data.size());
+
+    _segments.push_back(iree_hal_torq_Segment_create(
+        _builder, codeAddr, codeDataRef.size(), dataRef, iree_hal_torq_SectionKind_Relocatable
+    ));
+    _segmentRanges.emplace_back(codeAddr, codeDataRef.size());
 
     return success();
 }
@@ -1131,6 +1271,65 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
     return flatcc_builder_create_offset_vector_direct(_builder, actions.data(), actions.size());
 }
 
+LogicalResult Serializer::resolveRelocations() {
+
+    for (auto &pending : _pendingRelocations) {
+
+        uint32_t value = pending.value;
+        bool resolved = false;
+
+        // Bindings first: they are the HAL-visible slots the runtime remaps
+        // per submission, so they win over any overlapping range.
+        for (auto [index, addr, size] : _bindingRanges) {
+            if (value >= addr && value < addr + size) {
+                _relocations.push_back(iree_hal_torq_Relocation_create(
+                    _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
+                    iree_hal_torq_RelocTarget_Binding, index, value - addr
+                ));
+                resolved = true;
+                break;
+            }
+        }
+        if (resolved) {
+            continue;
+        }
+
+        for (auto [index, range] : llvm::enumerate(_segmentRanges)) {
+            auto [addr, size] = range;
+            if (value >= addr && value < addr + size) {
+                _relocations.push_back(iree_hal_torq_Relocation_create(
+                    _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
+                    iree_hal_torq_RelocTarget_Section, index, value - addr
+                ));
+                resolved = true;
+                break;
+            }
+        }
+        if (resolved) {
+            continue;
+        }
+
+        for (auto [id, addr, size] : _allocRanges) {
+            if (value >= addr && value < addr + size) {
+                _relocations.push_back(iree_hal_torq_Relocation_create(
+                    _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
+                    iree_hal_torq_RelocTarget_Alloc, id, value - addr
+                ));
+                resolved = true;
+                break;
+            }
+        }
+        if (!resolved) {
+            llvm::errs() << "unresolved relocation: section " << pending.sectionIndex
+                         << " offset 0x" << llvm::utohexstr(pending.byteOffset) << " value 0x"
+                         << llvm::utohexstr(value) << "\n";
+            return failure();
+        }
+    }
+
+    return success();
+}
+
 LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
 
     LLVM_DEBUG({ llvm::dbgs() << "---- serializing programs\n"; });
@@ -1150,6 +1349,31 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
     for (auto op : funcOp.getFunctionBody().getOps<torq_hl::CreateInvocationOp>()) {
         if (failed(serializeInvocation(op))) {
             return failure();
+        }
+    }
+
+    // Collect the executable-global descriptor-region LRAM
+    // addresses (every program's entry plus every block-link target) before
+    // descriptors are serialized — one program's loader DMA can reference
+    // another program's entry slot.
+    if (clEmitRelocations) {
+        for (auto op : funcOp.getFunctionBody().getOps<torq_hl::DescriptorOp>()) {
+            if (op.getInvocation().getType().getExecutor() != torq_hl::Executor::NSS) {
+                continue;
+            }
+            _lramDescriptorAddrs.insert(
+                static_cast<uint32_t>(op.getExecutorCodeAddress()) & 0x00FFFFFF
+            );
+            auto attr = op->getAttrOfType<ArrayAttr>("torq_addr_words");
+            if (!attr) {
+                continue;
+            }
+            for (Attribute a : attr) {
+                auto word = dyn_cast<torq_hl::AddrWordAttr>(a);
+                if (word && word.getTag() == TORQ_AW_LINK_LADDR) {
+                    _lramDescriptorAddrs.insert(word.getValue() & 0x00FFFFFF);
+                }
+            }
         }
     }
 
@@ -1178,13 +1402,36 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
     funcOp.walk([&](syna::torq_hl::MapBindingOp mapBindingOp) {
         auto sizeBytes = getEncodedTotalSizeBytes(mapBindingOp.getResult().getType());
 
+        auto xramAddress = getXramAddress(mapBindingOp.getOperation()).value();
+        _bindingRanges.emplace_back(bindingRefs.size(), xramAddress, sizeBytes);
+
         bindingRefs.push_back(iree_hal_torq_Binding_create(
-            _builder, mapBindingOp.getBindingIndex().getZExtValue(),
-            getXramAddress(mapBindingOp.getOperation()).value(),
+            _builder, mapBindingOp.getBindingIndex().getZExtValue(), xramAddress,
             mapBindingOp.getOffset().getZExtValue(), sizeBytes, mapBindingOp.getIsReadOnly(),
             mapBindingOp.getIsWriteOnly()
         ));
     });
+
+    // Scratch allocation ranges, for relocation target resolution
+    if (clEmitRelocations) {
+        funcOp.walk([&](memref::AllocOp allocOp) {
+            auto maybeAddress = _addressResolver.getAddress(allocOp.getResult());
+            if (!maybeAddress) {
+                return;
+            }
+            auto bufferIds = allocOp->getAttrOfType<DenseI64ArrayAttr>("torq-buffer-ids");
+            if (!bufferIds || bufferIds.empty()) {
+                return;
+            }
+            _allocRanges.emplace_back(
+                bufferIds[0], maybeAddress.value(),
+                getEncodedTotalSizeBytes(allocOp.getResult().getType())
+            );
+        });
+        if (failed(resolveRelocations())) {
+            return failure();
+        }
+    }
 
     // creates the top-level object
     auto codeRef =
@@ -1203,29 +1450,6 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         bufferDebugInfo = iree_hal_torq_BufferDebugInfo_vec_create(_builder, nullptr, 0);
     }
 
-    // find the xram used by this program
-    int xramMin = std::numeric_limits<int>::max();
-    int xramMax = 0;
-
-    for (auto &op : funcOp.getFunctionBody().getOps()) {
-        for (auto result : op.getResults()) {
-            if (auto buffer = dyn_cast<TypedValue<MemRefType>>(result)) {
-                auto maybeAddress = getXramAddress(buffer);
-                if (maybeAddress) {
-                    xramMin = std::min(xramMin, (int)maybeAddress.value());
-                    xramMax = std::max(
-                        xramMax,
-                        (int)maybeAddress.value() + (int)getEncodedTotalSizeBytes(buffer.getType())
-                    );
-                }
-            }
-        }
-    }
-
-    if (xramMin == std::numeric_limits<int>::max()) {
-        xramMin = 0; // no XRAM used, set to 0
-    }
-
     auto maybeHostCode = serializeHostCode(funcOp);
 
     if (failed(maybeHostCode)) {
@@ -1237,11 +1461,20 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
 
     // mark the file to ensure that models are not the same as v1.5 models even if
     // that runtime doesn't check the version number
-    int32_t runtimeVersion = 2;
+    // version 3: carries relocation records (poisoned placeholders)
+    int32_t runtimeVersion = clEmitRelocations ? 3 : 2;
+
+    flatbuffers_vec_ref_t relocationsRef =
+        iree_hal_torq_Relocation_vec_create(_builder, nullptr, 0);
+    if (clEmitRelocations && !_relocations.empty()) {
+        relocationsRef = flatcc_builder_create_offset_vector_direct(
+            _builder, _relocations.data(), _relocations.size()
+        );
+    }
 
     iree_hal_torq_ExecutableDef_create_as_root(
         _builder, executableName, codeRef, bindingRef, *maybeRuntimeProgram, bufferDebugInfo,
-        *maybeHostCode, runtimeVersion, hwId, lramSize
+        *maybeHostCode, runtimeVersion, hwId, lramSize, relocationsRef
     );
 
     return success();

@@ -3,6 +3,7 @@
 #include "TorqHw.h"
 #include "TestVectorWriter.h"
 #include "TorqIO.h"
+#include "TorqMemoryMap.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +45,11 @@ public:
 
 private:
 
-  std::unique_ptr<TorqHw> torq_;
+  // Raw pointer used by all execution paths. Owned by torqOwned_ on the
+  // legacy (per-executable) path, borrowed from the device memory map on the
+  // shared-address-space path.
+  TorqHw* torq_{nullptr};
+  std::unique_ptr<TorqHw> torqOwned_;
   std::unique_ptr<TestVectorWriter> testVectorWriter_{nullptr};
   iree_hal_torq_native_executable_t* nativeExecutable_;   
   bool pendingHostCopies_{false}; // true if there are host copies pending and therefore bindings are not up to date yet
@@ -56,6 +61,20 @@ private:
   // false for executables that only move data through XRAM and host programs;
   // those never need the NPU network started for a dispatch
   bool needsNpuNetwork_{true};
+
+  // Shared address-space state: when memoryMap_ is set, this executable's
+  // section buffers were mapped into the device address space and fully
+  // patched at load (mapSectionsIntoAddressSpace); dispatch does no setup.
+  TorqMemoryMap* memoryMap_{nullptr};
+
+  // Window reserved from the memory map at load and handed back at
+  // destruction (reservedWindowSize_ == 0 means nothing was reserved).
+  uint32_t reservedWindowBase_{0};
+  uint64_t reservedWindowSize_{0};
+
+  // Buffers this executable mapped into the device address space at load
+  // (unmapped at destruction).
+  std::vector<std::pair<uint32_t, TorqDeviceBuffer>> mappedBuffers_;
 
   // Host entry points already resolved out of hostCodeLibHandle_, by name.
   // Only touched from executeDispatch(), which holds mutex_.
@@ -72,6 +91,56 @@ private:
   // this mutex is used to ensure we only run one dispatch at a time, this is important
   // because there is one XRAM per executable so we can only load one state at a time
   io::TorqMutex mutex_;
+
+  // Relocation support (vmfb runtime_version >= 3). The compiler
+  // emits poisoned placeholders plus a relocation table; at load time each
+  // covered word is patched to the final target address. With
+  // --torq_rebase=<bytes> every address is uniformly translated by a
+  // page-aligned delta.
+  //
+  // Per section index, the relocation records touching it. The pointers
+  // address the executable's flatbuffer directly (flatcc table access is a
+  // scalar read at a vtable offset); the program buffer is owned by the
+  // native executable, which owns this object.
+  std::vector<std::vector<ns(Relocation_table_t)>> relocationsBySection_;
+  bool requiresRelocation_{false};
+  uint32_t rebaseDelta_{0};
+
+  // parse and index the relocation table; rejects malformed version-3 executables
+  iree_status_t parseRelocations();
+
+  // apply a segment's relocations to a private copy of its data
+  iree_status_t applyRelocations(uint32_t sectionIndex, std::vector<uint8_t>& data);
+
+  // uniform translation applied at every flatbuffer XRAM address read
+  uint32_t rebaseXram(uint32_t address) const { return address + rebaseDelta_; }
+
+  // Record/replay: the action list is walked once and
+  // pre-resolved into replay entries; a dispatch then replays the flat list
+  // instead of re-reading the flatbuffer. Per-inference variance enters only
+  // through binding contents and push constants (read from the dispatch state
+  // at replay time). Version 3 executables always replay; version 2 keeps the
+  // legacy walk, as do the debug modes (test vectors, step-by-step,
+  // clear-memory).
+  struct ReplayEntry {
+    enum class Kind { NssStart, NssWait, HostCopy, HostStart, HostWait, Noop };
+    Kind kind;
+    int actionIndex{0};  // flatbuffer action index, for eventLog/dump parity
+    ns(HostAction_table_t) action{nullptr};  // kept for params access
+
+    // NssStart
+    uint32_t lramEntry{0};
+
+    // HostStart (symbol resolved at record time; args rebased)
+    void* hostFn{nullptr};
+  };
+  std::vector<ReplayEntry> replayList_;
+  bool replayListBuilt_{false};
+
+  iree_status_t buildReplayList();
+  bool replayUsable() const;
+  iree_status_t replayActions(TorqDispatchEventLog* eventLog, const iree_hal_executable_dispatch_state_v0_t* state);
+
 
   struct PersistentInputCopy {
     bool valid{false};
@@ -103,6 +172,10 @@ private:
 
   iree_status_t loadNpuCode();
   iree_status_t loadHostCode();
+
+  // Shared address-space path: map this executable's section buffers into the
+  // device address space and patch every relocated word, at load time.
+  iree_status_t mapSectionsIntoAddressSpace();
 
   iree_status_t processStartHostAction(ns(HostAction_table_t) action, ns(StartHostParams_table_t) params);
 

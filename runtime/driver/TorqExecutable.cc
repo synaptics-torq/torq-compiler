@@ -22,6 +22,7 @@ using synaptics::dump::FLAG_torq_dump_bus_logs;
 using synaptics::io::FLAG_torq_explicit_dmabuf_sync;
 using synaptics::io::FLAG_torq_enable_css_logs;
 using synaptics::io::FLAG_torq_skip_hardware_compatibility_check;
+using synaptics::io::FLAG_torq_rebase;
 
 
 namespace synaptics {
@@ -306,7 +307,7 @@ static void markSyncedDeviceBufferFd(
 static iree_status_t cleanupZeroCopyBindings(
     TorqHw* torq, ns(ExecutableDef_table_t) executableDef,
     iree_hal_executable_dispatch_state_v0_t* state,
-    std::vector<uint8_t>& zeroCopyAttached) {
+    std::vector<uint8_t>& zeroCopyAttached, uint32_t rebaseDelta) {
   auto* torqState = iree_hal_torq_dispatch_state_cast(state);
   if (!iree_hal_torq_ExecutableDef_bindings_is_present(executableDef)) {
     return iree_ok_status();
@@ -330,7 +331,7 @@ static iree_status_t cleanupZeroCopyBindings(
       continue;
     }
 
-    auto bindingAddress = ns(Binding_address(binding));
+    auto bindingAddress = ns(Binding_address(binding)) + rebaseDelta;
     auto bindingSize = ns(Binding_size(binding));
     if (!torq->detachBinding(*deviceBuffer, bindingAddress, effectiveOffset, bindingSize)) {
       return iree_make_status(
@@ -576,7 +577,7 @@ iree_status_t TorqExecutable::syncBinding(int binding_id, iree_hal_torq_Binding_
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "binding size %d with offset %d out of range [0, %zu)", bindingSize, bindingOffset, torqState->binding_range_storage[bindingId]);
     }
 
-    auto bindingAddress = ns(Binding_address(binding));
+    auto bindingAddress = rebaseXram(ns(Binding_address(binding)));
 
     if (!torqState->binding_ptr_storage[bindingId]) {
       return iree_make_status(IREE_STATUS_FAILED_PRECONDITION, "binding %d has no mapped host pointer", bindingId);
@@ -714,8 +715,41 @@ iree_status_t TorqExecutable::initialize() {
   
   auto runtimeVersion = ns(ExecutableDef_runtime_version_get(executableDef));
 
-  if (runtimeVersion > 2) {
-    return iree_make_status(IREE_STATUS_UNAVAILABLE, "executable runtime version %d does not match expected version %d", runtimeVersion, 2);
+  // version 3 executables carry poisoned placeholders and must be patched
+  // through the relocation table; version 2 executables have baked addresses
+  if (runtimeVersion == 3 && !ns(ExecutableDef_relocations_is_present(executableDef))) {
+    return iree_make_status(IREE_STATUS_DATA_LOSS, "executable version 3 without a relocation table");
+  }
+
+  if (runtimeVersion > 3) {
+    return iree_make_status(IREE_STATUS_UNAVAILABLE, "executable runtime version %d does not match expected version %d", runtimeVersion, 3);
+  }
+
+  // --torq_rebase (testing aid): uniformly translate every XRAM address by a
+  // page-aligned delta; only meaningful on relocation-enabled executables.
+  // The memory map's first executable and the legacy path otherwise run at
+  // identity placement, where a consumer reading a baked address instead of
+  // the patched one would go unnoticed; forcing a shift makes any bypass of
+  // the relocation path fail loudly.
+  if (FLAG_torq_rebase != 0) {
+    if (runtimeVersion < 3) {
+      return iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "--torq_rebase requires a relocation-enabled vmfb (compile with --torq-emit-relocations)"
+      );
+    }
+    if (FLAG_torq_rebase & 0xFFF) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT, "--torq_rebase must be 4096-byte aligned"
+      );
+    }
+    rebaseDelta_ = FLAG_torq_rebase;
+  }
+
+  ret = parseRelocations();
+
+  if (!iree_status_is_ok(ret)) {
+    return ret;
   }
 
   if (TorqEventLog::isProfilingEnabled()) {
@@ -747,8 +781,16 @@ iree_status_t TorqExecutable::initialize() {
 
   TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_COMPUTE_XRAM_FOOTPRINT);
 
+  // Shared-address-space path: one address space per device. The window
+  // reservation must cover binding slots as IOVA ranges even when their
+  // storage is attached, hence attaches_bindings = false here. Relocating an
+  // executable's sections within the address space requires the relocation
+  // table, so the shared path needs a version 3 executable; version 2 keeps
+  // the per-executable address space.
+  const bool useAddressSpace = runtimeVersion >= 3;
+
   ret = compute_xram_footprint(
-    executableDef, attaches_bindings, &xram_base, &xram_size);
+    executableDef, useAddressSpace ? false : attaches_bindings, &xram_base, &xram_size);
 
   TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::INIT_COMPUTE_XRAM_FOOTPRINT);
 
@@ -765,16 +807,59 @@ iree_status_t TorqExecutable::initialize() {
     return iree_ok_status();
   }
 
-  torq_ = newTorqHw(FLAG_torq_hw_type, xram_base, xram_size);
+  if (useAddressSpace) {
+    // Shared per-device address space: reserve this executable's window and
+    // do all hardware setup now -- each executable's sections are copied and
+    // patched into their own buffers at load, so the first dispatch does no
+    // extra work.
+    memoryMap_ = iree_hal_torq_device_memory_map(nativeExecutable_->device);
+    uint32_t placementDelta = 0;
+    ret = memoryMap_->reserve(xram_base, xram_size, &placementDelta);
+    if (!iree_status_is_ok(ret)) {
+      return ret;
+    }
+    torq_ = memoryMap_->hw();
+    rebaseDelta_ = placementDelta;
+    reservedWindowBase_ = xram_base + placementDelta;
+    reservedWindowSize_ = xram_size;
+
+    auto hwId = ns(ExecutableDef_hw_id_get(executableDef));
+    if (!FLAG_torq_skip_hardware_compatibility_check) {
+        if (!torq_->isHwCompatible(hwId)) {
+            return iree_make_status(IREE_STATUS_UNAVAILABLE, "incompatible hardware, executable requires hw id %d", hwId);
+        }
+    }
+
+    if (FLAG_torq_enable_css_logs) {
+      torq_->setCssDebugBufferCallback([](const char *logMessage, int logMessageSize, void *userData) {
+        fwrite(logMessage, 1, logMessageSize, stdout);
+      }, nullptr);
+    }
+
+    ret = mapSectionsIntoAddressSpace();
+    if (!iree_status_is_ok(ret)) {
+      return ret;
+    }
+
+    testVectorWriter_ = dump::createTestVectorWriter(executableName());
+
+    TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_LOAD_HOST_CODE);
+    ret = loadHostCode();
+    TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::INIT_LOAD_HOST_CODE);
+
+    eventLog.reset();
+    return ret;
+  }
+
+  // the rebase shift moves the whole window: add it to the base once
+  // (footprint addresses stay compiler-baked; the delta is uniform)
+  torqOwned_ = newTorqHw(FLAG_torq_hw_type, xram_base + rebaseDelta_, xram_size);
+  torq_ = torqOwned_.get();
 
   if (FLAG_torq_enable_css_logs) {
     torq_->setCssDebugBufferCallback([](const char *logMessage, int logMessageSize, void *userData) {
       fwrite(logMessage, 1, logMessageSize, stdout);
     }, nullptr);
-  }
-
-  if (!torq_.get()) {
-      return iree_make_status(IREE_STATUS_INTERNAL, "failed to instantiate TorqHw");
   }
 
   auto hwId = ns(ExecutableDef_hw_id_get(executableDef));
@@ -892,7 +977,7 @@ iree_status_t TorqExecutable::writeInputs(
             ? getZeroCopyDeviceBuffer(torqState, binding, &effectiveOffset)
             : nullptr;
     if (hasHardware() && deviceBuffer) {
-      auto bindingAddress = ns(Binding_address(binding));
+      auto bindingAddress = rebaseXram(ns(Binding_address(binding)));
       auto bindingSize = ns(Binding_size(binding));
       iree_status_t cacheStatus = iree_ok_status();
       const bool syncAlreadyDone =
@@ -923,7 +1008,7 @@ iree_status_t TorqExecutable::writeInputs(
     if (immutableInput && i < persistentInputCopies_.size()) {
       auto* buffer = getBindingBuffer(torqState, binding);
       auto effectiveOffset = getBindingEffectiveOffset(torqState, binding);
-      auto bindingAddress = ns(Binding_address(binding));
+      auto bindingAddress = rebaseXram(ns(Binding_address(binding)));
       auto bindingSize = ns(Binding_size(binding));
       auto bindingRange = torqState->binding_range_storage[binding_id];
       const auto& cachedCopy = persistentInputCopies_[i];
@@ -956,7 +1041,7 @@ iree_status_t TorqExecutable::writeInputs(
       cachedCopy.valid = true;
       cachedCopy.effectiveOffset = getBindingEffectiveOffset(torqState, binding);
       cachedCopy.bindingRange = torqState->binding_range_storage[binding_id];
-      cachedCopy.xramAddress = ns(Binding_address(binding));
+      cachedCopy.xramAddress = rebaseXram(ns(Binding_address(binding)));
       cachedCopy.bindingSize = ns(Binding_size(binding));
       addPersistentInputCopyToXramIndex(i);
     }
@@ -995,7 +1080,7 @@ iree_status_t TorqExecutable::readOutputs(
         getZeroCopyDeviceBuffer(torqState, binding, &effectiveOffset);
     if (deviceBuffer && !ns(Binding_is_read_only(binding)) &&
         i < zeroCopyAttached.size() && zeroCopyAttached[i]) {
-      auto bindingAddress = ns(Binding_address(binding));
+      auto bindingAddress = rebaseXram(ns(Binding_address(binding)));
       auto bindingSize = ns(Binding_size(binding));
       if (!torq_->detachBinding(*deviceBuffer, bindingAddress, effectiveOffset, bindingSize)) {
         return iree_make_status(IREE_STATUS_INTERNAL, "failed to detach zero-copy binding %d", binding_id);
@@ -1038,6 +1123,14 @@ std::string TorqExecutable::executableName() {
 // runs all the host actions in the executable, one after the other
 iree_status_t TorqExecutable::executeActions(TorqDispatchEventLog* eventLog, const iree_hal_executable_dispatch_state_v0_t* state) {
 
+  // Record the action list once, replay it per dispatch
+  if (replayUsable()) {
+    if (!replayListBuilt_) {
+      IREE_RETURN_IF_ERROR(buildReplayList());
+    }
+    return replayActions(eventLog, state);
+  }
+
   actionIndex_ = 0;
   nextJobId_ = 0;
   
@@ -1068,11 +1161,124 @@ iree_status_t TorqExecutable::executeActions(TorqDispatchEventLog* eventLog, con
     
     LOGD << "Completed action " << actionIndex_;
 
-    dump::dumpBuffers(torq_.get(), actionIndex_, nativeExecutable_);
+    dump::dumpBuffers(torq_, actionIndex_, nativeExecutable_);
 
     actionIndex_++;
   }
 
+  return iree_ok_status();
+
+}
+
+// Record the action list once into pre-resolved replay entries.
+// Only record-time-stable facts are folded into the entry (NSS entry point,
+// host function symbol); everything else is read from the kept flatbuffer
+// handle at replay so the execution bodies cannot diverge from the walk.
+iree_status_t TorqExecutable::buildReplayList() {
+
+  auto actions = ns(ExecutableDef_actions_get(executableDef()));
+  size_t actionsCount = ns(HostAction_vec_len(actions));
+
+  replayList_.clear();
+  replayList_.reserve(actionsCount);
+
+  for (size_t i = 0; i < actionsCount; i++) {
+    auto action = ns(HostAction_vec_at(actions, i));
+    auto paramsType = ns(HostAction_params_type(action));
+
+    ReplayEntry entry{};
+    entry.actionIndex = i;
+    entry.action = action;
+
+    switch (paramsType) {
+      case ns(HostActionParams_StartNSSParams):
+        entry.kind = ReplayEntry::Kind::NssStart;
+        // LRAM entry points are compiler-assigned and not translated with
+        // the XRAM window
+        entry.lramEntry = ns(StartNSSParams_start_address((ns(StartNSSParams_table_t))ns(HostAction_params_get(action))));
+        break;
+      case ns(HostActionParams_WaitNSSParams):
+        entry.kind = ReplayEntry::Kind::NssWait;
+        break;
+      case ns(HostActionParams_HostCopyParams):
+        entry.kind = ReplayEntry::Kind::HostCopy;
+        break;
+      case ns(HostActionParams_StartHostParams): {
+        entry.kind = ReplayEntry::Kind::HostStart;
+        auto params = (ns(StartHostParams_table_t))ns(HostAction_params_get(action));
+        const char* functionName = ns(StartHostParams_function_name(params));
+        auto [cached, inserted] = hostFunctions_.try_emplace(functionName, nullptr);
+        if (inserted) {
+          cached->second = io::resolveSymbol(hostCodeLibHandle_, functionName);
+        }
+        if (!cached->second) {
+          return iree_make_status(
+              IREE_STATUS_INTERNAL, "Failed to find host function %s", functionName
+          );
+        }
+        entry.hostFn = cached->second;
+        break;
+      }
+      case ns(HostActionParams_WaitHostParams):
+        entry.kind = ReplayEntry::Kind::HostWait;
+        break;
+      default:
+        // Alloc/Dealloc describe fixed slots: no work at replay time
+        entry.kind = ReplayEntry::Kind::Noop;
+        break;
+    }
+
+    replayList_.push_back(entry);
+  }
+
+  replayListBuilt_ = true;
+  return iree_ok_status();
+}
+
+bool TorqExecutable::replayUsable() const {
+  // Debug flows observe the walk per action; keep them on the legacy path.
+  if (testVectorWriter_ || FLAG_torq_step_by_step || FLAG_torq_fill_memory[0] != '\0') {
+    return false;
+  }
+  // Replay is part of the version-3 contract: v3 executables always replay;
+  // version 2 executables keep the exact legacy per-dispatch walk, so
+  // already-compiled models never change behavior.
+  return requiresRelocation_;
+}
+
+iree_status_t TorqExecutable::replayActions(TorqDispatchEventLog* eventLog, const iree_hal_executable_dispatch_state_v0_t* state) {
+
+  actionIndex_ = 0;
+  nextJobId_ = 0;
+
+  for (const ReplayEntry& entry : replayList_) {
+
+    actionIndex_ = entry.actionIndex;
+
+    auto eventType = toEventType(ns(HostAction_params_type(entry.action)));
+    if (eventLog) {
+      eventLog->addEvent(eventType, Event::BEGIN, actionIndex_);
+    }
+
+    // Alloc/Dealloc are no-ops at replay; everything else runs through the
+    // same processAction body as the walk, so behaviour cannot diverge.
+    iree_status_t status = iree_ok_status();
+    if (entry.kind != ReplayEntry::Kind::Noop) {
+      status = processAction(entry.action, state);
+    }
+
+    if (eventLog) {
+      eventLog->addEvent(eventType, Event::END, actionIndex_);
+    }
+
+    if (!iree_status_is_ok(status)) {
+      return status;
+    }
+
+    dump::dumpBuffers(torq_, actionIndex_, nativeExecutable_);
+  }
+
+  actionIndex_ = replayList_.size();
   return iree_ok_status();
 
 }
@@ -1109,26 +1315,184 @@ void TorqExecutable::writeInitialStateToTestVector() {
 
     uint32_t xram_code_address = iree_hal_torq_Segment_xram_address_get(segment);
 
-    testVectorWriter_->loadXram(0, xram_code_address, code, code_len, 4, "hex", "segment_" + std::to_string(i) + ".txt");
+    // relocation-covered segments must be dumped patched (like loadNpuCode
+    // writes them), at their final (possibly rebased) address — the raw
+    // vmfb bytes hold poison placeholders
+    if (!relocationsBySection_.empty() && !relocationsBySection_[i].empty()) {
+      std::vector<uint8_t> patched(code, code + code_len);
+      if (!iree_status_is_ok(applyRelocations(i, patched))) {
+        LOGD << "Failed to apply relocations for segment " << i << " in test vector dump";
+        continue;
+      }
+      testVectorWriter_->loadXram(0, rebaseXram(xram_code_address), patched.data(), code_len, 4, "hex", "segment_" + std::to_string(i) + ".txt");
+      continue;
+    }
+
+    testVectorWriter_->loadXram(0, rebaseXram(xram_code_address), code, code_len, 4, "hex", "segment_" + std::to_string(i) + ".txt");
   }
 
-  // For the moment we don't expect to have 1:1 corresponence between bus dumps from this excution and test vector
-  // execution because we don't initialize the memory to the same state, even with the code below we can't initialize
-  // DTCM/ITCM so there may be always some differences. We will focus on ensuring outputs (described in by save operations
-  // in the test vector) match
+  // For the moment we don't expect to have 1:1 correspondence between bus dumps from this execution and test vector
+  // execution because we don't initialize the memory to the same state, and even a full XRAM/LRAM dump would not
+  // help since we can't initialize DTCM/ITCM. We focus on ensuring outputs (described by the save operations in
+  // the test vector) match.
 
-  /*
-  // write out the full XRAM data to ensure it is initialized in the same during tests (important for out of bound reads)
-  std::vector<uint8_t> xram_data(torq_->xramSize(), 0);
-  torq_->readXram(torq_->xramBase(), torq_->xramSize(), xram_data.data());
-  testVectorWriter_->loadXram(0, torq_->xramBase(), xram_data.data(), xram_data.size(), 4, "hex", "initial_xram.txt");
+}
 
-  // write out the full LRAM data to ensure it is initialized in the same during tests (important for out of bound reads)
-  std::vector<uint8_t> lram_data(torq_->lramSize(), 0);
-  torq_->readLram(0, lram_data.size(), lram_data.data());
-  testVectorWriter_->loadLram(0, 0, lram_data.data(), lram_data.size(), 4, "hex", "initial_lram.txt");
-  */
 
+// Maps this executable's sections into the shared device address space at
+// load time: one buffer per contiguous run of same-class ranges (read-only
+// sections separately so they can stay pristine and be shared later),
+// scratch and relocatable sections together. Every word the relocation
+// table covers is patched here; at dispatch time only binding contents move.
+iree_status_t TorqExecutable::mapSectionsIntoAddressSpace() {
+
+  auto executableDef = this->executableDef();
+  iree_hal_torq_Segment_vec_t segments = iree_hal_torq_ExecutableDef_code_get(executableDef);
+  size_t segmentsCount = iree_hal_torq_Segment_vec_len(segments);
+
+  // The footprint computation adds 640 bytes of read-ahead per segment; the
+  // mapped ranges must cover it too.
+  constexpr uint32_t kReadAhead = 640;
+
+  struct Box {
+    uint64_t lo = UINT64_MAX;
+    uint64_t hi = 0;
+    bool empty() const { return lo >= hi; }
+    void extend(uint64_t a, uint64_t b) {
+      lo = std::min(lo, a);
+      hi = std::max(hi, b);
+    }
+  };
+  Box readOnlyBox, mutableBox;
+
+  for (size_t i = 0; i < segmentsCount; i++) {
+    iree_hal_torq_Segment_table_t segment = iree_hal_torq_Segment_vec_at(segments, i);
+    uint32_t addr = iree_hal_torq_Segment_xram_address_get(segment);
+    if (addr == 1) {  // sentinel used for host-only segments
+      continue;
+    }
+    uint64_t end = (uint64_t)addr + iree_hal_torq_Segment_size_get(segment) + kReadAhead;
+    if (iree_hal_torq_Segment_kind_get(segment) == iree_hal_torq_SectionKind_ReadOnly) {
+      readOnlyBox.extend(addr, end);
+    } else {
+      mutableBox.extend(addr, end);
+    }
+  }
+
+  // scratch allocations are mutable ranges looked up from the action list
+  iree_hal_torq_HostAction_vec_t actions = iree_hal_torq_ExecutableDef_actions_get(executableDef);
+  size_t actionsCount = iree_hal_torq_HostAction_vec_len(actions);
+  for (size_t a = 0; a < actionsCount; a++) {
+    iree_hal_torq_HostAction_table_t action = iree_hal_torq_HostAction_vec_at(actions, a);
+    if (iree_hal_torq_HostAction_params_type(action) != iree_hal_torq_HostActionParams_AllocParams) {
+      continue;
+    }
+    auto params = (iree_hal_torq_AllocParams_table_t)iree_hal_torq_HostAction_params_get(action);
+    uint64_t addr = iree_hal_torq_AllocParams_address_get(params);
+    mutableBox.extend(addr, addr + iree_hal_torq_AllocParams_size_get(params));
+  }
+
+  // Page-align the boxes before the overlap check: alignment can pull a
+  // box's low edge onto its neighbour's page, and mapping that page twice
+  // makes the second buffer's attach collide with the first buffer's kernel
+  // mapping.
+  const uint64_t pageMask = ~uint64_t(0xFFF);
+  auto alignToPages = [&](Box& box) {
+    if (!box.empty()) {
+      box.lo &= pageMask;
+      box.hi = (box.hi + 0xFFF) & pageMask;
+    }
+  };
+  alignToPages(readOnlyBox);
+  alignToPages(mutableBox);
+
+  // If the two bounding boxes overlap (interleaved layout), fall back to one
+  // merged buffer rather than mapping twice over the same pages.
+  if (!readOnlyBox.empty() && !mutableBox.empty() && readOnlyBox.lo < mutableBox.hi &&
+      mutableBox.lo < readOnlyBox.hi) {
+    mutableBox.extend(readOnlyBox.lo, readOnlyBox.hi);
+    readOnlyBox = Box{};
+  }
+
+  auto mapBox = [&](Box& box) -> iree_status_t {
+    if (box.empty()) {
+      return iree_ok_status();
+    }
+    uint64_t lo = box.lo & pageMask;
+    uint64_t hi = (box.hi + 0xFFF) & pageMask;
+    uint32_t finalAddr = (uint32_t)(lo + rebaseDelta_);
+    auto buffer = torq_->mapDeviceBufferAt(finalAddr, hi - lo);
+    if (!buffer) {
+      return iree_make_status(
+          IREE_STATUS_RESOURCE_EXHAUSTED, "failed to map %llu bytes at 0x%x",
+          (unsigned long long)(hi - lo), finalAddr
+      );
+    }
+    mappedBuffers_.push_back({finalAddr, *buffer});
+    int fill;
+    IREE_RETURN_IF_ERROR(getMemoryFill(&fill));
+    if (fill >= 0) {
+      if (!torq_->writeXram(
+              finalAddr, hi - lo, std::vector<uint8_t>(hi - lo, static_cast<uint8_t>(fill)).data()
+          )) {
+        return iree_make_status(IREE_STATUS_INTERNAL, "failed to write to xram");
+      }
+    }
+    return iree_ok_status();
+  };
+
+  IREE_RETURN_IF_ERROR(mapBox(readOnlyBox));
+  IREE_RETURN_IF_ERROR(mapBox(mutableBox));
+
+  // When bindings reach XRAM by copy (simulator, or non-dmabuf device
+  // memory), their slots need backing pages; in dmabuf mode they attach per
+  // dispatch and need only the IOVA reservation the claim already made.
+  if (!attachesBindings_ &&
+      iree_hal_torq_ExecutableDef_bindings_is_present(executableDef)) {
+    iree_hal_torq_Binding_vec_t bindings = iree_hal_torq_ExecutableDef_bindings_get(executableDef);
+    size_t bindingsCount = iree_hal_torq_Binding_vec_len(bindings);
+    Box bindingBox;
+    for (size_t b = 0; b < bindingsCount; b++) {
+      iree_hal_torq_Binding_table_t binding = iree_hal_torq_Binding_vec_at(bindings, b);
+      uint32_t addr = iree_hal_torq_Binding_address_get(binding);
+      bindingBox.extend(addr, (uint64_t)addr + iree_hal_torq_Binding_size_get(binding));
+    }
+    IREE_RETURN_IF_ERROR(mapBox(bindingBox));
+  }
+
+  // Copy section contents into the mapped buffers, patching the words the
+  // relocation table covers.
+  for (size_t i = 0; i < segmentsCount; i++) {
+    iree_hal_torq_Segment_table_t segment = iree_hal_torq_Segment_vec_at(segments, i);
+    if (!iree_hal_torq_Segment_data_is_present(segment)) {
+      continue;
+    }
+    flatbuffers_uint8_vec_t data = iree_hal_torq_Segment_data_get(segment);
+    size_t dataLen = flatbuffers_uint8_vec_len(data);
+    if (dataLen != iree_hal_torq_Segment_size_get(segment)) {
+      return iree_make_status(IREE_STATUS_INTERNAL, "invalid buffer size");
+    }
+    uint32_t addr = iree_hal_torq_Segment_xram_address_get(segment);
+    if (addr == 1) {
+      continue;
+    }
+    uint32_t finalAddr = addr + rebaseDelta_;
+    if (!relocationsBySection_.empty() && !relocationsBySection_[i].empty()) {
+      std::vector<uint8_t> patched(data, data + dataLen);
+      IREE_RETURN_IF_ERROR(applyRelocations(i, patched));
+      LOGD << "Loading relocated model segment at XRAM address " << finalAddr << ", len " << dataLen;
+      if (!torq_->writeXram(finalAddr, dataLen, patched.data())) {
+        return iree_make_status(IREE_STATUS_INTERNAL, "failed to writeXram()");
+      }
+      continue;
+    }
+    LOGD << "Loading model segment at XRAM address " << finalAddr << ", len " << dataLen;
+    if (!torq_->writeXram(finalAddr, dataLen, data)) {
+      return iree_make_status(IREE_STATUS_INTERNAL, "failed to writeXram()");
+    }
+  }
+
+  return iree_ok_status();
 }
 
 
@@ -1184,7 +1548,7 @@ iree_status_t TorqExecutable::executeDispatch(iree_hal_executable_dispatch_state
 
     if (!iree_status_is_ok(status)) {
       iree_status_t cleanupStatus =
-          cleanupZeroCopyBindings(torq_.get(), executableDef(), state, zeroCopyAttached);
+          cleanupZeroCopyBindings(torq_, executableDef(), state, zeroCopyAttached, rebaseDelta_);
       if (needsNpuNetwork_) {
         torq_->release();
       }
@@ -1203,7 +1567,7 @@ iree_status_t TorqExecutable::executeDispatch(iree_hal_executable_dispatch_state
     }
 
     iree_status_t cleanupStatus =
-        cleanupZeroCopyBindings(torq_.get(), executableDef(), state, zeroCopyAttached);
+        cleanupZeroCopyBindings(torq_, executableDef(), state, zeroCopyAttached, rebaseDelta_);
 
     // release the hardware so that it can be used by another user
     if (needsNpuNetwork_) {
@@ -1243,10 +1607,180 @@ TorqExecutable::~TorqExecutable() {
 
   io::unloadLibrary(hostCodeLibHandle_);
 
-  if (torq_) {
-    torq_->close();
+  // unmap this executable's buffers from the shared address space and hand
+  // the reserved window back; the hardware itself is owned by the memory map
+  // and closed at device teardown
+  if (memoryMap_ && memoryMap_->hw()) {
+    for (auto& [addr, buffer] : mappedBuffers_) {
+      memoryMap_->hw()->unmapDeviceBuffer(addr, buffer);
+    }
+    mappedBuffers_.clear();
+  }
+  if (memoryMap_ && reservedWindowSize_ != 0) {
+    memoryMap_->release(reservedWindowBase_, reservedWindowSize_);
   }
 
+  // the memory map's hardware is owned by it and closed at device teardown;
+  // only the legacy per-executable instance is closed here
+  if (torqOwned_) {
+    torqOwned_->close();
+  }
+
+}
+
+iree_status_t TorqExecutable::parseRelocations() {
+
+  auto executableDef = this->executableDef();
+
+  // relocation mode is a property of the file version: version 3 files carry
+  // the relocation table (possibly empty), version 2 files have baked
+  // addresses
+  requiresRelocation_ =
+      iree_hal_torq_ExecutableDef_runtime_version_get(executableDef) >= 3;
+
+  relocationsBySection_.clear();
+
+  if (!requiresRelocation_) {
+    return iree_ok_status();
+  }
+
+  if (!iree_hal_torq_ExecutableDef_relocations_is_present(executableDef)) {
+    return iree_make_status(
+        IREE_STATUS_DATA_LOSS, "executable requires relocations but has no relocation table"
+    );
+  }
+
+  iree_hal_torq_Relocation_vec_t relocs =
+      iree_hal_torq_ExecutableDef_relocations_get(executableDef);
+  size_t count = iree_hal_torq_Relocation_vec_len(relocs);
+
+  iree_hal_torq_Segment_vec_t segments =
+      iree_hal_torq_ExecutableDef_code_get(executableDef);
+  size_t segmentCount = iree_hal_torq_Segment_vec_len(segments);
+
+  relocationsBySection_.resize(segmentCount);
+
+  for (size_t i = 0; i < count; i++) {
+    iree_hal_torq_Relocation_table_t reloc = iree_hal_torq_Relocation_vec_at(relocs, i);
+
+    uint32_t sectionIndex = iree_hal_torq_Relocation_section_index_get(reloc);
+    if (sectionIndex >= segmentCount) {
+      return iree_make_status(
+          IREE_STATUS_DATA_LOSS, "relocation %d references missing section %d", (int)i,
+          (int)sectionIndex
+      );
+    }
+
+    relocationsBySection_[sectionIndex].push_back(reloc);
+  }
+
+  return iree_ok_status();
+}
+
+iree_status_t TorqExecutable::applyRelocations(uint32_t sectionIndex, std::vector<uint8_t>& data) {
+
+  auto executableDef = this->executableDef();
+
+  iree_hal_torq_Segment_vec_t segments = iree_hal_torq_ExecutableDef_code_get(executableDef);
+  iree_hal_torq_Binding_vec_t bindings = iree_hal_torq_ExecutableDef_bindings_is_present(executableDef)
+                                             ? iree_hal_torq_ExecutableDef_bindings_get(executableDef)
+                                             : nullptr;
+
+  for (ns(Relocation_table_t) reloc : relocationsBySection_[sectionIndex]) {
+
+    const uint32_t byteOffset = ns(Relocation_byte_offset_get(reloc));
+    const uint32_t mask = ns(Relocation_mask_get(reloc));
+    const uint8_t target = ns(Relocation_target_get(reloc));
+    const uint32_t targetIndex = ns(Relocation_target_index_get(reloc));
+    const uint32_t addend = ns(Relocation_addend_get(reloc));
+
+    if (byteOffset + 4 > data.size()) {
+      return iree_make_status(
+          IREE_STATUS_DATA_LOSS, "relocation offset past section %d data", (int)sectionIndex
+      );
+    }
+
+    // the serialized word must still carry its poison placeholder
+    uint32_t word;
+    memcpy(&word, data.data() + byteOffset, 4);
+    uint32_t poisonPattern =
+        target == iree_hal_torq_RelocTarget_LramDescriptor
+            ? (0xDEAD00 | (byteOffset & 0xFF))       // 24-bit LRAM field
+            : (0xDEAD0000 | (byteOffset & 0xFFFF));   // full word
+    uint32_t expectedPoison = (word & ~mask) | (poisonPattern & mask);
+    if (word != expectedPoison) {
+      return iree_make_status(
+          IREE_STATUS_DATA_LOSS,
+          "relocation target word is not poisoned in section %d at offset %d "
+          "(found 0x%08x, expected 0x%08x): vmfb skew",
+          (int)sectionIndex, (int)byteOffset, word, expectedPoison
+      );
+    }
+
+    // identity resolution: the compiler-assigned address, uniformly
+    // translated when --torq_rebase is active
+    uint32_t targetBase = 0;
+
+    switch (target) {
+    case iree_hal_torq_RelocTarget_Section: {
+      if (targetIndex >= iree_hal_torq_Segment_vec_len(segments)) {
+        return iree_make_status(IREE_STATUS_DATA_LOSS, "relocation section target out of range");
+      }
+      targetBase = rebaseXram(iree_hal_torq_Segment_xram_address_get(
+          iree_hal_torq_Segment_vec_at(segments, targetIndex)));
+      break;
+    }
+    case iree_hal_torq_RelocTarget_Binding: {
+      if (!bindings || targetIndex >= iree_hal_torq_Binding_vec_len(bindings)) {
+        return iree_make_status(IREE_STATUS_DATA_LOSS, "relocation binding target out of range");
+      }
+      targetBase = rebaseXram(iree_hal_torq_Binding_address_get(
+          iree_hal_torq_Binding_vec_at(bindings, targetIndex)));
+      break;
+    }
+    case iree_hal_torq_RelocTarget_Alloc: {
+      // allocs are looked up by id in the action list
+      targetBase = 0;
+      bool found = false;
+      iree_hal_torq_HostAction_vec_t actions =
+          iree_hal_torq_ExecutableDef_actions_get(executableDef);
+      size_t actionsCount = iree_hal_torq_HostAction_vec_len(actions);
+      for (size_t a = 0; a < actionsCount && !found; a++) {
+        iree_hal_torq_HostAction_table_t action = iree_hal_torq_HostAction_vec_at(actions, a);
+        if (iree_hal_torq_HostAction_params_type(action) !=
+            iree_hal_torq_HostActionParams_AllocParams) {
+          continue;
+        }
+        auto params = (iree_hal_torq_AllocParams_table_t)iree_hal_torq_HostAction_params_get(action);
+        if (iree_hal_torq_AllocParams_id_get(params) == targetIndex) {
+          targetBase = rebaseXram(iree_hal_torq_AllocParams_address_get(params));
+          found = true;
+        }
+      }
+      if (!found) {
+        return iree_make_status(
+            IREE_STATUS_DATA_LOSS, "relocation alloc target %d not found", (int)targetIndex
+        );
+      }
+      break;
+    }
+    case iree_hal_torq_RelocTarget_LramDescriptor: {
+      // addend carries the baked LRAM address; placement is identity here
+      // (the descriptor region stays where the compiler put it)
+      break;
+    }
+    default:
+      return iree_make_status(
+          IREE_STATUS_DATA_LOSS, "unknown relocation target kind %d", (int)target
+      );
+    }
+
+    uint32_t resolved = targetBase + addend;
+    uint32_t patched = (word & ~mask) | (resolved & mask);
+    memcpy(data.data() + byteOffset, &patched, 4);
+  }
+
+  return iree_ok_status();
 }
 
 iree_status_t TorqExecutable::loadNpuCode() {
@@ -1277,11 +1811,28 @@ iree_status_t TorqExecutable::loadNpuCode() {
     uint32_t xram_code_address = iree_hal_torq_Segment_xram_address_get(segment);
 
     if (xram_code_address != 1 ) {
-    
-      LOGD << "Loading model segment at XRAM address " << xram_code_address << ", len " << code_len;
 
-        invalidatePersistentInputCopiesForXramRange(xram_code_address, code_len);
-        if (!torq_->writeXram(xram_code_address, code_len, code)) {
+      // relocation-covered segments are patched into a private copy before
+      // being written at their (possibly rebased) final address
+      if (!relocationsBySection_.empty() && !relocationsBySection_[i].empty()) {
+        std::vector<uint8_t> patched(code, code + code_len);
+        iree_status_t relocStatus = applyRelocations(i, patched);
+        if (!iree_status_is_ok(relocStatus)) {
+          return relocStatus;
+        }
+        LOGD << "Loading relocated model segment at XRAM address "
+             << rebaseXram(xram_code_address) << ", len " << code_len;
+        invalidatePersistentInputCopiesForXramRange(rebaseXram(xram_code_address), code_len);
+        if (!torq_->writeXram(rebaseXram(xram_code_address), code_len, patched.data())) {
+          return iree_make_status(IREE_STATUS_INTERNAL, "failed to writeXram()");
+        }
+        continue;
+      }
+
+      LOGD << "Loading model segment at XRAM address " << rebaseXram(xram_code_address) << ", len " << code_len;
+
+        invalidatePersistentInputCopiesForXramRange(rebaseXram(xram_code_address), code_len);
+        if (!torq_->writeXram(rebaseXram(xram_code_address), code_len, code)) {
           return iree_make_status(IREE_STATUS_INTERNAL, "failed to writeXram()");
         }
     }
@@ -1531,7 +2082,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
   hostArgumentAddresses_.resize(numArgs);
 
   for (int i = 0; i < numArgs; i++) {
-    auto xramAddress = flatbuffers_uint64_vec_at(args, i);
+    auto xramAddress = rebaseXram(flatbuffers_uint64_vec_at(args, i));
     auto size = flatbuffers_uint64_vec_at(sizes, i);
     auto& staging = hostArgumentBuffers_[i];
     if (staging.size() < size) {
@@ -1560,7 +2111,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           // a strided read only fills the referenced bytes, so the gaps between
           // them must keep looking like the zero-filled buffer they used to be
           memset(xramBuffer, 0, size);
-          stridedXramRead(torq_.get(), xramAddress, xramBuffer,
+          stridedXramRead(torq_, xramAddress, xramBuffer,
                           argStrides, argShape, argNdims[i], elementSize);
         }
       }
@@ -1609,7 +2160,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
   // read back the results to XRAM (strided write when strides differ from dense)
   for (int i = 0; i < numArgs; i++) {
 
-    auto xramAddress = flatbuffers_uint64_vec_at(args, i);
+    auto xramAddress = rebaseXram(flatbuffers_uint64_vec_at(args, i));
     uint8_t* xramBuffer = hostArgumentBuffers_[i].data();
     const uint64_t argumentSize = flatbuffers_uint64_vec_at(sizes, i);
     uint64_t xramWriteSize = argumentSize;
@@ -1628,7 +2179,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
             computeStridedXramSpanBytes(argStrides, argShape, argNdims[i], elementSize);
         invalidatePersistentInputCopiesForXramRange(
             static_cast<uint32_t>(xramAddress), xramWriteSize);
-        stridedXramWrite(torq_.get(), xramAddress, xramBuffer,
+        stridedXramWrite(torq_, xramAddress, xramBuffer,
                          argStrides, argShape, argNdims[i], elementSize);
       }
     }
@@ -1657,7 +2208,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
   }
 
   iree_status_t TorqExecutable::processStartNSSAction(ns(HostAction_table_t) action, ns(StartNSSParams_table_t) params) {
-      
+
       uint32_t code_entry = ns(StartNSSParams_start_address(params));
 
       LOGD << "action: Starting NPU with entry point at " << code_entry;
@@ -1671,7 +2222,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       }
 
       if (FLAG_torq_step_by_step) {
-        return torq_execute_step_by_step(torq_.get(), code_entry, actionIndex_);
+        return torq_execute_step_by_step(torq_, code_entry, actionIndex_);
       }
 
       LOGD << "Starting NSS job " << nextJobId_ << " with code entry " << code_entry;
@@ -1791,6 +2342,12 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
     uint32_t inputAddress = ns(HostCopyParams_input_address(params));
     uint32_t outputAddress = ns(HostCopyParams_output_address(params));
 
+    if (ns(HostCopyParams_input_buffer_type(params)) == ns(BufferType_XRAM)) {
+      inputAddress = rebaseXram(inputAddress);
+    }
+    if (ns(HostCopyParams_output_buffer_type(params)) == ns(BufferType_XRAM)) {
+      outputAddress = rebaseXram(outputAddress);
+    }
     uint32_t dynamicByteOffset = 0;
     IREE_RETURN_IF_ERROR(resolveDynamicByteOffset(params, state, &dynamicByteOffset));
     auto direction = ns(HostCopyParams_direction(params));
@@ -1878,6 +2435,12 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
     uint32_t inputAddress = ns(HostCopyParams_input_address(params));
     uint32_t outputAddress = ns(HostCopyParams_output_address(params));
 
+    if (ns(HostCopyParams_input_buffer_type(params)) == ns(BufferType_XRAM)) {
+      inputAddress = rebaseXram(inputAddress);
+    }
+    if (ns(HostCopyParams_output_buffer_type(params)) == ns(BufferType_XRAM)) {
+      outputAddress = rebaseXram(outputAddress);
+    }
     uint32_t dynamicByteOffset = 0;
     IREE_RETURN_IF_ERROR(resolveDynamicByteOffset(params, state, &dynamicByteOffset));
     auto direction = ns(HostCopyParams_direction(params));
@@ -1931,25 +2494,32 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       auto elementSize = ns(HostCopyParams_element_size_bytes(params));
       auto inputSpan =
           computeStridedXramSpanBytes(inputStridesBytes, shape, rank, elementSize);
-      uint32_t inputBindingBaseAddress =
-          inputAddress - (direction == ns(ByteCopyDirection_PreDispatchRead)
-                              ? dynamicByteOffset
-                              : 0);
 
-      auto findInputBindingAddress = [&](uint8_t** hostAddress) -> iree_status_t {
+      // Resolve the binding-side address of a copy to its mapped host
+      // pointer. baseAddress is the copy's binding-side address with the
+      // dynamic byte offset removed: it is the static slice base the compiler
+      // declared in the bindings table (rebased here, like every other
+      // bindings-table read, so relocation-enabled executables resolve too).
+      auto findBindingHostAddress = [&](uint64_t baseAddress, uint64_t address, uint64_t span,
+                                        uint8_t** hostAddress) -> iree_status_t {
         *hostAddress = nullptr;
         auto bindings = ns(ExecutableDef_bindings_get(executableDef()));
         auto* torqState = state ? iree_hal_torq_dispatch_state_const_cast(state) : nullptr;
         for (size_t i = 0; i < ns(Binding_vec_len(bindings)); ++i) {
           auto binding = ns(Binding_vec_at(bindings, i));
-          uint64_t bindingAddress = ns(Binding_address(binding));
+          uint64_t bindingAddress = rebaseXram(ns(Binding_address(binding)));
           uint64_t bindingEnd = bindingAddress + ns(Binding_size(binding));
-          if (inputBindingBaseAddress < bindingAddress ||
-              inputBindingBaseAddress >= bindingEnd) {
+          if (baseAddress < bindingAddress || baseAddress >= bindingEnd) {
             continue;
           }
-          if (inputAddress < bindingAddress ||
-              static_cast<uint64_t>(inputAddress) + inputSpan > bindingEnd) {
+          // A binding slice declares only [base, base + static extent), but a
+          // copy carrying a dynamic byte offset can legitimately run past it:
+          // a push constant picks the window per invocation inside a shared
+          // arena. Let the host-mapped-range check below guard the span in
+          // that case (it is the ground truth for what is actually mapped);
+          // static copies must still fit inside the declaring slice.
+          if (address < bindingAddress ||
+              (dynamicByteOffset == 0 && address + span > bindingEnd)) {
             return iree_make_status(
                 IREE_STATUS_OUT_OF_RANGE,
                 "XRAM copy exceeds binding %u range", ns(Binding_id(binding)));
@@ -1969,9 +2539,9 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           }
 
           uint64_t pointerOffset =
-              getBindingEffectiveOffset(torqState, binding) + inputAddress - bindingAddress;
+              getBindingEffectiveOffset(torqState, binding) + address - bindingAddress;
           if (pointerOffset > torqState->binding_range_storage[bindingId] ||
-              inputSpan > torqState->binding_range_storage[bindingId] - pointerOffset) {
+              span > torqState->binding_range_storage[bindingId] - pointerOffset) {
             return iree_make_status(
                 IREE_STATUS_OUT_OF_RANGE,
                 "XRAM copy exceeds binding %u host range", bindingId);
@@ -1984,21 +2554,39 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
         return iree_ok_status();
       };
 
+      // The binding side is the input for pre-dispatch reads and the output
+      // for post-dispatch writes; the other side is an internal buffer that
+      // goes through the direct XRAM access.
       uint8_t* inputBindingAddress = nullptr;
-      IREE_RETURN_IF_ERROR(findInputBindingAddress(&inputBindingAddress));
+      if (direction == ns(ByteCopyDirection_PreDispatchRead)) {
+        IREE_RETURN_IF_ERROR(findBindingHostAddress(
+            inputAddress - dynamicByteOffset, inputAddress, inputSpan, &inputBindingAddress));
+      }
+      auto outputSpan =
+          computeStridedXramSpanBytes(outputStridesBytes, shape, rank, elementSize);
+      uint8_t* outputBindingAddress = nullptr;
+      if (direction == ns(ByteCopyDirection_PostDispatchWrite)) {
+        IREE_RETURN_IF_ERROR(findBindingHostAddress(
+            outputAddress - dynamicByteOffset, outputAddress, outputSpan, &outputBindingAddress));
+      }
 
       bool inputXramAccess = inputBindingAddress == nullptr;
+      bool outputXramAccess = outputBindingAddress == nullptr;
       auto inputBuf = inputBindingAddress
                           ? inputBindingAddress
                           : static_cast<const uint8_t*>(
                                 torq_->startXramReadAccess(inputAddress));
-      auto outputBuf = static_cast<uint8_t*>(
-          torq_->startXramWriteAccess(outputAddress));
+      auto outputBuf = outputBindingAddress
+                           ? outputBindingAddress
+                           : static_cast<uint8_t*>(
+                                 torq_->startXramWriteAccess(outputAddress));
       if (!inputBuf || !outputBuf) {
         if (inputXramAccess) {
           torq_->endXramReadAccess();
         }
-        torq_->endXramWriteAccess();
+        if (outputXramAccess) {
+          torq_->endXramWriteAccess();
+        }
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "XRAM access issue");
       }
 
@@ -2050,7 +2638,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
         }
       }
       bool inputAccessEnded = !inputXramAccess || torq_->endXramReadAccess();
-      bool outputAccessEnded = torq_->endXramWriteAccess();
+      bool outputAccessEnded = !outputXramAccess || torq_->endXramWriteAccess();
       if (!inputAccessEnded || !outputAccessEnded) {
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "XRAM access issue");
       }
@@ -2065,7 +2653,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
   iree_status_t TorqExecutable::processAllocAction(ns(HostAction_table_t) action, ns(AllocParams_table_t) params) {
 
     uint32_t id = ns(AllocParams_id(params));
-    uint32_t address = ns(AllocParams_address(params));
+    uint32_t address = rebaseXram(ns(AllocParams_address(params)));
     uint32_t size = ns(AllocParams_size(params));
     ns(BufferType_enum_t) bufferType = ns(AllocParams_buffer_type(params));
 

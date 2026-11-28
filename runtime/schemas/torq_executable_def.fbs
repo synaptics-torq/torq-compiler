@@ -11,6 +11,44 @@ namespace iree.hal.torq;
 file_identifier "SNPU";
 file_extension "torq";
 
+// Section kinds: uninitialized scratch (not serialized),
+// relocatable code (NSS CFG programs, relocated at runtime), read-only data
+// (constants, descriptors). Legacy marks segments from before the field
+// existed.
+enum SectionKind : uint8 {
+  Legacy = 0,
+  Uninitialized = 1,
+  Relocatable = 2,
+  ReadOnly = 3
+}
+
+// What a relocation resolves against: a section's final load address, a
+// binding's final mapped address, a scratch allocation's final address, or
+// the runtime-chosen LRAM base of the NSS descriptor region (two-slot
+// contract). LramDescriptor records carry the baked LRAM address
+// in `addend` (absolute); the runtime maps it to the live slot base
+// before writing the masked bits.
+enum RelocTarget : uint8 {
+  Section = 0,
+  Binding = 1,
+  Alloc = 2,
+  LramDescriptor = 3
+}
+
+// A single address patch inside a section's data (relocation
+// record). The word at `byte_offset` within the data of section
+// `section_index` must be patched to the final address of `target_index`
+// (a section index or binding vector position) plus `addend`. Only the bits
+// covered by `mask` are replaced.
+table Relocation {
+  section_index: uint32;
+  byte_offset: uint32;
+  mask: uint32 = 0xffffffff;
+  target: RelocTarget;
+  target_index: uint32;
+  addend: uint32;
+}
+
 // Segment of a code/data that is allocated in XRAM
 table Segment {
   // address where the segment has to be loaded in XRAM
@@ -21,6 +59,9 @@ table Segment {
 
   // data of the segment (if the segment is initialized)
   data: [ubyte];
+
+  // kind of the section; Legacy for vmfbs that predate the field
+  kind: SectionKind = Legacy;
 }
 
 // Mapping of a code argument in virtual memory visible from the NPU
@@ -212,6 +253,14 @@ table ExecutableDef {
 
   // LRAM size of the target hardware in bytes (0 in executables compiled before this field)
   lram_size: uint32 = 0;
+
+  // relocation table: every word inside section data that carries
+  // an absolute address and must be patched at load/record time. Always
+  // present (possibly empty) in runtime_version 3 files; absent in older
+  // files. Words not covered by a relocation keep their baked value. Words
+  // covered by a relocation are poisoned in
+  // the serialized data (0x0BAD0000|offset) so a missing patch faults loudly.
+  relocations: [Relocation];
 
 }
 

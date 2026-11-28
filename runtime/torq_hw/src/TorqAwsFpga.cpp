@@ -218,5 +218,22 @@ bool TorqAwsFpga::endXramWriteAccess() {
     return false;
 }
 
+std::optional<TorqDeviceBuffer> TorqAwsFpga::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    if (_xramMode != TorqHwXramMode::MappedRegions) {
+        return std::nullopt;
+    }
+    // The DDR window is mapped in full at open() and writeXram/readXram
+    // address it directly, so there is no per-buffer kernel object to create.
+    // Return a descriptor with no userspace mapping (unmaps as a no-op).
+    if ((uint64_t)xramAddr + size > (uint64_t)_xramStartAddr + _xramSize) {
+        cerr << "mapDeviceBufferAt out of range" << endl;
+        return std::nullopt;
+    }
+    TorqDeviceBuffer buffer{};
+    buffer.handle = TORQ_HW_INVALID_FD;
+    buffer.requestedSize = size;
+    buffer.allocatedSize = size;
+    return buffer;
+}
 
 }  // synaptics namespace
