@@ -11,6 +11,10 @@ The `torq-compiler` and `torq-runtime` are provided as Python wheels for Linux (
 - **Linux x86-64 (e.g. Ubuntu, or an aarch64 board)**: skip directly to [Python Wheel (pip)](#python-wheel-pip) below.
 - **macOS**: Native macOS support is planned for a future release. No compatible wheel exists, so first follow [macOS](#macos) to set up a Linux container, then continue with [Python Wheel (pip)](#python-wheel-pip) inside it.
 
+```{important}
+Supported platforms: Ubuntu 24.04 or later (glibc 2.39 or later). Older releases are not supported.
+```
+
 ### macOS
 
 [Colima](https://github.com/abiosoft/colima) provides a lightweight Docker environment on macOS.
