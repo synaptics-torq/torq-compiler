@@ -187,6 +187,7 @@ class TestSessionViewSet(viewsets.ReadOnlyModelViewSet):
         # Extract metadata from manifest or request
         git_commit = manifest.get('git_commit')
         git_branch = manifest.get('git_branch')
+        git_base_commit = manifest.get('git_base_commit')
         workflow_url = manifest.get('workflow_url')
         test_plan = manifest.get('test_plan', 'torq')
         owner = manifest.get('owner')
@@ -199,6 +200,7 @@ class TestSessionViewSet(viewsets.ReadOnlyModelViewSet):
                     'owner': owner,
                     'git_commit': git_commit,
                     'git_branch': git_branch,
+                    'git_base_commit': git_base_commit,
                     'test_plan': test_plan
                 },
             )
@@ -207,6 +209,7 @@ class TestSessionViewSet(viewsets.ReadOnlyModelViewSet):
                 owner=owner,
                 git_commit=git_commit,
                 git_branch=git_branch,
+                git_base_commit=git_base_commit,
                 workflow_url=None,
                 test_plan=test_plan,
                 completed=True # Mark as complete immediately since these tests have a single batch

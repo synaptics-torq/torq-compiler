@@ -92,6 +92,14 @@
                         </div>
                         {% endif %}
                     </div>
+                    {% if test_run.profiling_data and baseline_test_run.profiling_data %}
+                    <div class="d-grid mt-3">
+                        <button type="button" class="btn btn-primary js-open-trace" title="Opens both traces on the same timeline, as the current and baseline machines"
+                                data-trace-url="{% url 'compare_traces' test_run.id baseline_test_run.id %}" data-trace-name="compare-{{ test_run.id }}-vs-{{ baseline_test_run.id }}.zip">
+                            <i class="bi bi-layout-split me-1"></i>Compare in Perfetto
+                        </button>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
         </div>

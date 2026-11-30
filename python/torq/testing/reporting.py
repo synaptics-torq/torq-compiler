@@ -154,6 +154,27 @@ def _build_workflow_url() -> str:
     return f"{github_server}/{github_repo}/actions/runs/{github_run_id}/attempts/{github_run_attempt}"    
 
 
+def _get_base_commit():
+    """
+    The base commit of a pull request or merge group, read from the GitHub workflow
+    event payload. None if neither event supplies a base commit.
+    """
+
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+
+    if not event_path or not os.path.exists(event_path):
+        return None
+
+    try:
+        with open(event_path, encoding="utf-8") as f:
+            event = json.load(f)
+    except (OSError, ValueError):
+        return None
+
+    base = (event.get("pull_request") or {}).get("base") or {}
+    return base.get("sha") or (event.get("merge_group") or {}).get("base_sha")
+
+
 def _parse_from_nodeid(nodeid: str) -> tuple[str, str, str]:
     module = nodeid
     name = ''
@@ -447,6 +468,7 @@ def pytest_sessionfinish(session):
         manifest = {
             'git_commit': os.environ.get("GITHUB_SHA"),
             'git_branch': os.environ.get("GITHUB_REF"),
+            'git_base_commit': _get_base_commit(),
             'workflow_url': _build_workflow_url(),
             'test_plan': session.config.getoption("--test-plan"),
             'test_runs': [],
@@ -545,6 +567,10 @@ def pytest_sessionfinish(session):
             log_url = server_url + session_path
 
             print(f"\nTest results available at {log_url}\n")
+
+            if os.getenv("GITHUB_ACTIONS"):
+                # an annotation is shown at the top of the workflow run page, without opening the job logs or summary
+                print(f"::notice title=Test results dashboard::{log_url}")
         
         if report_output_path:
             shutil.copy2(zip_path, report_output_path)

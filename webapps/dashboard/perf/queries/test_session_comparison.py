@@ -105,10 +105,16 @@ def get_metric_changes_query():
 
 
 def get_latest_main_session(session):
-    """Newest refs/heads/main session with the same test plan created before this session."""
+    """
+    The refs/heads/main session with the same test plan the given session is based on: the one of the
+    base commit of the pull request if it has one, otherwise the newest created before this session.
+    """
 
-    return (
-        TestSession.objects.filter(git_branch='refs/heads/main', test_plan=session.test_plan, timestamp__lt=session.timestamp)
-        .order_by('-timestamp', '-id')
-        .first()
-    )
+    main_sessions = TestSession.objects.filter(git_branch='refs/heads/main', test_plan=session.test_plan)
+
+    if session.git_base_commit:
+        base_session = main_sessions.filter(git_commit=session.git_base_commit).order_by('-timestamp', '-id').first()
+        if base_session is not None:
+            return base_session
+
+    return main_sessions.filter(timestamp__lt=session.timestamp).order_by('-timestamp', '-id').first()

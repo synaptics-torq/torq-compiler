@@ -30,6 +30,17 @@
                 </div>
                 <div class="card-body">
                         {% include "perf/partials/bootstrap_field.html" with field=form.baseline_session only %}
+                        <p class="small text-body-secondary">
+                            {% if baseline_session %}
+                            Comparing with session #{{ baseline_session.id }}
+                            (commit <code>{{ baseline_session.git_commit|default:"unknown" }}</code>).
+                            {% else %}
+                            No baseline session selected or available.
+                            {% endif %}
+                        </p>
+                        {% if baseline_session %}
+                        <p class="small text-body-secondary">{{ baseline_selection_reason }}.</p>
+                        {% endif %}
                         <div class="d-flex flex-nowrap align-items-center gap-2">
                             <button type="submit" class="btn btn-primary text-nowrap">Switch baseline session</button>
                             {% if latest_main_session and latest_main_session != baseline_session %}

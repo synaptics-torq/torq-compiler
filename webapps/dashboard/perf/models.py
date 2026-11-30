@@ -136,6 +136,9 @@ class TestSession(models.Model):
     """Git branch of the torq codebase associated with the test session."""
     git_branch = models.TextField(blank=True, null=True)
 
+    """Commit of the base branch (e.g. main) a pull request session is based on, if known."""
+    git_base_commit = models.TextField(blank=True, null=True)
+
     """URL of the CI workflow associated with the test session."""
     workflow_url = models.TextField(blank=True, null=True)
 

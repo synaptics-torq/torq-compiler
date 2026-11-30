@@ -1,5 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
-from django.http import JsonResponse, FileResponse, Http404
+from django.http import JsonResponse, FileResponse, Http404, HttpResponse
 from django.db.models import Q
 from django.core.paginator import Paginator
 
@@ -9,6 +9,9 @@ from . import forms
 from . import queries
 
 import os
+import io
+import json
+import zipfile
 
 DEFAULT_RESULTS_METRIC = "total_duration"
 DEFAULT_TEST_NAME_FILTER = "full_model"
@@ -198,6 +201,13 @@ def test_session_summary(request, session_id):
         {'session': session, 
          'baseline_session': baseline_session, 
          'latest_main_session': latest_main_session,
+         'baseline_selection_reason': (
+             'Manually selected'
+             if 'baseline_session' in request.GET
+             else 'Base commit'
+             if baseline_session and session.git_base_commit == baseline_session.git_commit
+             else 'Fallback: newest main before this session'
+         ),
          'statistics': statistics, 
          'form': form,
         })
@@ -406,6 +416,53 @@ def download_trace(request, test_run_id):
     
     response = FileResponse(test_run.profiling_data.open('rb'), content_type='application/octet-stream')
     response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    return response
+
+
+def compare_traces(request, test_run_id, baseline_test_run_id):
+    """
+    Download a zip with the perfetto traces of a test run and of its baseline, plus a manifest that makes
+    the Perfetto UI open them on the same timeline (both start at 0) as the "current" and "baseline" machines.
+    """
+
+    test_runs = {
+        test_run.id: test_run
+        for test_run in TestRun.objects.filter(id__in=[test_run_id, baseline_test_run_id])
+    }
+
+    current = test_runs.get(test_run_id)
+    baseline = test_runs.get(baseline_test_run_id)
+
+    if current is None or baseline is None or not current.profiling_data or not baseline.profiling_data:
+        raise Http404("Profiling data not available for both test runs")
+
+    manifest = {
+        'perfetto_manifest': {
+            'version': 1,
+            'files': [
+                {'path': 'current.pb', 'machine': {'name': 'current'}},
+                {
+                    'path': 'baseline.pb',
+                    'machine': {'name': 'baseline'},
+                    'clocks': {
+                        'clock': 'BOOTTIME',
+                        'sync_to': {'file': 'current.pb', 'clock': 'BOOTTIME'},
+                        'offset_ns': 0,
+                    },
+                },
+            ],
+        }
+    }
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('perfetto_manifest.json', json.dumps(manifest))
+        for name, test_run in (('current.pb', current), ('baseline.pb', baseline)):
+            with test_run.profiling_data.open('rb') as trace:
+                archive.writestr(name, trace.read())
+
+    response = HttpResponse(buffer.getvalue(), content_type='application/zip')
+    response['Content-Disposition'] = f'attachment; filename="compare-{test_run_id}-vs-{baseline_test_run_id}.zip"'
     return response
 
 
