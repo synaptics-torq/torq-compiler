@@ -39,7 +39,7 @@ class FakeRunner:
 
     def run_cmd(self, cmd):
         self.calls.append(cmd)
-        if isinstance(cmd, list) and cmd and isinstance(cmd[0], str) and cmd[0].startswith("time {"):
+        if isinstance(cmd, str) and cmd.startswith("time {"):
             return self.time_output
         return ""
 
