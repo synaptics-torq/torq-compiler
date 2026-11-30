@@ -344,6 +344,7 @@ runs:
         torq-lab boards setup-for-ci \
             "${BACKEND_ARGS[@]}" \
             --control-file bench-control.json \
+            --force \
             --local-runner-path release/tools/astra-sl-torq-run-module \
             --local-ko-path release/lib/syna_npu.ko
 
