@@ -37,7 +37,7 @@ jobs:
     - name: Generate cache key and paths
       id: gen_vars
       run: |
-        echo "cache_key=ko-deps-${{ hashFiles('.github/workflows/build-ko-dependencies.yml', 'scripts/setup_soc_ko_build_deps.sh') }}" >> $GITHUB_OUTPUT
+        echo "cache_key=ko-deps-${{ hashFiles('.github/workflows/build-ko-dependencies.yml', 'scripts/setup_soc_ko_build_deps.sh', 'scripts/kernel.gitlink', 'scripts/driver.gitlink') }}" >> $GITHUB_OUTPUT
         echo "path=third_party/runtimes-prebuilt/soc-kernel/syna-kernel-artifacts.tgz" >> $GITHUB_OUTPUT
 
     - name: Install zstd
