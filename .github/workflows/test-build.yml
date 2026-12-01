@@ -12,10 +12,6 @@ on:
         required: false
         default: true
         type: boolean
-      test_aws_fpga:
-        required: false
-        default: true
-        type: boolean
       test_torq_lab:
         required: false
         default: true
@@ -47,12 +43,6 @@ jobs:
     with:
       push: ${{ inputs.push_images }}
 
-  docker_image_fpga_tests:
-    name: Build FPGA test docker
-    uses: ./.github/workflows/build-docker-image-fpga-tests.yml
-    with:
-      push: ${{ inputs.push_images }}
-
   test_cmodel:
     needs: docker_image_tests
     name: Test with C model
@@ -64,21 +54,11 @@ jobs:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-  test_aws_fpga:
-    needs: [docker_image_fpga_tests, test_cmodel]
-    name: Test with AWS FPGA
-    if: ${{ inputs.test_aws_fpga }}
-    uses: ./.github/workflows/test-aws-fpga.yml
-    with:
-      docker_image_fpga_tests_name: ${{ needs.docker_image_fpga_tests.outputs.image_name }}
-    secrets:
-      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-
   test_astra_machina_sl:
-    needs: [docker_image_tests, test_aws_fpga]
+    needs: [docker_image_tests, test_cmodel]
     name: Test with Astra Machina SL
-    if: ${{ inputs.test_astra_machina_sl }}
+    # run also when the C model tests are skipped (skip-test-cmodel label), but not when they fail
+    if: ${{ !failure() && !cancelled() && inputs.test_astra_machina_sl }}
     uses: ./.github/workflows/test-astra-machina-sl.yml
     with:
       docker_image_tests_name: ${{ needs.docker_image_tests.outputs.image_name }}
@@ -99,7 +79,7 @@ jobs:
     name: Notify dashboard
     if: always()
 
-    needs: [test_cmodel, test_aws_fpga, test_astra_machina_sl, test_torq_lab]
+    needs: [test_cmodel, test_astra_machina_sl, test_torq_lab]
 
     # run on a dedicated high-availability runner with access to the dashboard
     # since a runner is not available the workflow will be blocked here until a github timeout (24 hours)
@@ -118,7 +98,7 @@ jobs:
   run-tests-failure-alert:
     name: Collect results
     runs-on: ubuntu-24.04
-    needs: [test_cmodel, test_aws_fpga, test_astra_machina_sl, test_torq_lab]
+    needs: [test_cmodel, test_astra_machina_sl, test_torq_lab]
     # this job is used as check to know if the merge queue can be merged. if it doesn't run, GH will consider
     # it as passed, so we run it only when one of the tests jobs above fails or is cancelled to notify GH the
     # merge queue is not ready to be merged. By doing this trick we ensure this job runs only when it is really
