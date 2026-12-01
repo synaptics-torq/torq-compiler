@@ -4464,6 +4464,41 @@ static bool isLifted1DConvResult(Value value) {
     return expandOp && isUnitDimReshape(expandOp);
 }
 
+static bool isFusedF32ClampTruncf(linalg::GenericOp op);
+
+// The float fusion folds every walked op except a clamp terminal into the bias: computeBias
+// evaluates the chain at a zero anchor output, so the chain must be the anchor plus something
+// independent of it. Only bias adds/subs and casts are; a clamp in the chain (e.g. a bf16
+// ReLU/Clip, cmpf+select or maximumf/minimumf, ahead of the f32 output conversion), a scale or
+// any other op would be erased with the group but represented nowhere.
+static bool isFoldableIntoFloatBias(linalg::GenericOp op, Value chainInput) {
+    if (op.getNumDpsInits() != 1)
+        return false;
+    // Values computed from the chain input; each must stay "chain input + independent term".
+    llvm::SmallPtrSet<Value, 4> derived;
+    for (OpOperand *in : op.getDpsInputOperands()) {
+        if (in->get() == chainInput)
+            derived.insert(op.getMatchingBlockArgument(in));
+    }
+    if (derived.empty())
+        return false;
+    for (Operation &bodyOp : op.getRegion().front().without_terminator()) {
+        if (isa<arith::ConstantOp>(bodyOp))
+            continue;
+        bool lhs = bodyOp.getNumOperands() > 0 && derived.contains(bodyOp.getOperand(0));
+        bool rhs = bodyOp.getNumOperands() > 1 && derived.contains(bodyOp.getOperand(1));
+        if (isa<arith::ExtFOp, arith::TruncFOp>(bodyOp) ||
+            (isa<arith::AddFOp>(bodyOp) && !(lhs && rhs)) || (isa<arith::SubFOp>(bodyOp) && !rhs)) {
+            if (lhs || rhs)
+                derived.insert(bodyOp.getResult(0));
+            continue;
+        }
+        return false;
+    }
+    auto yield = cast<linalg::YieldOp>(op.getRegion().front().getTerminator());
+    return yield.getNumOperands() == 1 && derived.contains(yield.getOperand(0));
+}
+
 static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore = nullptr) {
     // Float fusion ends at a truncation or clamp generic. Shape/layout ops are
     // traversed speculatively while looking for that terminal. If the chain ends
@@ -4488,6 +4523,10 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         if (auto genericOp = dyn_cast<linalg::GenericOp>(consumer)) {
             if (hasNonEpilogueOtherInput(genericOp, value, filterShape))
                 return fallbackResult;
+            if (!isFusedF32ClampTruncf(genericOp) && !isFoldableIntoFloatBias(genericOp, value)) {
+                // Leave it to its own pattern: the group ends before it.
+                return fallbackResult;
+            }
             value = genericOp.getResult(0);
             fallbackResult = value;
             onlyUnitDimReshapes = lifted1D;
