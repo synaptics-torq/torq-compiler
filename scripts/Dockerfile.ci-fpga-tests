@@ -45,4 +45,7 @@ RUN --mount=type=bind,source=docker-artifacts,target=/tmp/emulator-artifacts \
     test -s /opt/emulator/tests/astra_sl_linux/initramfs.cpio.gz && \
     test -s /opt/emulator/tests/astra_sl_linux/astra_sl_image/eMMCimg/rootfs.subimg
 
-ENTRYPOINT ["bash", "-c", "/actions-runner/run.sh --jitconfig ${GH_JIT_CONFIG}" ]
+COPY scripts/start-fpga-runner.sh /usr/local/bin/start-fpga-runner
+RUN chmod +x /usr/local/bin/start-fpga-runner
+
+ENTRYPOINT ["/usr/local/bin/start-fpga-runner"]

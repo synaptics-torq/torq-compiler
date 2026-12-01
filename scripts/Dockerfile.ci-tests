@@ -6,6 +6,9 @@ RUN apt-get update && \
     apt-get install -y adb libglib2.0-0t64 libpixman-1-0 libcap2 libcap-ng0 libslirp0 libfdt1 libattr1 libusb-1.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
+# force rebuild of container
+RUN echo
+
 ARG GITHUB_REPOSITORY
 
 RUN curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" && \
