@@ -1,6 +1,6 @@
-## Debug tips and tricks
+# Debug tips and tricks
 
-For a first-pass automatic diagnosis of a failed compile, use `torq-lab debug`. See [Debugging compile errors](https://synaptics-torq.github.io/torq-compiler/v/latest/user-manual/debugging_compile_errors.html); the raw flags below remain the manual toolkit.
+For a first-pass automatic diagnosis of a failed compile, use `torq-lab debug`. See [Debugging compile errors](debugging_compile_errors.md); the raw flags below remain the manual toolkit.
 
 - To inspect the IR generated use the ``--dump-compilation-phases-to=<dir-name>`` parameter.
 

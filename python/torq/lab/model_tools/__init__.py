@@ -9,6 +9,7 @@
 The domain boundary for working from source models (``.onnx`` / ``.tflite``)
 before compilation: ``importers`` convert source models to MLIR,
 ``dtype_conversion`` rewrites model dtypes to Torq-supported ones,
-``shape_conversion`` makes dynamic TFLite models static, and
-``extraction`` splits models into layers and subgraphs.
+``shape_conversion`` makes dynamic TFLite models static, ``input_conversion``
+turns images into input tensors, and ``extraction`` splits models into layers
+and subgraphs.
 """

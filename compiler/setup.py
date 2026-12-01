@@ -358,6 +358,7 @@ setup(
             "torq-compile = torq.compiler.tools.binaries:main",
             "torq-convert-dtype = torq.lab.model_tools.dtype_conversion.onnx:main",
             "torq-convert-static = torq.lab.model_tools.shape_conversion.tflite:main",
+            "torq-image-to-tensor = torq.lab.model_tools.input_conversion.image:main",
             "torq-gen-config = torq.gen_config.cli:main",
             "torq-quantize-model = torq.lab.quantization.onnx.cli:main",
             "torq-lab = torq.lab.cli.commands:main",
@@ -405,6 +406,11 @@ setup(
             "XlsxWriter",
             "protobuf",
         ],
+        # OpenCV for torq-image-to-tensor (torq.lab.model_tools.input_conversion.image).
+        # Keep the pin in sync with ./requirements.txt.
+        "image": [
+            "opencv-python-headless==4.12.0.88",
+        ],
         # Optional serial-port dependency for the torq-lab burn API/CLI.
         "burn": [
             "pyserial>=3.0.0",
@@ -415,6 +421,7 @@ setup(
             "torq-compiler[tflite]",
             "torq-compiler[tf]",
             "torq-compiler[profile]",
+            "torq-compiler[image]",
         ],
     },
 )

@@ -2,7 +2,7 @@
 
 This guide walks through converting, compiling, and running ML models on a Torq device.
 
-Install the compiler and runtime wheels first as described in the [Quickstart pip setup](getting_started.md#pip-setup).
+Install the compiler and runtime wheels first as described in the [Quickstart pip setup](getting_started.md#python-wheel-pip).
 
 ## Prepare Model (Convert to MLIR)
 
@@ -12,7 +12,7 @@ Here is a quick summary of conversion commands:
 
 **TFLite:**
 ```{code} shell
-$ tosa-converter-for-tflite path/to/model.tflite --text -o model.mlir
+$ tosa-converter-for-tflite path/to/model.tflite --bytecode -o model.mlirbc
 ```
 
 **ONNX:**
@@ -50,17 +50,17 @@ Input type defaults to `auto`, which defers input type detection and conversion 
 
 ### Example: TFLite model (MobileNetV2)
 
-**Model Source:** The MobileNetV2 model is generated from tf.keras.applications using [tf_model_generator.py](https://github.com/synaptics-torq/iree-synaptics-synpu/blob/main/tests/model_generator/tf_model_generator.py). The dataset used for int8 quantization consists of random data. Download the TFLite model before running the conversion example.
+**Model Source:** The MobileNetV2 model is generated from `tf.keras.applications` and quantized to int8 with random calibration data. Download the TFLite model before running the conversion example.
 
 ```{code} shell
 # Download the TFLite model from Hugging Face
 $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.tflite?download=true -o MobileNetV2_int8.tflite
 
 # Convert TFLite to TOSA
-$ tosa-converter-for-tflite MobileNetV2_int8.tflite --text -o mobilenetv2.mlir
+$ tosa-converter-for-tflite MobileNetV2_int8.tflite --bytecode -o mobilenetv2.mlirbc
 
 # Compile for device
-$ torq-compile mobilenetv2.mlir -o mobilenetv2.vmfb
+$ torq-compile mobilenetv2.mlirbc -o mobilenetv2.vmfb
 ```
 
 ### Example: ONNX model
@@ -107,7 +107,7 @@ The `VMFBInferenceRunner` class supports options such as `function` and `load_me
 To compile for the current host machine (e.g., for testing without device hardware), add simulator-specific flags:
 
 ```{code} shell
-$ torq-compile mobilenetv2.mlir \
+$ torq-compile mobilenetv2.mlirbc \
     --torq-target-host-triple=native \
     -o mobilenetv2.vmfb
 ```

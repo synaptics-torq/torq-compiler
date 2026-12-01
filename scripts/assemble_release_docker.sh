@@ -23,7 +23,6 @@ cp ${BASE_DIR}/scripts/setup.sh            ${INSTALL_DIR}/
 cp ${BASE_DIR}/scripts/apt-packages.txt    ${INSTALL_DIR}/
 
 cp ${BASE_DIR}/scripts/diff-tensor.py          ${INSTALL_DIR}/scripts/
-cp ${BASE_DIR}/scripts/image_to_tensor.py      ${INSTALL_DIR}/scripts/
 cp ${BASE_DIR}/scripts/annotate_profiling.py   ${INSTALL_DIR}/scripts/
 
 cp ${BASE_DIR}/pytest.ini   ${INSTALL_DIR}/

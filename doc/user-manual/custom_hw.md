@@ -1,9 +1,9 @@
-## Compiling Models for Synaptics SoCs
+# Compiling Models for Synaptics SoCs
 
 This explains how to select the target Synaptics SoC when compiling a model with the Torq compiler,
 and how to describe a custom hardware configuration.
 
-### NSS Subsystem Overview
+## NSS Subsystem Overview
 
 The NSS (NPU Sub System) in Synaptics SoCs consists of the following components:
 
@@ -24,7 +24,7 @@ Available Torq Hardware Types:
   SR200: Synaptics SR200 SoC family
 ```
 
-### Supported SoCs
+## Supported SoCs
 
 | | SL2610 | SR200 |
 |---|---|---|
@@ -63,7 +63,7 @@ $ torq-compile ... --torq-hw=SR200
 With half the LRAM and one slice, SR200 models are tiled into smaller pieces than on SL2610. The
 compiler selects tile sizes for this automatically.
 
-### Custom Hardware Configuration
+## Custom Hardware Configuration
 
 To compile a model for a custom hardware configuration, use:
 
@@ -89,7 +89,7 @@ $ torq-compile ... --torq-hw=<hw_id>:<lram_size_kb>:<slice_count>:<css_features>
 
 The compiler prints the parsed configuration.
 
-#### Example Configurations
+### Example Configurations
 
 **SL2610 with only 1 slice**
 
@@ -103,7 +103,7 @@ $ torq-compile ... --torq-hw=0x0:512:1:coral_v1:nss_v1
 $ torq-compile ... --torq-hw=0x1:512:1:coral_v2:nss_v2:8:0.33:thumbv8.1m.main-none-eabihf:cortex-m85:+mve,+mve.fp,+fp-armv8d16,+fullfp16,+dsp
 ```
 
-### Host CPU Override
+## Host CPU Override
 
 To run a model on the simulator, compile the host operations for the machine that runs the
 simulator instead of the SoC host CPU:

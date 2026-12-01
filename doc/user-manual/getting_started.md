@@ -124,14 +124,30 @@ $ tosa-converter-for-tflite model.tflite --bytecode -o model.mlirbc
 
 ## Compile and Run the Model
 
-- Download the MobileNetV2 INT8 MLIR model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2):
+```{note}
+The steps below convert a TFLite model with `tosa-converter-for-tflite`, which comes with the
+`tflite` extra of the compiler wheel. Install it with: `pip install "torq-compiler[tflite]"`
+```
+
+- Download the MobileNetV2 INT8 TFLite model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2):
     ```bash
-    $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.mlir?download=true -o MobileNetV2_int8.mlir
+    $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.tflite?download=true -o MobileNetV2_int8.tflite
     ```
 
-- Compile the downloaded MLIR model to a Torq runtime executable:
+- Convert the TFLite model to TOSA bytecode, the input of the compiler:
     ```bash
-    $ torq-compile MobileNetV2_int8.mlir -o mobilenetv2_int8.vmfb
+    $ tosa-converter-for-tflite MobileNetV2_int8.tflite --bytecode -o MobileNetV2_int8.mlirbc
+    ```
+
+- Compile the converted model to a Torq runtime executable for the simulator:
+    ```bash
+    $ torq-compile MobileNetV2_int8.mlirbc -o mobilenetv2_int8.vmfb --torq-target-host-triple=native
+    ```
+
+    ```{note}
+    `--torq-target-host-triple=native` compiles the operations that run on the host CPU for the
+    machine that runs the simulator. Leave it out to compile for the SoC's own host CPU, to run the
+    model on a board (see [Host CPU Override](custom_hw.md#host-cpu-override)).
     ```
 
 - Run the generated model with the Torq simulator:

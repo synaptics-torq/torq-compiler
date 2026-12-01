@@ -1,28 +1,52 @@
-#!/usr/bin/env python3
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2019 Synaptics Incorporated.
 
 # Extended from https://github.com/synaptics-synap/toolkit/blob/main/image_to_raw.py
-# 
-# Convert and rescale a .jpg or .png image to raw format
-#
 
-import os
-import cv2
-import numpy as np
+"""Convert and rescale a .jpg or .png image to a model input tensor.
+
+The output is a ``.npy`` array (RGB or BGR, uint8, with a batch dimension by default) or a raw
+``.bin`` file (RGB, RGB planar, BGR, BGRA, NV12, NV21 or NV15). Installed as the
+``torq-image-to-tensor`` command; needs the ``image`` extra of the compiler wheel (OpenCV).
+"""
+
 import argparse
+import os
 import sys
-import os.path
+
+import numpy as np
+
+from torq.lab import LabError
+
+FORMATS = ("npy", "npy_bgr", "rgb", "rgbp", "bgr", "bgra", "nv12", "nv21", "nv15")
+
+
+def _import_cv2():
+    try:
+        import cv2
+    except ImportError as exc:
+        raise LabError(
+            'image conversion needs OpenCV: pip install "torq-compiler[image]"'
+        ) from exc
+    return cv2
+
 
 def image_to_raw(image_file, raw_filename, w, h, type, add_batch_dim=True):
+    """Convert *image_file* to *raw_filename* in the format *type* (by default, the extension of
+    *raw_filename*), resized to *w* x *h* (0 keeps the image size). A *raw_filename* that is only
+    an extension, such as ``.npy``, is put next to the image. Returns the path written."""
+    cv2 = _import_cv2()
     base = os.path.splitext(image_file)[0]
     if raw_filename.startswith(".") and not "/" in raw_filename:
         raw_filename = base + raw_filename
     if not type:
         type = os.path.splitext(raw_filename)[1][1:]
     type = type.lower()
+    if type not in FORMATS:
+        raise ValueError(f"Unknown format: {type} (use one of {', '.join(FORMATS)})")
     fullimg = cv2.imread(image_file, 3)
+    if fullimg is None:
+        raise ValueError(f"Cannot read the image {image_file}")
     image_data_type = fullimg.dtype
 
     width = w if w != 0 else fullimg.shape[1]
@@ -41,41 +65,38 @@ def image_to_raw(image_file, raw_filename, w, h, type, add_batch_dim=True):
             img_rgb = np.expand_dims(img_rgb, axis=0)
         np.save(raw_filename, img_rgb.astype('uint8'))
         print(f"Saved .npy tensor (RGB): shape={img_rgb.shape}, dtype={img_rgb.dtype}")
-        sys.exit(0)
+        return raw_filename
     if type == 'npy_bgr':
         img_bgr = img
         if add_batch_dim:
             img_bgr = np.expand_dims(img_bgr, axis=0)
         np.save(raw_filename, img_bgr.astype('uint8'))
         print(f"Saved .npy tensor (BGR): shape={img_bgr.shape}, dtype={img_bgr.dtype}")
-        sys.exit(0)
+        return raw_filename
     if type == 'rgb':
         img_rgb = img[:,:,-1::-1]
         img_rgb.astype('uint8').tofile(raw_filename)
         print(f"Saved .bin tensor (RGB): shape={img_rgb.shape}, dtype={img_rgb.dtype}")
-
-        sys.exit(0)
+        return raw_filename
     if type == 'rgbp':
         # RGB planar
         img_rgb = img[:,:,-1::-1]
         img_rgbp = np.transpose(img_rgb, (2, 0, 1))
         img_rgbp.astype('uint8').tofile(raw_filename)
         print(f"Saved .bin tensor (RGB planar): shape={img_rgbp.shape}, dtype={img_rgbp.dtype}")
-
-        sys.exit(0)
-    elif type == 'bgr':
+        return raw_filename
+    if type == 'bgr':
         img.astype('uint8').tofile(raw_filename)
         print(f"Saved .bin tensor (BGR): shape={img.shape}, dtype={img.dtype}")
-
-        sys.exit(0)
-    elif type == 'bgra':
+        return raw_filename
+    if type == 'bgra':
         shape = list(img.shape)
         shape[2] += 1
         bgra = np.ones(shape) * 255
         bgra[:,:,:-1] = img
         bgra.astype('uint8').tofile(raw_filename)
         print(f"Saved .bin tensor (BGRA): shape={bgra.shape}, dtype={bgra.dtype}")
-        sys.exit(0)
+        return raw_filename
 
     # to YUV and normalize
     img_ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YUV)
@@ -87,11 +108,8 @@ def image_to_raw(image_file, raw_filename, w, h, type, add_batch_dim=True):
 
     if type == 'nv12' or type == 'nv15':
         img_uv = img_quarter[:,:,1:3] # uvuvuv..
-    elif type == 'nv21':
+    else:  # nv21
         img_uv = img_quarter[:,:,2:0:-1]  #vuvuvu..
-    else:
-        print("Unknown type:", type)
-        sys.exit(1)
 
     img_yuv = np.concatenate((np.reshape(img_y, y_size), np.reshape(img_uv, y_size // 2)))
 
@@ -102,8 +120,7 @@ def image_to_raw(image_file, raw_filename, w, h, type, add_batch_dim=True):
         elif image_data_type == np.uint16:
             data16 = img_yuv.astype('uint16') // 64
         else:
-            print("Unsupported image data type:", image_data_type)
-            sys.exit(1)
+            raise ValueError(f"Unsupported image data type: {image_data_type}")
         # Pack image to 10 bits
         data8 = np.zeros(data16.size * 5 // 4, dtype=np.uint8)
         for i in range(data16.size // 4):
@@ -119,29 +136,39 @@ def image_to_raw(image_file, raw_filename, w, h, type, add_batch_dim=True):
     else:
         img_yuv.astype('uint8').tofile(raw_filename)
         print(f"Saved .bin tensor ({type.upper()}): shape={img_yuv.shape}, dtype={img_yuv.dtype}")
+    return raw_filename
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-i', '--src', help='Source image (.png or .jpg)')
-    parser.add_argument('-o', '--dst', help='Destination file')
-    parser.add_argument('--format', help='Processing format: npy, npy_bgr nv21, nv12, nv15, rgb, rgbp, bgr, bgra')
-    parser.add_argument('-s', '--size', help='Raw image pixel size: WxH')
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="torq-image-to-tensor",
+        description="Convert and rescale a .jpg or .png image to a model input tensor (.npy or raw .bin).")
+    parser.add_argument('-i', '--src', required=True, help='Source image (.png or .jpg)')
+    parser.add_argument('-o', '--dst', required=True, help='Destination file')
+    parser.add_argument('--format', help=f'Processing format: {", ".join(FORMATS)} (default: the extension of --dst)')
+    parser.add_argument('-s', '--size', help='Image size in pixels: WxH (default: the size of the image)')
     parser.add_argument('--no-batch', action='store_true', help='Do not add batch dimension to npy/npy_bgr output')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not os.path.isfile(args.src):
-        print(f"Error: file {args.src} not found.")
-        sys.exit(1)
+        print(f"Error: file {args.src} not found.", file=sys.stderr)
+        return 1
 
     w, h = 0, 0
     if args.size:
         try:
             w, h = [int(i) for i in args.size.split('x')]
-        except:
-            print("Invalid size specified, use: -s WxH" , file=sys.stderr)
-            sys.exit(1)
+        except ValueError:
+            print("Invalid size specified, use: -s WxH", file=sys.stderr)
+            return 1
 
-    image_to_raw(args.src, args.dst, w, h, args.format, add_batch_dim=not args.no_batch)
+    try:
+        image_to_raw(args.src, args.dst, w, h, args.format, add_batch_dim=not args.no_batch)
+    except (LabError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

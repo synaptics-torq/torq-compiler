@@ -37,13 +37,18 @@ Convert the model to TOSA bytecode:
 $ tosa-converter-for-tflite model.tflite --bytecode -o model.mlirbc
 ```
 
-Use `--text` instead of `--bytecode` to produce a human-readable MLIR file:
+To get a human-readable MLIR file, write the bytecode as text with `iree-opt` of the compiler wheel:
 
 ```{code} shell
-$ tosa-converter-for-tflite model.tflite --text -o model.mlir
+$ iree-opt model.mlirbc -o model.mlir
 ```
 
 ```{note}
+Do not use the `--text` option of `tosa-converter-for-tflite`. It writes an older TOSA syntax that
+the compiler cannot read (`custom op 'tosa.const_shape' expected 'values'`).
+```
+
+````{note}
 The TORQ compiler currently does not support dynamic shapes. If a TFLite model was exported
 with dynamic dimensions (for example a `None` batch size in Keras), convert it to
 static shapes first:
@@ -52,19 +57,19 @@ static shapes first:
 $ pip install "torq-compiler[tf]"   # one-time, for the tensorflow dependency
 $ torq-convert-static tflite -i model.tflite -o model_static.tflite
 ```
-```
+````
 
 #### MobileNetV2 TFLite Example
 
-- If not yet done, activate the Python environment as explained in [Getting Started](./getting_started.md) (skip this step if using the Docker container).
+- If not yet done, activate the Python environment as explained in [Getting Started](./getting_started.md).
 
 - Convert the model to TOSA using the following command:
 
-    **Model Source:** This MobileNetV2 model is generated from `tf.keras.applications` using [tf_model_generator.py](https://github.com/synaptics-torq/iree-synaptics-synpu/blob/main/tests/model_generator/tf_model_generator.py). The dataset for int8 quantization uses random data. Download the TFLite model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2) before conversion.
+    **Model Source:** This MobileNetV2 model is generated from `tf.keras.applications` and quantized to int8 with random calibration data. Download the TFLite model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2) before conversion.
 
     ```{code} shell
     $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.tflite?download=true -o MobileNetV2_int8.tflite
-    $ tosa-converter-for-tflite MobileNetV2_int8.tflite --text -o mobilenetv2.mlir
+    $ tosa-converter-for-tflite MobileNetV2_int8.tflite --bytecode -o mobilenetv2.mlirbc
     ```
 
 (convert-torch-model-to-mlir)=
@@ -124,7 +129,7 @@ IREE provides an ONNX importer that converts ONNX models into a text-based MLIR 
 **Compiler wheel users:** ONNX importing requires the `onnx` extra. Install with: `pip install "torq-compiler[onnx]"`
 ```
 
-- If not using the Docker container, activate the Python environment as explained in [Getting Started](./getting_started.md).
+- If not yet done, activate the Python environment as explained in [Getting Started](./getting_started.md).
 
 - Run the IREE importer to convert an ONNX model to MLIR:
 

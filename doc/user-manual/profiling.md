@@ -7,36 +7,37 @@ Torq profiling helps you understand the performance characteristics of your mode
 ---
 ## Compile-Time Profiling
 
-- Use profiling to identify performance bottlenecks, optimize memory usage, and better understand hardware behavior.
+The compiler estimates when each DMA transfer, slice program and CSS program of the model starts
+and how long it takes. Use these estimates to find the bottlenecks of a model without running it.
 
-- Torq profiling adds memory footprints and approximate clock cycles information in the MLIR output.
-    By default it is disabled, to enable it add option ``--torq-enable-profiling``
-    to the ``torq-compile`` command. By default profiling is written to `timeline.csv`. The profiling details can be written to a different file using ``--torq-dump-profiling=path/to/trace.csv``. Runtime profile annotation also needs debug information from ``--torq-debug-info=path/to/debug_info``.
+The simplest way to see them is `torq-lab compile --profile-compile`, which writes a Perfetto
+trace of the estimates (see [Profile a model](torq_lab_howto.md#profile-a-model)). The steps below
+do the same with `torq-compile`.
 
-- Download the MobileNetV2 INT8 MLIR model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2):
+- Download the MobileNetV2 INT8 TFLite model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2)
+  and convert it to TOSA bytecode, the compiler's input (this needs the `tflite` extra):
   ```shell
-  $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.mlir?download=true -o MobileNetV2_int8.mlir
+  $ curl -L https://huggingface.co/Synaptics/MobileNetV2/resolve/main/MobileNetV2_int8.tflite?download=true -o MobileNetV2_int8.tflite
+  $ tosa-converter-for-tflite MobileNetV2_int8.tflite --bytecode -o MobileNetV2_int8.mlirbc
   ```
 
-- Compile the model using torq-compile with the profiling flag:
-    ```shell
-    $ torq-compile MobileNetV2_int8.mlir -o model.vmfb --torq-enable-profiling --torq-dump-profiling=./trace.csv --torq-debug-info=./model_debug_info
-    ```
-> **Note:** The `--torq-debug-info` directory is later used to annotate runtime profiling results.
+- Compile it with profiling on. `--torq-dump-profiling` writes the estimates to a CSV file, and
+  `--torq-debug-info` the debug information used later to annotate a runtime profile:
+  ```shell
+  $ torq-compile MobileNetV2_int8.mlirbc -o model.vmfb --torq-enable-profiling --torq-dump-profiling=./trace.csv --torq-debug-info=./model_debug_info
+  ```
 
-- Understanding trace.csv Output
+- Read `trace.csv`: one line per DMA transfer, slice program or CSS program, in the order of the
+  NSS program. The times are in NPU cycles.
 
-  The `trace.csv` file contains a timeline of estimated execution steps, memory operations, and kernel invocations emitted during compile-time profiling.
-
-  **Column Breakdown:**
-
-  | Column   | Description                                                        |
-  |----------|--------------------------------------------------------------------|
-  | ID       | Unique identifier. Convention: DI# (DMA_IN), DO# (DMA_OUT), S# (compute op). |
-  | Start    | Start time in cycles of this operation.  |
-  | End      | End time in cycles.                                                |
-  | Location | MLIR source location that generated this operation. Helpful for tracing. |
-  | Op Type  | Type of operation — e.g., DMA_IN, DMA_OUT, fully_connected, etc.   |
+  | Column | Description |
+  |---|---|
+  | `taskId` | Index of the operation in the NSS program |
+  | `elapsed_time(cycles)` | Estimated duration |
+  | `timestamp(cycles)` | Estimated start, from the start of the program |
+  | `event` | `DMA In`, `DMA Out`, `CDMA LRAM to DTCM`, `CDMA LRAM to ITCM`, `CDMA DTCM to LRAM`, `Slice <n>` or `CSS` |
+  | `location` | Location in the source model of the operation, when known |
+  | `bytes` | Bytes transferred, for DMA events |
 
 
 ## Runtime Profiling
@@ -46,7 +47,7 @@ Runtime profiling records timestamped execution events when the model runs with 
 When you plan to annotate the runtime profile, compile with profiling and debug info enabled:
 
 ```shell
-$ torq-compile MobileNetV2_int8.mlir -o model.vmfb --torq-enable-profiling --torq-debug-info=model_debug
+$ torq-compile MobileNetV2_int8.mlirbc -o model.vmfb --torq-enable-profiling --torq-debug-info=model_debug
 ```
 
 Run the model with runtime profiling enabled:
@@ -57,7 +58,7 @@ $ torq-run-module --module=model.vmfb --input="1x224x224x3xi8=1" --torq_profile_
 
 ### Runtime CSV
 
-The `runtime.csv` file contains timestamped runtime events. This helps analyze actual performance, identify slow paths, and correlate them with model structure.
+The CSV file written by `--torq_profile_host` contains timestamped runtime events. This helps analyze actual performance, identify slow paths, and correlate them with model structure.
 
 | Column        | Description |
 |---------------|-------------|
@@ -69,10 +70,26 @@ The `runtime.csv` file contains timestamped runtime events. This helps analyze a
 
 ### Annotating Runtime Profiles
 
-Use `scripts/annotate_profiling.py` by passing the debug-info directory generated with `--torq-debug-info`, the runtime CSV produced by `--torq_profile_host`, and the output file to write.
+The simplest way to get an annotated profile is `torq-lab profile`: it compiles the model with
+profiling and debug info, runs it, annotates the runtime profile and writes a Perfetto viewer.
+See [torq.lab → Profiling](torq_lab.md#profiling).
+
+To annotate a profile you recorded with `torq-run-module`, use the
+[annotate_profiling.py](https://github.com/synaptics-torq/torq-compiler/blob/main/scripts/annotate_profiling.py)
+script of the torq-compiler repository. It is not installed by the wheels: download it, and
+install the `profile` extra of the compiler wheel, which it uses:
 
 ```shell
-$ python scripts/annotate_profiling.py model_debug model_profile.csv model_profile.pb
+$ curl -LO https://raw.githubusercontent.com/synaptics-torq/torq-compiler/main/scripts/annotate_profiling.py
+$ pip install "torq-compiler[profile]"
+```
+
+Pass it the debug-info directory generated with `--torq-debug-info`, the runtime CSV produced by
+`--torq_profile_host`, the output file to write, and the NPU frequency of the chip in MHz (1000
+for SL2610, 800 for SR200), which converts the cycles of the profile to time:
+
+```shell
+$ python annotate_profiling.py model_debug model_profile.csv model_profile.pb --npu-frequency-mhz 1000
 ```
 
 The output can be an annotated `.csv`, an `.xlsx` workbook, or a Perfetto `.pb` trace. Annotation enriches the runtime events with hardware-level details such as DMA operations, kernel launch times, slice usage, and source locations.
@@ -104,59 +121,3 @@ The trace shows each annotated event as a timeline slice, so you can visually in
 | timestamp_start | Start timestamp in μs |
 | timestamp_end | End timestamp in μs |
 | location | MLIR source location that generated this operation |
-
-
-## Profiling with the Test Framework
-
-When running tests on real hardware via pytest, you can combine runtime profiling with
-``--update-astra-runtime`` to get a profiling summary printed at the end of the session:
-
-```bash
-pytest tests/harness/test_onnx_model.py -k example-matmul_layer \
-  --torq-runtime-hw-type=astra_machina \
-  --torq-addr root@10.46.130.17 \
-  --torq-runtime-profiling-output-dir=./profile \
-  --update-astra-runtime \
-  --recompute-cache
-```
-
-At the end of the session, a **Host Profile Overview** section is printed with a
-summary extracted from the Perfetto ``.pb`` trace files:
-
-```
-====================== Host Profile Overview =======================
-  Model: conv2d_f4_s4_64x64x16_i16
-  ────────────────────────────────────────────────────────
-  WALL_TIME                       207.000ms
-  OVERALL                          12.845ms
-  Dma                             453.000µs  (3.53%)
-  Dma Only                         46.000µs  (0.36%)
-  Dma Total                       453.000µs  (3.53%)
-  Cdma                                  0ns  (0.00%)
-  Compute                         407.000µs  (3.17%)
-  Compute Only                          0ns  (0.00%)
-  Slice                           407.000µs  (3.17%)
-  Slice 0                         407.000µs  (3.17%)
-  Slice 1                         407.000µs  (3.17%)
-  Css                                   0ns  (0.00%)
-  Overlap                         407.000µs  (3.17%)
-  Idle                              6.000µs  (0.05%)
-  Host                                  0ns  (0.00%)
-  Host Copy                        12.386ms  (96.43%)
-```
-
-The summary dynamically displays all available metrics from the trace — no hard-coded
-list of keys. ``WALL_TIME`` is the end-to-end time measured on the host (including SSH
-overhead), while ``OVERALL`` and the breakdown rows come from the on-device trace.
-
-### Wall-time measurement
-
-When ``--update-astra-runtime`` is active, the framework first syncs your locally built
-``torq-run-module`` into your user-specific board path
-(``/home/root/iree-build-soc/<username>/torq-run-module``) and then measures wall-clock time
-around that remote invocation using Python's ``time.monotonic()``. The result is:
-
-- Logged during the test (``Wall time: 1.234s``)
-- Saved as ``wall_time.txt`` in the test results directory
-- Attached to the test report via ``record_property("wall_time", ...)``
-- Printed at the top of the Host Profile Overview summary

@@ -247,25 +247,27 @@ Order matters: pass inputs in the same order as the model’s signature.
 (converting-images-to-npy-or-bin)=
 ### Converting Images to .npy or .bin
 
-You can convert a PNG or JPEG image to `.npy` or `.bin` format using the provided tool.
-Just run:
+Convert a PNG or JPEG image to `.npy` or `.bin` with `torq-image-to-tensor`, a command of the
+compiler wheel. It reads and resizes the image with OpenCV, which the `image` extra installs:
 
 ```shell
-$ image_to_tensor.py --src=image.jpg --dst=input.npy --format=npy
+$ pip install "torq-compiler[image]"
+$ torq-image-to-tensor --src=image.jpg --dst=input.npy --format=npy --size=224x224
 ```
 or
 ```shell
-$ image_to_tensor.py --src=image.png --dst=input.bin --format=rgb
+$ torq-image-to-tensor --src=image.png --dst=input.bin --format=rgb
 ```
 
-- The script will automatically detect the image type and save the tensor in the desired format.
-- Make sure to match the output shape and dtype with your model’s requirements.
-- You can also specify the resize image size using the `--size` option (e.g., `--size=224x224`).
-- `.npy` and `.npy_bgr` outputs include a batch dimension by default. Use `--no-batch` if your model expects an unbatched tensor.
-- For more options, run:
-  ```shell
-  $ image_to_tensor.py --help
-  ```
+- `--format` is `npy` or `npy_bgr` (NumPy array), or `rgb`, `rgbp` (planar), `bgr`, `bgra`,
+  `nv12`, `nv21`, `nv15` (raw `.bin`). Without it, the extension of `--dst` is the format.
+- `--size=WxH` resizes the image; without it, the tensor has the size of the image.
+- `.npy` and `.npy_bgr` outputs are `uint8` with a batch dimension (`1xHxWx3`). Use `--no-batch`
+  if your model expects an unbatched tensor.
+- Match the shape and dtype your model expects. For a model with an `int8` input quantized as
+  `pixel / 255` (scale 1/255, zero point -128), the input is the pixel value minus 128:
+  `(np.load("input.npy").astype(np.int16) - 128).astype(np.int8)`.
+- For all options, run `torq-image-to-tensor --help`.
 
 For more information, run:
 ```shell

@@ -307,3 +307,23 @@ FPGA job, give the case the ``not_fpga_ci`` marker. For Keras cases, add its nam
 | A runtime profile of each test | ``--torq-runtime-profiling-output-dir DIR`` |
 | The time of each compiler pass | ``--torq-compile-time-profiling-output-dir DIR`` |
 | Where the time of each test goes (compile, reference, run) | ``--torq-step-timings FILE`` |
+
+On an Astra Machina board, add ``--update-astra-runtime`` to the runtime profile to also get a
+summary at the end of the session:
+
+```bash
+pytest tests/harness/test_onnx_model.py -k <case> \
+  --torq-runtime-hw-type=astra_machina \
+  --torq-addr root@<board address> \
+  --torq-runtime-profiling-output-dir=./profile \
+  --update-astra-runtime \
+  --recompute-cache
+```
+
+``--update-astra-runtime`` copies your local ``torq-run-module`` to a per-user path on the board
+(``/home/root/iree-build-soc/<username>/``) and measures the wall time of each run. The session
+ends with a **Host Profile Overview** per model, read from the Perfetto traces: ``WALL_TIME`` is
+the end-to-end time measured on the host (including SSH), ``OVERALL`` and the rows below it
+(DMA, slices, CSS, overlap, idle, host copies) come from the trace on the board. The wall time is
+also logged during the test, saved as ``wall_time.txt`` in the test results directory and
+attached to the test report as the ``wall_time`` property.

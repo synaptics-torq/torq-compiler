@@ -12,10 +12,6 @@ When compiling models, some operations may not be supported by the NSS. For thos
 
 Emulation allows users to test and validate CSS programs without requiring access to physical CSS hardware. By simulating the hardware environment we can compile and execute CSS binaries on a virtual RISC-V system.
 
-```{important}
-If you are using the provided Docker environment, all dependencies are already pre-installed. For other environments, please refer to [Getting Started](./getting_started.md) for the list of required libraries and packages.
-```
-
 Optionally, you can pass `--torq-disable-slices` to disable the use of NSS, so the entire model runs on the CSS.
 
 ##  Host Fallback
