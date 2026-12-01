@@ -92,7 +92,7 @@ static double cdmaThroughputFactor() {
 
 uint64_t cdmaTransferBytes(mlir::Value src) {
     auto shapedSrcType = mlir::dyn_cast<mlir::ShapedType>(src.getType());
-    return shapedSrcType ? static_cast<uint64_t>(getEncodedDataSizeElements(shapedSrcType)) : 0;
+    return shapedSrcType ? static_cast<uint64_t>(getEncodedDataSizeBytes(shapedSrcType)) : 0;
 }
 
 uint64_t estimateCdmaCycles(uint64_t bytes) {
