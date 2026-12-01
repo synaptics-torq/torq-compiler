@@ -1,5 +1,30 @@
 # Release Notes
 
+## Version 2.3.2 (2026-12-01)
+
+### Torq changes since v2.3.1
+
+#### Highlights
+- Torq for Astra Machina moves to [Astra SDK
+  v2.7.0](https://github.com/synaptics-astra/sdk/releases/tag/scarthgap_6.12_v2.7.0).
+- int8 convolutions followed by a transpose to NCHW and a per-channel bias compile again, and give the right results.
+
+#### Changed
+- Astra Machina: the Torq runtime and the NPU kernel module (`syna_npu.ko`) are built with the Astra SDK v2.7.0
+  toolchain (`scarthgap_6.12_v2.7.0`) and its kernel and driver sources, so use them with an Astra SDK v2.7.0 board
+  image.
+
+#### Fixed
+- int8 convolutions whose output goes through a transpose to NCHW before the per-channel bias add (a pattern the
+  default transpose layout optimization creates) failed to compile: the bias was built along the convolution's NHWC
+  channel axis instead of the NCHW one, and MLIR canonicalization aborted. When the convolution is a global depthwise
+  convolution (its kernel covers the whole input, so the output is 1x1), the results were also wrong: in a reduced
+  model, 251 of 256 int8 outputs were off on the SL2610 simulator. Results now match bit for bit with the transpose
+  optimization on and off, on an SL2619 board and on the SL2610 and SR200 simulators.
+
+**Full Changelog**: https://github.com/synaptics-torq/torq-compiler/compare/v2.3.1...v2.3.2
+
+
 ## Version 2.3.1 (2026-11-15)
 
 ### Torq changes since v2.3.0
