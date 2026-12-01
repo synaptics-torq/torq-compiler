@@ -3,7 +3,7 @@ name: AWS FPGA
 on:
   workflow_call:
     inputs:
-      docker_image_fpga_tests_name:
+      docker_image_tests_name:
         type: string
         required: true
     secrets:
@@ -23,10 +23,21 @@ env:
   GENERATE_STATUS_REPORT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name || '', 'generate-test-status-report') && 'true' || 'false' }}
   DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test_aws_fpga:    
     name: Test on FPGA for ${{ matrix.chip }}
-    runs-on: ${{ format('torq-fpga-{0}-{1}', github.run_id, github.run_attempt) }}    
+    runs-on: torq-fpga
+
+    container:
+      image: ${{ inputs.docker_image_tests_name }}
+      options: >-
+        --privileged --cap-add=SYS_ADMIN
+        --volume=/usr/local/bin:/host-fpga-bin:ro
+        --volume=/usr/local/lib:/host-fpga-lib:ro
 
     timeout-minutes: 50
 
@@ -51,6 +62,17 @@ jobs:
         with:
           lfs: true
           submodules: false
+
+      - name: Expose host FPGA management tools
+        run: |
+          tools_dir=$GITHUB_WORKSPACE/fpga-tools
+          mkdir -p "$tools_dir/bin" "$tools_dir/lib"
+          for tool in /host-fpga-bin/fpga-*; do
+            ln -s "$tool" "$tools_dir/bin/${tool##*/}"
+          done
+          ln -s /host-fpga-lib/libfpga_mgmt.so.1.0.0 "$tools_dir/lib/libfpga_mgmt.so.1"
+          echo "$tools_dir/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$tools_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials
         uses: ./.github/actions/configure-aws-credentials

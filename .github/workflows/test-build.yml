@@ -60,7 +60,7 @@ jobs:
     if: ${{ !failure() && !cancelled() && inputs.test_aws_fpga }}
     uses: ./.github/workflows/test-aws-fpga.yml
     with:
-      docker_image_fpga_tests_name: ${{ inputs.docker_image_fpga_tests_name }}
+      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
