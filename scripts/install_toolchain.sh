@@ -13,10 +13,10 @@ fi
 
 # Install Synaptics Astra Toolchain if not present
 TOOLCHAIN_DIR="$1"
-TOOLCHAIN_VERSION="scarthgap_6.12_v2.4.0"
+TOOLCHAIN_VERSION="scarthgap_6.12_v2.7.0"
 TOOLCHAIN_VERSION_FILE="${TOOLCHAIN_DIR}/.astra_toolchain_release"
 FILE="sl2619_scarthgap-poky-glibc-x86_64-astra-media-cortexa55-sl2619-toolchain-5.0.9.sh"
-HASH="4429ec1c5eb092e1a53e943f133e897b"
+HASH="31a95c3587408a2f9d057684de163e5c"
 URL="https://github.com/synaptics-astra/sdk/releases/download/${TOOLCHAIN_VERSION}"
 
 if [ -d "$TOOLCHAIN_DIR" ] && { [ ! -f "$TOOLCHAIN_VERSION_FILE" ] || [ "$(cat "$TOOLCHAIN_VERSION_FILE")" != "$TOOLCHAIN_VERSION" ]; }; then
