@@ -27,7 +27,7 @@ To see the tests a command would run, add ``--collect-only -q``.
 
 To run tests on a board (physical or emulated), first ensure adb is working: `adb devices`
 lists the board. To start emulated boards, see the
-[Astra SL emulator](../user-manual/torq_lab.md#astra-sl-emulator). Then acquire a connection
+[Run a model on the emulator](../user-manual/torq_lab_howto.md#run-a-model-on-the-emulator). Then acquire a connection
 to the board, once (this is persistent across reboots as long as the board name doesn't
 change):
 
@@ -69,6 +69,64 @@ $ pytest tests/ops/test_tosa_ops.py -m ci -k add
 ```
 
 On a physical board, add `--torq-runtime-hw-type astra_machina`.
+
+## Flash a bench board
+
+`torq-lab burn` installs an Astra SDK firmware image on lab boards through U-Boot, when the board
+runs an older build (the `test-image-burn.yml` workflow runs it on the CI bench). It needs a bench
+set up for it:
+
+- a Linux computer that serves TFTP (default root `/tftproot`) on `eth0` or `eth1`;
+- the boards' serial consoles connected to this computer;
+- a NetBooter power switch for each board, and the `netbooter` command on `PATH`;
+- `pip install "torq-compiler[burn]"`.
+
+Describe the boards in an INI file, one section per board (default `~/cases/env_config.ini`, or
+set `CONFIG_PATH`):
+
+```ini
+[board1]
+serial_port = /dev/ttyUSB0
+netbooter_ip = 192.168.1.50
+outlet = 1
+```
+
+Then flash a firmware build, named by its build version (`YYYYMMDDHHMM`) and profile, from your
+firmware file server:
+
+```shell
+$ torq-lab burn --astra-version 202611181200 --profile sl2619_oobe_scarthgap \
+    --image-base-url https://<firmware server>/
+```
+
+or give the URL of the firmware archive (`.zip` or `.tar.gz`) with `--image-url`.
+
+`burn` flashes the first board whose serial port is connected; set `BOARD=all` to flash all of
+them, or `BOARD=<section>` for one. `--force-flash` flashes even when the board already runs that
+build.
+
+Options (source: `torq-lab burn --help` and `torq.lab.burn.tool`):
+
+| Option | Description |
+|---|---|
+| `--astra-version YYYYMMDDHHMM` | Firmware build version |
+| `--profile PROFILE` | Build profile (default `sl2619_oobe_scarthgap`) |
+| `--image-base-url URL` | Firmware file server, with `--astra-version` and `--profile` |
+| `--image-url URL` | Firmware archive (`.zip` or `.tar.gz`); overrides the three options above |
+| `--force-flash` | Flash even when the board runs the same or a newer build |
+
+| Variable | Description |
+|---|---|
+| `CONFIG_PATH` | Board configuration file (default `~/cases/env_config.ini`) |
+| `BOARD`, `SECTION` | Board to flash: a section name, or `BOARD=all`. Default: the first board whose serial port is connected |
+| `TFTP_ROOT` | TFTP root where images are staged (default `/tftproot`) |
+| `OUTPUT_DIR` | Logs and `platforminfo.json` (default: current directory) |
+| `USE_PDU_AC` | `0` to not power-cycle the board with the NetBooter (default `1`) |
+| `BUILD_VERSION`, `PROFILE`, `IMAGE_URL`, `IMAGE_BASE_URL`, `FORCE_FLASH` | Defaults of the options |
+
+Each section of the configuration file needs `serial_port`, `netbooter_ip` and `outlet`, and can
+set `build_version` and `profile`. Exit codes: `0` flashed or up to date, `1` failure, `11`
+configuration error, `12` no answer on the serial console.
 
 ## Add a test case
 

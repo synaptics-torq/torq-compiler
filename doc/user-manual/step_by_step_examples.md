@@ -1,8 +1,10 @@
-# Step-by-Step Model Deployment Examples
+# Compile and Run with torq-compile and torq-run-module
 
-This guide walks through converting, compiling, and running ML models on a Torq device.
+This guide is for advanced users who drive the compiler and the runtime tools themselves: it
+converts, compiles and runs models with `torq-compile` and `torq-run-module`, the tools that
+`torq-lab` calls. For most tasks, `torq-lab` is simpler: see [Getting Started](getting_started.md).
 
-Install the compiler and runtime wheels first as described in the [Quickstart pip setup](getting_started.md#python-wheel-pip).
+Install the compiler and runtime wheels first, as described in [Installation](installation.md).
 
 ## Prepare Model (Convert to MLIR)
 

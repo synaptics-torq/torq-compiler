@@ -29,7 +29,7 @@ GitHub release assets:
 - Available for supported x86-64 hosts and aarch64 boards
 
 Install both wheels when compiling and running models on the host. See
-[Getting Started](./getting_started.md) for installation instructions.
+[Installation](./installation.md) for installation instructions.
 
 ## System Requirements
 
@@ -40,7 +40,7 @@ Install both wheels when compiling and running models on the host. See
   [Compiling Models for Synaptics SoCs](./custom_hw.md))
 
 ## Getting Started
-Refer to the [Getting Started](./getting_started.md) for installation and setup instructions. Ensure your system meets the requirements above before proceeding.
+Start with the [Getting Started](./getting_started.md) tutorial, which installs the wheels and runs a first model. Ensure your system meets the requirements above before proceeding.
 
 ## Support and Contact
 For technical support, questions, or to report issues, please contact your Synaptics support representative or use the available support channels.

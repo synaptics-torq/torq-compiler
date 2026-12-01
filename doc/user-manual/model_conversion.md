@@ -61,7 +61,7 @@ $ torq-convert-static tflite -i model.tflite -o model_static.tflite
 
 #### MobileNetV2 TFLite Example
 
-- If not yet done, activate the Python environment as explained in [Getting Started](./getting_started.md).
+- If not yet done, activate the Python environment as explained in [Installation](./installation.md).
 
 - Convert the model to TOSA using the following command:
 
@@ -129,7 +129,7 @@ IREE provides an ONNX importer that converts ONNX models into a text-based MLIR 
 **Compiler wheel users:** ONNX importing requires the `onnx` extra. Install with: `pip install "torq-compiler[onnx]"`
 ```
 
-- If not yet done, activate the Python environment as explained in [Getting Started](./getting_started.md).
+- If not yet done, activate the Python environment as explained in [Installation](./installation.md).
 
 - Run the IREE importer to convert an ONNX model to MLIR:
 

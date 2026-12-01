@@ -154,19 +154,45 @@ TORQ_MPACT_SIMULATOR_LIB:FILEPATH=YOUR_TORQ_DIR/third_party/coralnpu/mpact/bazel
 
 ## Download pre-built QEMU and Astra SL image
 
-To run the Astra SL QEMU machine, download the pre-built QEMU binary and prepared
-Astra SL image. From the repository root:
+To run the Astra SL QEMU machine, install its system dependencies (QEMU needs some that
+an older install may lack), then download the pre-built QEMU binary and prepared Astra SL
+image. From the repository root:
 
 ```{code} shell
+$ sudo ./scripts/install_dependencies.sh
 $ export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
 $ python3 -m torq.lab emulator install
 $ python3 -m torq.lab emulator image pull astra-sl
 ```
  For a private fork, set `GITHUB_TOKEN` to a token with read access to the 
- repository's contents, orauthenticate with `gh auth login`.
+ repository's contents, or authenticate with `gh auth login`.
 
 To use QEMU and the guest image from a specific GitHub Actions run, pass
 `--run RUN_ID` to both commands.
+
+To run the tests on emulated boards:
+
+1. Start the emulator; add `--num-instances N` for N boards, to run tests in parallel:
+
+   ```{code} shell
+   $ torq-lab emulator start
+   ```
+
+2. Point pytest to the emulated boards. Disconnect any physical board first: `acquire` takes
+   every board that `adb devices` lists.
+
+   ```{code} shell
+   $ torq-lab boards acquire
+   ```
+
+3. Install the kernel driver and the runtime on the boards. Do this after each emulator start:
+
+   ```{code} shell
+   $ torq-lab boards setup
+   ```
+
+`pytest` then sends the tests to the emulated boards, with no extra option. To work on a board
+itself, use `adb shell` or its serial console, `torq-lab emulator serial`.
 
 To build QEMU from sources instead, use the following steps:
 
@@ -186,8 +212,9 @@ $ ./scripts/build_qemu.sh
 
 ```
 
-See the [emulator user guide](../user-manual/torq_lab.md#astra-sl-emulator)
-for local archives, custom ports, and other options.
+See [Run a model on the emulator](../user-manual/torq_lab_howto.md#run-a-model-on-the-emulator)
+and the [emulator reference](../user-manual/torq_lab_reference.md#emulator) for local archives,
+custom ports, and other options.
 
 ## Build compiler and runtime for host
 

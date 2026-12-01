@@ -10,7 +10,7 @@ Run `debug` with the same model and options as the failing compile:
 torq-lab debug model.onnx --work-dir model-debug
 ```
 
-It accepts `.onnx`, `.tflite`, and `.mlir` files. Install `torq-lab` with the [compiler wheel](torq_lab.md#installation). You can also invoke it as `python -m torq.lab debug`.
+It accepts `.onnx`, `.tflite`, and `.mlir` files. Install `torq-lab` with the [compiler wheel](installation.md). You can also invoke it as `python -m torq.lab debug`.
 
 Keep target and compiler options when reproducing a failure:
 

@@ -3,7 +3,7 @@
 A guide for finding the best execution configuration (NSS/CSS/Host) for each operation in a model.
 
 ```{note}
-Also available as `torq-lab gen_config <discover|run|view|edit|quantize>` — see [torq.lab](torq_lab.md#delegated-commands). Every option below works the same way under either form.
+Also available as `torq-lab gen_config <discover|run|view|edit|quantize>` — see [Choose where each operation runs](torq_lab_howto.md#choose-where-each-operation-runs). Every option below works the same way under either form.
 ```
 
 ---
@@ -63,7 +63,7 @@ pip install torq-runtime
 
 This puts the `torq-gen-config` command on your `PATH`, ready to use — no
 source checkout or environment setup is required. See
-[Getting Started](getting_started.md) for all installation options.
+[Installation](installation.md) for all installation options.
 
 ### Example: SqueezeNet 1.0
 
@@ -1048,4 +1048,4 @@ torq-gen-config edit --model model.onnx --list conv
 torq-gen-config quantize --model model.onnx --output model.int8.onnx
 ```
 
-For the `static`/`dynamic`/`weights` quantization methods with sensitivity analysis, use `torq-lab quantize` / `torq-lab analyze` (or `torq-quantize-model`) instead — see [torq.lab](torq_lab.md#delegated-commands).
+For the `static`/`dynamic`/`weights` quantization methods with sensitivity analysis, use `torq-lab quantize` / `torq-lab analyze` (or `torq-quantize-model`) instead — see [Model preparation commands](torq_lab_reference.md#model-preparation-commands).

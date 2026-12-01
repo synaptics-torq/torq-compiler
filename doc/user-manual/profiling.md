@@ -72,7 +72,7 @@ The CSV file written by `--torq_profile_host` contains timestamped runtime event
 
 The simplest way to get an annotated profile is `torq-lab profile`: it compiles the model with
 profiling and debug info, runs it, annotates the runtime profile and writes a Perfetto viewer.
-See [torq.lab → Profiling](torq_lab.md#profiling).
+See [Profile a model](torq_lab_howto.md#profile-a-model).
 
 To annotate a profile you recorded with `torq-run-module`, use the
 [annotate_profiling.py](https://github.com/synaptics-torq/torq-compiler/blob/main/scripts/annotate_profiling.py)

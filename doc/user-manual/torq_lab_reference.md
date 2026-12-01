@@ -1,0 +1,302 @@
+# torq-lab Reference
+
+The commands, options and files of `torq-lab`, for looking things up. Each section names its
+source of truth: when this page and the source disagree, the source is right (and this page needs
+a fix). For how they fit together, see [How torq-lab Works](torq_lab.md); for tasks, see the
+[How-to Guides](torq_lab_howto.md).
+
+## Commands
+
+Source: `torq-lab --help`.
+
+```shell
+$ torq-lab <command> [model] [options]
+$ python -m torq.lab <command> [model] [options]     # the same
+$ torq-lab                                           # interactive mode
+```
+
+| Command | Does |
+|---|---|
+| `compile` | Compile a model to a `.vmfb` |
+| `run` | Compile if needed, then run the model |
+| `verify` | Compile and run if needed, then compare the outputs with a reference |
+| `profile` | Compile and run if needed, with profiling on; write the profile |
+| `inspect` | Describe a `.vmfb`, `.mlir`, `.onnx` or work directory, and print the next commands |
+| `debug` | Diagnose a compile failure (see [Debugging compile errors](debugging_compile_errors.md)) |
+| `gen_config` | Per-layer executor discovery; the same as `torq-gen-config` (see [torq-gen-config](torq-gen-config.md)) |
+| `quantize`, `analyze`, `convert_dtype`, `convert_static` | Write a prepared model (see [Model preparation commands](#model-preparation-commands)) |
+| `emulator` | Install and run the Astra SL emulator (see [emulator](#emulator)) |
+| `boards` | Manage ADB boards and install the runtime on them (see [boards](#boards)) |
+
+`model` is a `.onnx`, `.tflite` or `.mlir` model (imported and compiled when needed) or a `.vmfb`
+(`run`, `verify`, `profile`, `inspect`). It can come from `--config` instead. The model
+preparation, `emulator` and `boards` commands take no `model`: each has its own options
+(`torq-lab <command> --help`).
+
+## Options
+
+Source: `torq-lab <command> --help`. Each group applies to the commands in its title.
+
+**Common** (all model commands)
+
+| Option | Description |
+|---|---|
+| `--config PATH` | JSON configuration file; repeat to layer them, later wins (see [Configuration keys](#configuration-keys)) |
+| `--work-dir DIR` | Work directory (default `./<model-stem>-run`) |
+| `--timeout SECONDS` | Time limit of each tool run (compile, run, each remote command), not of the whole command. Default: none; 15 s for each remote command; 600 s for `debug` |
+| `--reuse-work-dir` | Run into an existing work directory instead of a new one with a suffix |
+| `--no-auto-debug` | Don't diagnose a compile failure (the diagnosis compiles again) |
+
+**Target and compile** (`compile`, `debug`, `run`, `verify`, `profile`)
+
+| Option | Description |
+|---|---|
+| `--runtime-hw-type TYPE` | Where the model runs: `sim` (default, the Torq simulator on this computer) or `astra_machina` (a board). Also sets the compile for that target |
+| `--chip CHIP` | Chip to compile for, passed as `--torq-hw` (default `SL2610`; see [Compiling Models for Synaptics SoCs](custom_hw.md)) |
+| `--compiler-option=OPT` | Extra `torq-compile` option (repeatable) |
+| `--dump-ir` | Save the IR after each compiler pass in `<work-dir>/debug/ir` |
+| `--dump-phases` | Save the compilation phases in `<work-dir>/phases` |
+| `--profile-compile` | Add the compiler's time estimates to the profile |
+| `-o, --output PATH` | `compile` only: path of the `.vmfb` (default `<work-dir>/<model-stem>.vmfb`) |
+| `--probe`, `--bisect` | `debug` only: try compiler options; compile each ONNX layer alone |
+
+**Run** (`run`, `verify`, `profile`)
+
+| Option | Description |
+|---|---|
+| `--input-npy PATH` | Input `.npy` file, one per model input, in order |
+| `--random-inputs` | Generate random inputs |
+| `--seed N` | Seed of the random inputs (default `1234`) |
+| `--input-spec SPEC`, `--output-spec SPEC` | Tensor type of each input or output, such as `1x224x224x3xi8`, for a `.vmfb` with no `manifest.json` or `.mlir` next to it |
+| `--function NAME` | Function to run (default: read from the model, else `main`) |
+| `--runtime-option=OPT` | Extra `torq-run-module` option (repeatable) |
+| `--convert-io-dtypes ...` | The `.vmfb` was compiled with `--torq-convert-dtypes --torq-convert-io-dtype`: `all`, `input:IDX`, `output:IDX`, or all but `!input:IDX` / `!output:IDX` |
+
+**Verification** (`verify`)
+
+| Option | Description |
+|---|---|
+| `--golden PATH ...` | Expected outputs, one `.npy` per output |
+| `--reference onnx:PATH` | Compute the expected outputs with this ONNX model; `onnx` alone uses the model's own ONNX source. Default for an `.onnx` model without `--golden` |
+
+The reference runs with ONNX Runtime; when ONNX Runtime can't run a node (some bf16 ops),
+`torq-lab` uses its own numpy implementation. Put `--golden` after the model: a model path after
+`--golden` is read as one more golden file.
+
+**Board** (`run`, `verify`, `profile`)
+
+| Option | Description |
+|---|---|
+| `--remote ADDR` | `adb` (first ADB device), an ADB serial, `user@host` or a host name (SSH) |
+| `--remote-port PORT` | SSH port (default `22`) |
+| `--remote-key PATH` | SSH private key |
+| `--remote-runner PATH` | Path of `torq-run-module` on the board (default: the board's `PATH`) |
+| `--stage-runner PATH` | Local `torq-run-module` to copy to the board |
+
+**Output** (model commands)
+
+| Option | Description |
+|---|---|
+| `--print-plan` | Print what the command would do, and stop |
+| `--json` | Print the result as one JSON object |
+
+**inspect**: `--artifact MANIFEST` (read this manifest), `--source MODEL` (read the I/O from this
+`.mlir` or `.onnx`), `--function NAME`.
+
+## Exit codes
+
+Source: `torq.lab.cli.commands`.
+
+| Code | Model commands | `debug` |
+|---|---|---|
+| `0` | Success; for `verify`, the outputs match | The model compiles |
+| `1` | A tool failed, or `verify` has no reference | Diagnosed failure |
+| `2` | `verify`: the outputs don't match the reference (or there are none) | Invalid usage |
+
+## How inspect finds a model's description
+
+Source: `torq.lab.pipeline.artifacts.describe`. `inspect`, `run` and `verify` take the function,
+inputs and outputs of a `.vmfb` from the first source that has them, and `inspect` shows which:
+
+1. the manifest given with `--artifact`;
+2. a `manifest.json` next to the model;
+3. a `.mlir` or `.onnx` next to the `.vmfb`, or given with `--source`;
+4. `--input-spec` and `--output-spec`.
+
+If none names the function, it is `main` (shown as a guess).
+
+## Model preparation commands
+
+Source: `torq-lab <command> --help`. Each command is also installed as its own tool, with the same
+options: `torq-quantize-model`, `torq-convert-dtype`, `torq-convert-static`.
+
+**`quantize static -i IN -o OUT`**: int8 with calibration (`-o` defaults to `<in-stem>.int8.onnx`).
+
+| Option | Description |
+|---|---|
+| `--num-calib N` | Number of random calibration samples (default 20) |
+| `--per-channel` | Per-channel weight quantization |
+| `--full-integer` | Integer model inputs and outputs (no input Q, no output DQ) |
+| `--quant-format {qdq,qoperator,hybrid}` | ONNX quantization format (default `qdq`); `hybrid` uses `qoperator` for the ops it supports well and `qdq` for the others |
+| `--quant-dtype A8W8` | Activation and weight types (only `A8W8`) |
+| `--quantize-only-ops OPS ...`, `--quantize-only-nodes NODES ...` | Quantize only these op types or nodes |
+| `--exclude-nodes NODES ...` | Don't quantize these nodes (for example the list `analyze` writes) |
+
+**`quantize dynamic -i IN -o OUT`**: int8 without calibration, with ONNX Runtime. Options:
+`--quantize-only-ops`, `--quantize-only-nodes`, `--exclude-nodes`, `--skip-preprocess`,
+`--uint8-weights`, `--per-tensor`.
+
+**`quantize weights -i IN -o OUT`**: weight-only int4, int8 or bf16 quantization of `MatMul`
+weights, for LLMs. Needs `--bits` or `--config`.
+
+| Option | Description |
+|---|---|
+| `--bits {4,8,16}` | Bit width of all layers (16 is bf16) |
+| `--block-size N` | Block size (default 32) |
+| `--config PATH` | Per-layer bit widths, written by `analyze weights` |
+| `--dequantize-weights` | Write a bf16 model with the dequantized weights |
+| `--skip-layers SUBSTR ...` | Leave these layers alone (for example `lm_head`) |
+
+**`analyze {static,dynamic,weights} -i IN -o REPORT`**: how much accuracy each node (or layer)
+loses when quantized. `static` and `dynamic` take `--exclude-output PATH` and `--exclude-class
+{MEDIUM,HIGH,CRITICAL}` (default `HIGH`) to write the list of nodes for `--exclude-nodes`, plus
+`--op-types` (default `MatMul Gemm`), `--skip-nodes`, `--calibration-data NPZ` and `--seed`.
+`weights` needs `--embeddings NPY` and writes the per-layer configuration with
+`--config-output PATH`; see `torq-lab analyze weights --help` for its prompt and threshold
+options.
+
+**`convert_dtype onnx -i IN -o OUT -d DTYPE`**: convert an ONNX model to `bf16`, `fp16`, `int32`,
+`int16` or `int8`.
+
+| Option | Description |
+|---|---|
+| `--convert-io` | Also convert the model inputs and outputs |
+| `--opset N` | ONNX opset (default 22; bf16 needs a recent one) |
+| `--max-float X` | Refuse constants larger than this (default 1e9) |
+| `--bf16-rounding {nearest,truncate}` | Rounding of fp32 constants to bf16 (default `nearest`) |
+| `--enforce-io-casts` | Keep the int64 operands that ONNX requires (Reshape shape, Slice parameters) in int64 |
+| `--strip-unused-outputs` | Remove unused node outputs (may break nodes such as TopK) |
+| `--torq-onnx-finalize` | Torq post-processing of the ONNX model (shape inference, IR version) |
+| `--modelopt` | Convert with TensorRT modelopt |
+
+**`convert_static tflite -i IN -o OUT`**: give a TFLite model its default static shapes. Needs the
+`tf` extra.
+
+## emulator
+
+Source: `torq-lab emulator <command> --help`.
+
+| Command | Does |
+|---|---|
+| `install` | Download and install QEMU |
+| `image pull astra-sl` | Download the Astra SL board image |
+| `start` | Start emulated boards and wait until ADB reaches them; prints `adb_devices=...` |
+| `status` | Show each board (zero-based ID), its QEMU process and its ADB and SSH ports |
+| `logs [ID] [-f]` | Print the QEMU and console log of a board (default `0`); `-f` follows it |
+| `serial [ID]` | Attach to the serial console of a running board (Ctrl+] detaches) |
+| `stop` | Stop the emulated boards |
+
+| Option | Commands | Description |
+|---|---|---|
+| `--release TAG` | `install`, `image pull` | Release to download from (default `snapshot`) |
+| `--archive PATH` | `install`, `image pull` | Install from a local `.tar.gz` or `.zip` |
+| `--output-dir DIR` | `install`, `image pull` | Where to install (default `$XDG_CACHE_HOME/torq/emulator`, or `~/.cache/torq/emulator`) |
+| `--num-instances N` | `start` | Number of boards (default 1) |
+| `--adb-port-base PORT`, `--ssh-port-base PORT` | `start` | First ADB and SSH ports (default 5555 and 2222, one more per board) |
+| `--image DIR` | `start` | Image directory (default: the installed `astra-sl`) |
+| `--qemu-bin-dir DIR` | `start` | Directory of `qemu-system-aarch64` (default: the installed one) |
+| `--timeout SECONDS` | `start` | How long to wait for ADB (default 600) |
+| `--log-dir DIR` | all but `install`, `image` | Logs and process state (default `~/.cache/qemu_logs`); give the same to every command |
+
+Environment variables `QEMU_COUNT`, `ADB_PORT_BASE`, `SSH_PORT_BASE`, `QEMU_BUILD_DIR` and
+`QEMU_LOG_DIR` set the same defaults; options override them.
+
+## boards
+
+Source: `torq-lab boards <command> --help`. These commands work on ADB boards, physical or
+emulated. The other `boards` commands are for the Synaptics CI.
+
+| Command | Does |
+|---|---|
+| `acquire` | Record an allocation: all boards that `adb devices` lists as `device`, or those given with `--adb-device SERIAL` (repeatable) |
+| `wait` | Check that the boards of the allocation are connected and ready |
+| `setup` | Install `torq-run-module` (as `/tmp/torq-run-module`) and the kernel driver on each board |
+| `connect` | Open a shell on a free board; the board is locked until the shell exits |
+| `release` | Delete the allocation (doesn't stop emulators or uninstall anything) |
+
+The allocation is in `~/.config/torq-control.json`; every command takes `--control-file PATH`
+for another one. Release an allocation before acquiring a new one in the same file.
+
+`setup` takes the runtime from one of:
+
+| Option | Source |
+|---|---|
+| none | The `snapshot` release |
+| `--release TAG` | A release |
+| `--archive PATH` | A local `astra-release.tar.gz` |
+| `--local-runner-path PATH` (and `--local-ko-path PATH`) | Your own `torq-run-module` (and kernel module); without `--local-ko-path` the driver isn't changed |
+
+`--repo OWNER/REPO` downloads from another repository (default
+`synaptics-torq/torq-compiler`).
+
+## Configuration keys
+
+Source: `PipelineConfig` in `torq.lab.pipeline.workflow` and `RemoteTarget` in
+`torq.lab.pipeline.remote`. A configuration file is a JSON object with these keys, the same names
+as the options:
+
+| Key | Option |
+|---|---|
+| `model_path`, `work_dir` | `model`, `--work-dir` |
+| `chip`, `runtime_hw_type` | `--chip`, `--runtime-hw-type` |
+| `compiler_options`, `runtime_options` | `--compiler-option`, `--runtime-option` (lists) |
+| `function`, `timeout`, `reuse_work_dir` | `--function`, `--timeout`, `--reuse-work-dir` |
+| `random_inputs`, `input_seed`, `input_npy` | `--random-inputs`, `--seed`, `--input-npy` (list) |
+| `input_specs`, `output_specs`, `convert_io_dtypes` | `--input-spec`, `--output-spec`, `--convert-io-dtypes` (lists) |
+| `expected_output_npy`, `reference` | `--golden` (list), `--reference` |
+| `dump_ir`, `dump_phases`, `profile_compile` | `--dump-ir`, `--dump-phases`, `--profile-compile` |
+| `remote.address`, `remote.port`, `remote.private_key` | `--remote`, `--remote-port`, `--remote-key` |
+| `remote.remote_runner_path`, `remote.stage_runner` | `--remote-runner`, `--stage-runner` |
+| `gen_config.*` | Options of `torq-gen-config` only (for example `skip_mode`, `collect_timing`); `torq-lab` ignores them |
+
+## Work directory
+
+Source: `torq.lab.pipeline.workflow`.
+
+```
+<work-dir>/
+├── <model-stem>.mlir   # the imported model (ONNX and TFLite)
+├── <model-stem>.vmfb   # the compiled model
+├── manifest.json       # what the run used and produced
+├── inputs/             # the inputs, as .bin (and .npy)
+├── outputs/            # output_<i>.bin, raw tensors
+├── debug/              # compiler debug information; ir/ with --dump-ir; diagnosis files
+├── phases/             # --dump-phases
+├── profiles/<date>/    # host_profile.csv, Perfetto traces, perfetto_viewer.html
+└── remote/             # files staged for a board run
+```
+
+`manifest.json` has three parts: `config` (the configuration of the run, usable as a `--config`
+file), `results` (the commands, times, outputs, profiles, comparison and diagnosis) and
+`artifact` (function, inputs and outputs, chip, compile command, source: what `inspect` reads).
+It contains the absolute paths of the run: remove them before sharing it.
+
+## Python API
+
+Source: the modules below.
+
+| Module | Contents |
+|---|---|
+| `torq.lab.pipeline.workflow` | `PipelineConfig`, `ModelPipeline` (`ensure_vmfb`, `run`, `verify_outputs`, `profile`, `write_manifest`), `load_config` |
+| `torq.lab.pipeline.remote` | `RemoteTarget`: pass one to `ModelPipeline` to run on a board |
+| `torq.lab.pipeline.artifacts` | `describe(path)`: what `inspect` prints, as an `ArtifactInfo` |
+| `torq.lab.verification.compare` | `compare_outputs(observed, expected)`: a `ComparisonResult` with `passed` and `reason` |
+| `torq.lab.verification.reference` | `onnx_reference_outputs(model, inputs)`: the reference outputs of an ONNX model |
+| `torq.lab` | `LabError`, the base class of the errors |
+
+```python
+from torq.lab.pipeline.workflow import PipelineConfig, load_config
+
+config = PipelineConfig.from_file("model-run/manifest.json")         # repeat a run
+config = PipelineConfig.from_dict(load_config(["base.json", "board.json"]))
+```
