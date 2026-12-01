@@ -9,6 +9,7 @@
 #include "iree/base/tooling/flags.h"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <queue>
@@ -22,6 +23,14 @@ namespace synaptics {
 
 IREE_FLAG(string, torq_profile_host, "", "Create host profiling log in the specified file");
 
+namespace {
+// Set when the log is closed, i.e. when the static TorqEventLog is destroyed at exit. A plain
+// atomic outside the log, so that it can still be read after that: profiling scopes may still
+// run then (e.g. buffers released during shutdown), and must neither use the destroyed log nor
+// reopen, and so truncate, the profile file.
+std::atomic<bool> eventLogClosed{false};
+}  // namespace
+
 TorqEventLog& TorqEventLog::get() {
     static TorqEventLog instance;
     
@@ -33,7 +42,7 @@ TorqEventLog& TorqEventLog::get() {
 }
 
 bool TorqEventLog::isProfilingEnabled() {
-    return FLAG_torq_profile_host[0] != '\0';
+    return FLAG_torq_profile_host[0] != '\0' && !eventLogClosed.load(std::memory_order_acquire);
 }
 
 bool TorqEventLog::open(std::string profilingFile) {
@@ -120,6 +129,7 @@ void TorqEventLog::flush() {
 }
 
 void TorqEventLog::close() {
+    eventLogClosed.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(events_mutex_);
 
     if (profilingFile_.is_open()) {
@@ -148,6 +158,13 @@ void TorqDispatchEventLog::close() {
     }
 
     closed_ = true;
+
+    // a scope still open when the log closed: its events can't be written any more
+    if (eventLogClosed.load(std::memory_order_acquire)) {
+        delete events_;
+        events_ = nullptr;
+        return;
+    }
 
     events_->events.push_back({
         std::chrono::steady_clock::now(),

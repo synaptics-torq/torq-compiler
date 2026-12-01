@@ -63,6 +63,22 @@ class InvocationEventData:
     event_data: List[EventData] = field(default_factory=list)
 
 
+# The HAL calls that bound a run: the total duration of a run goes from the first to the last of
+# them. The runtime also profiles other HAL calls (buffer allocation and release, command buffer
+# creation, ...): those are kept only when they are inside this window, because they also happen
+# while the model is loaded and when it is unloaded.
+HAL_WINDOW_SCOPES = (
+    "__HAL_QUEUE_EXECUTE__",
+    "__HAL_COMMAND_BUFFER_DISPATCH__",
+    "__HAL_COMMAND_BUFFER_COPY_BUFFER__",
+)
+
+
+def is_hal_detail_scope(dispatch_name: str) -> bool:
+    """True for a profiled HAL call that doesn't bound the run (see HAL_WINDOW_SCOPES)."""
+    return dispatch_name.startswith("__HAL") and dispatch_name not in HAL_WINDOW_SCOPES
+
+
 def parse_profiling_log(profiling_file: str, time_scale: float = None) -> List[InvocationEventData]:
     """
     Parse the profiling log produced by the runtime (with --torq_profile_host) and return

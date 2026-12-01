@@ -322,21 +322,24 @@ static iree_status_t iree_hal_torq_device_create_command_buffer(
     iree_hal_command_category_t command_categories,
     iree_hal_queue_affinity_t queue_affinity, iree_host_size_t binding_capacity,
     iree_hal_command_buffer_t** out_command_buffer) {
-
+  void* profile_scope =
+      iree_hal_torq_profile_scope_begin("__HAL_DEVICE_CREATE_COMMAND_BUFFER__");
+  iree_status_t status;
   if (iree_all_bits_set(mode,
                         IREE_HAL_COMMAND_BUFFER_MODE_ALLOW_INLINE_EXECUTION)) {
-    return iree_hal_torq_command_buffer_create(
+    status = iree_hal_torq_command_buffer_create(
         iree_hal_device_allocator(base_device), mode, command_categories,
         queue_affinity, binding_capacity,
         iree_hal_device_host_allocator(base_device), out_command_buffer);
   } else {
     iree_hal_torq_device_t* device = iree_hal_torq_device_cast(base_device);
-    return iree_hal_deferred_command_buffer_create(
+    status = iree_hal_deferred_command_buffer_create(
         iree_hal_device_allocator(base_device), mode, command_categories,
         queue_affinity, binding_capacity, &device->large_block_pool,
         device->host_allocator, out_command_buffer);
   }
-  
+  iree_hal_torq_profile_scope_end(profile_scope);
+  return status;
 }
 
 static iree_status_t iree_hal_torq_device_create_event(
@@ -395,15 +398,23 @@ static iree_status_t iree_hal_torq_device_queue_alloca(
     iree_hal_pool_t* pool, iree_hal_buffer_params_t params,
     iree_device_size_t allocation_size, iree_hal_alloca_flags_t flags,
     iree_hal_buffer_t** IREE_RESTRICT out_buffer) {
+  void* profile_scope = iree_hal_torq_profile_scope_begin("__HAL_QUEUE_ALLOCA__");
+  iree_status_t status = iree_ok_status();
   // TODO(benvanik): queue-ordered allocations.
-  IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_wait(wait_semaphore_list,
-                                                    iree_infinite_timeout(),
-                                                  IREE_ASYNC_WAIT_FLAG_NONE));
-  IREE_RETURN_IF_ERROR(
-      iree_hal_allocator_allocate_buffer(iree_hal_device_allocator(base_device),
-                                         params, allocation_size, out_buffer));
-  IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_signal(signal_semaphore_list, /*frontier=*/NULL));
-  return iree_ok_status();
+  IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(
+      profile_scope, status, IREE_HAL_TORQ_PROFILE_EVENT_HAL_QUEUE_WAIT,
+      iree_hal_semaphore_list_wait(wait_semaphore_list, iree_infinite_timeout(),
+                                   IREE_ASYNC_WAIT_FLAG_NONE));
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_allocator_allocate_buffer(
+        iree_hal_device_allocator(base_device), params, allocation_size,
+        out_buffer);
+  }
+  IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(
+      profile_scope, status, IREE_HAL_TORQ_PROFILE_EVENT_HAL_QUEUE_SIGNAL,
+      iree_hal_semaphore_list_signal(signal_semaphore_list, /*frontier=*/NULL));
+  iree_hal_torq_profile_scope_end(profile_scope);
+  return status;
 }
 
 static iree_status_t iree_hal_torq_device_queue_dealloca(
@@ -411,10 +422,13 @@ static iree_status_t iree_hal_torq_device_queue_dealloca(
     const iree_hal_semaphore_list_t wait_semaphore_list,
     const iree_hal_semaphore_list_t signal_semaphore_list,
     iree_hal_buffer_t* buffer, iree_hal_dealloca_flags_t flags) {
+  void* profile_scope = iree_hal_torq_profile_scope_begin("__HAL_QUEUE_DEALLOCA__");
   // TODO(benvanik): queue-ordered allocations.
-  IREE_RETURN_IF_ERROR(iree_hal_device_queue_barrier(
-      base_device, queue_affinity, wait_semaphore_list, signal_semaphore_list, IREE_HAL_EXECUTE_FLAG_NONE));
-  return iree_ok_status();
+  iree_status_t status = iree_hal_device_queue_barrier(
+      base_device, queue_affinity, wait_semaphore_list, signal_semaphore_list,
+      IREE_HAL_EXECUTE_FLAG_NONE);
+  iree_hal_torq_profile_scope_end(profile_scope);
+  return status;
 }
 
 static iree_status_t iree_hal_torq_device_queue_host_call(

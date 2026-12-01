@@ -773,9 +773,15 @@ def enable_compile_time_profiling(request):
 
 
 def _host_profile_span_ns(profile_csv):
-    """Time between the first and the last event of a host profile, in ns (None if it has none)."""
+    """
+    Time between the first and the last event of a host profile, in ns (None if it has none). The
+    HAL calls that don't bound a run (buffer allocation and release, ...) are left out: they also
+    happen when the model is unloaded.
+    """
+    from torq.lab.profiling.debug_info import is_hal_detail_scope
     with open(profile_csv, newline='') as fp:
-        timestamps = [int(row['timestamp_us']) for row in csv.DictReader(fp) if row.get('timestamp_us')]
+        timestamps = [int(row['timestamp_us']) for row in csv.DictReader(fp)
+                      if row.get('timestamp_us') and not is_hal_detail_scope(row['dispatch_name'].strip())]
     return (max(timestamps) - min(timestamps)) * 1000 if timestamps else None
 
 

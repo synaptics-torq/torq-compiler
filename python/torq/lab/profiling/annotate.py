@@ -30,8 +30,10 @@ try:  # dependencies come from the torq-compiler [profile] extra
         BaseDispatchDebugInfo,
         CombinedDispatchDebugInfo,
         DebugInfo,
+        HAL_WINDOW_SCOPES,
         HalDispatchDebugInfo,
         NssProgramWorkUnitDebugInfo,
+        is_hal_detail_scope,
         parse_profiling_log,
     )
 except ImportError:  # pragma: no cover - exercised only without the extra
@@ -232,7 +234,16 @@ def annotate_host_profile_from_files(debug_info, profile_file, output_files, tar
     has_hal_events = False
     invocation_counts = {}
 
+    # HAL calls that don't bound the run are kept only inside the window of those that do
+    window_times = [event.timestamp_ns for invocation in invocation_data
+                    if invocation.dispatch_name in HAL_WINDOW_SCOPES for event in invocation.event_data]
+    window = (min(window_times), max(window_times)) if window_times else None
+
     for invocation in invocation_data:
+        if is_hal_detail_scope(invocation.dispatch_name):
+            times = [event.timestamp_ns for event in invocation.event_data]
+            if window is None or min(times) < window[0] or max(times) > window[1]:
+                continue
         if invocation.dispatch_name.startswith("__HAL"):
             has_hal_events = True
             hal_dispatch_debug_info.append_runtime_events(invocation.event_data, invocation.dispatch_name)

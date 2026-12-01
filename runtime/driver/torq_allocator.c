@@ -19,6 +19,7 @@
 #endif
 
 #include "TorqDeviceBufferAPI.h"
+#include "torq_profile_scope.h"
 #include "iree/base/api.h"
 #include "iree/hal/allocator.h"
 #include "iree/hal/buffer.h"
@@ -496,6 +497,64 @@ static iree_status_t iree_hal_torq_allocator_export_buffer(
     return iree_ok_status();
 }
 
+// Profiled entry points: each call is a "__HAL_<NAME>__" scope in the runtime profile, so the
+// time spent allocating, importing, freeing and syncing buffers shows between the dispatches.
+
+static iree_status_t iree_hal_torq_allocator_allocate_buffer_profiled(
+    iree_hal_allocator_t *IREE_RESTRICT base_allocator,
+    const iree_hal_buffer_params_t *IREE_RESTRICT params, iree_device_size_t allocation_size,
+    iree_hal_buffer_t **IREE_RESTRICT out_buffer
+) {
+    void *scope = iree_hal_torq_profile_scope_begin("__HAL_ALLOCATOR_ALLOCATE_BUFFER__");
+    iree_status_t status =
+        iree_hal_torq_allocator_allocate_buffer(base_allocator, params, allocation_size, out_buffer);
+    iree_hal_torq_profile_scope_end(scope);
+    return status;
+}
+
+static iree_status_t iree_hal_torq_allocator_import_buffer_profiled(
+    iree_hal_allocator_t *IREE_RESTRICT base_allocator,
+    const iree_hal_buffer_params_t *IREE_RESTRICT params,
+    iree_hal_external_buffer_t *IREE_RESTRICT external_buffer,
+    iree_hal_buffer_release_callback_t release_callback,
+    iree_hal_buffer_t **IREE_RESTRICT out_buffer
+) {
+    void *scope = iree_hal_torq_profile_scope_begin("__HAL_ALLOCATOR_IMPORT_BUFFER__");
+    iree_status_t status = iree_hal_torq_allocator_import_buffer(
+        base_allocator, params, external_buffer, release_callback, out_buffer
+    );
+    iree_hal_torq_profile_scope_end(scope);
+    return status;
+}
+
+static void iree_hal_torq_buffer_destroy_profiled(iree_hal_buffer_t *base_buffer) {
+    void *scope = iree_hal_torq_profile_scope_begin("__HAL_BUFFER_DESTROY__");
+    iree_hal_torq_buffer_destroy(base_buffer);
+    iree_hal_torq_profile_scope_end(scope);
+}
+
+static iree_status_t iree_hal_torq_buffer_invalidate_range_profiled(
+    iree_hal_buffer_t *base_buffer, iree_device_size_t local_byte_offset,
+    iree_device_size_t local_byte_length
+) {
+    void *scope = iree_hal_torq_profile_scope_begin("__HAL_BUFFER_INVALIDATE_RANGE__");
+    iree_status_t status =
+        iree_hal_torq_buffer_invalidate_range(base_buffer, local_byte_offset, local_byte_length);
+    iree_hal_torq_profile_scope_end(scope);
+    return status;
+}
+
+static iree_status_t iree_hal_torq_buffer_flush_range_profiled(
+    iree_hal_buffer_t *base_buffer, iree_device_size_t local_byte_offset,
+    iree_device_size_t local_byte_length
+) {
+    void *scope = iree_hal_torq_profile_scope_begin("__HAL_BUFFER_FLUSH_RANGE__");
+    iree_status_t status =
+        iree_hal_torq_buffer_flush_range(base_buffer, local_byte_offset, local_byte_length);
+    iree_hal_torq_profile_scope_end(scope);
+    return status;
+}
+
 static const iree_hal_allocator_vtable_t iree_hal_torq_allocator_vtable = {
     .destroy = iree_hal_torq_allocator_destroy,
     .host_allocator = iree_hal_torq_allocator_host_allocator,
@@ -503,17 +562,17 @@ static const iree_hal_allocator_vtable_t iree_hal_torq_allocator_vtable = {
     .query_statistics = iree_hal_torq_allocator_query_statistics,
     .query_memory_heaps = iree_hal_torq_allocator_query_memory_heaps,
     .query_buffer_compatibility = iree_hal_torq_allocator_query_buffer_compatibility,
-    .allocate_buffer = iree_hal_torq_allocator_allocate_buffer,
+    .allocate_buffer = iree_hal_torq_allocator_allocate_buffer_profiled,
     .deallocate_buffer = iree_hal_torq_allocator_deallocate_buffer,
-    .import_buffer = iree_hal_torq_allocator_import_buffer,
+    .import_buffer = iree_hal_torq_allocator_import_buffer_profiled,
     .export_buffer = iree_hal_torq_allocator_export_buffer,
 };
 
 static const iree_hal_buffer_vtable_t iree_hal_torq_buffer_vtable = {
     .recycle = iree_hal_buffer_recycle,
-    .destroy = iree_hal_torq_buffer_destroy,
+    .destroy = iree_hal_torq_buffer_destroy_profiled,
     .map_range = iree_hal_torq_buffer_map_range,
     .unmap_range = iree_hal_torq_buffer_unmap_range,
-    .invalidate_range = iree_hal_torq_buffer_invalidate_range,
-    .flush_range = iree_hal_torq_buffer_flush_range,
+    .invalidate_range = iree_hal_torq_buffer_invalidate_range_profiled,
+    .flush_range = iree_hal_torq_buffer_flush_range_profiled,
 };
