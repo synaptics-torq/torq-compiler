@@ -241,7 +241,7 @@ def convert_tflite_to_tosa_mlir_with_abs_workaround(
     output_mlir_path: PathLike,
 ) -> None:
     """Run tosa-converter-for-tflite, applying the Abs workaround when needed."""
-    from torq.utils.tflite_to_tosa import run_tflite_to_tosa
+    from torq.lab.model_tools.importers.tflite import run_tflite_to_tosa
 
     tflite_model_path = Path(tflite_model_path)
     output_mlir_path = Path(output_mlir_path)

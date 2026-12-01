@@ -13,13 +13,15 @@ not catch: the compare gate reporting a failure, and the missing-spec guard.
 """
 
 import json
+import os
+import re
 from pathlib import Path
 
 import ml_dtypes
 import numpy as np
 import pytest
 
-from ._lab_fake_tools import write_fake_compile, write_fake_run
+from ._lab_fake_tools import write_fake_compile, write_fake_run, write_fake_tflite_converter
 from torq.lab import LabError
 from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig, RunResult
 
@@ -159,6 +161,45 @@ def test_ensure_mlir_imports_onnx(tmp_path, monkeypatch):
     mlir = pipe.ensure_mlir()
     assert mlir == (tmp_path / "w" / "m.mlir")
     assert mlir.read_text() == TOSA_MLIR
+    assert cfg.spec_source == mlir
+
+
+def test_ensure_mlir_imports_tflite(tmp_path, monkeypatch):
+    # Runs the real importer with a fake converter on PATH, so the import chain
+    # of the TFLite importer and the bytecode-to-text step run as in the wheel.
+    from iree.compiler import ir
+
+    bytecode = tmp_path / "converter_output.mlirbc"
+    with ir.Context():
+        module = ir.Module.parse("""
+func.func @main(%arg0: tensor<1x4xi8>) -> tensor<1x4xi8> {
+  %0 = tosa.const_shape values(dense<[1, 4]> : tensor<2xindex>) : () -> !tosa.shape<2>
+  %1 = tosa.reshape %arg0, %0 : (tensor<1x4xi8>, !tosa.shape<2>) -> tensor<1x4xi8>
+  return %1 : tensor<1x4xi8>
+}
+""")
+        with open(bytecode, "wb") as f:
+            module.operation.write_bytecode(f)
+
+    tools = tmp_path / "tools"
+    write_fake_tflite_converter(tools)
+    record = tmp_path / "converter_argv.txt"
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_TOSA_BYTECODE", str(bytecode))
+    monkeypatch.setenv("FAKE_CONVERTER_RECORD", str(record))
+
+    tflite_path = tmp_path / "m.tflite"
+    tflite_path.write_bytes(b"fake-tflite")
+    cfg = PipelineConfig(model_path=tflite_path, work_dir=tmp_path / "w")
+    mlir = ModelPipeline(cfg).ensure_mlir()
+
+    assert mlir == (tmp_path / "w" / "m.mlir")
+    assert "--bytecode" in record.read_text().splitlines()
+    # Text printed by the compiler's MLIR, in the syntax that the compiler parses.
+    text = mlir.read_text()
+    assert re.search(r"tosa\.const_shape\s+values\(dense<\[1, 4\]>", text)
+    with ir.Context():
+        ir.Module.parse(text)
     assert cfg.spec_source == mlir
 
 

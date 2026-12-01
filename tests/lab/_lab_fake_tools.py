@@ -4,7 +4,8 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""Fake torq-compile / torq-run-module binaries for hardware-free tests.
+"""Fake torq-compile / torq-run-module / tosa-converter-for-tflite binaries for
+hardware-free tests.
 
 The fakes record their argv to a file (path from an env var) so tests can assert
 on the assembled command line, and produce the expected artifacts:
@@ -12,6 +13,8 @@ on the assembled command line, and produce the expected artifacts:
     ``FAKE_RC`` / ``FAKE_STDERR`` when ``FAKE_RC`` is non-zero.
   * fake torq-run-module writes zero-filled outputs (sizes from an env var) for
     each ``--output=@`` arg and an optional host-profile CSV.
+  * fake tosa-converter-for-tflite copies the MLIR bytecode file named by
+    ``FAKE_TOSA_BYTECODE`` to the ``-o`` path.
 """
 
 import stat
@@ -56,6 +59,16 @@ for a in argv:
         p.write_text("phase,us\ntotal,1\n")
 """
 
+_FAKE_TFLITE_CONVERTER = r"""#!/usr/bin/env python3
+import os, sys, pathlib
+argv = sys.argv[1:]
+rec = os.environ.get("FAKE_CONVERTER_RECORD")
+if rec:
+    pathlib.Path(rec).write_text("\n".join(argv))
+out = argv[argv.index("-o") + 1]
+pathlib.Path(out).write_bytes(pathlib.Path(os.environ["FAKE_TOSA_BYTECODE"]).read_bytes())
+"""
+
 
 def _write_exe(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,3 +83,7 @@ def write_fake_compile(directory) -> Path:
 
 def write_fake_run(directory) -> Path:
     return _write_exe(Path(directory) / "torq-run-module", _FAKE_RUN)
+
+
+def write_fake_tflite_converter(directory) -> Path:
+    return _write_exe(Path(directory) / "tosa-converter-for-tflite", _FAKE_TFLITE_CONVERTER)

@@ -103,7 +103,7 @@ same, the failure isn't caused by the upgrade.
 | What breaks | 3.13 example | Fix |
 |---|---|---|
 | Text syntax of test inputs | TOSA properties moved after the operands: `{acc_type = i32, ...}` became `acc_type(i32)` | `scripts/migrate_tosa_syntax.py` on the repo and on extras |
-| Tools that print MLIR text with their own LLVM | `tosa-converter-for-tflite --text` writes the old TOSA syntax | Convert through bytecode and print with the compiler's MLIR (`torq.utils.tflite_to_tosa`) |
+| Tools that print MLIR text with their own LLVM | `tosa-converter-for-tflite --text` writes the old TOSA syntax | Convert through bytecode and print with the compiler's MLIR (`torq.lab.model_tools.importers.tflite`) |
 | Cached test inputs | Keras tests reused old converter output | Add a versioned input to the fixture so the cache is regenerated |
 | Importer output | The ONNX importer emits new Q/DQ ops that `FuseQuantizedOps` doesn't fuse | `torq-legacy-onnx-quantization` pass |
 | Lowering details | Dequantize computes in f32 and truncates to bf16 last | Dequant matchers look through the `truncf` |

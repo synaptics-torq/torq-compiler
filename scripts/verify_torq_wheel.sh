@@ -14,6 +14,9 @@
 #                     utilities, which the standalone gen_config path never
 #                     imports, and no packaged torq/gen_config module may
 #                     import pytest
+#   torq imports    — every torq.* import in a packaged torq/lab or
+#                     torq/gen_config module, also inside functions and
+#                     relative ones, names a torq package that is in the wheel
 #
 # This is the authoritative packaging check: it fails the same way a missing
 # package or stale entry point would at a user's site, catching code that only
@@ -97,6 +100,50 @@ while IFS= read -r f; do
         exit 1
     fi
 done < <(unzip -Z1 "${COMPILER_WHEEL}" "torq/gen_config/*.py")
+
+echo "=== torq/lab and torq/gen_config import only torq packages that are in the wheel ==="
+# Static, so that it also finds imports inside functions, which an import of the
+# module does not run. A torq package that is not in the wheel (for example the
+# in-tree torq.utils) works from a checkout and fails at a user's site.
+python3 - "${COMPILER_WHEEL}" <<'PY'
+import ast
+import sys
+import zipfile
+
+wheel = zipfile.ZipFile(sys.argv[1])
+names = wheel.namelist()
+shipped = {"torq." + n.split("/")[1] for n in names if n.startswith("torq/") and n.count("/") >= 2}
+errors = []
+for name in names:
+    if not name.endswith(".py") or not name.startswith(("torq/lab/", "torq/gen_config/")):
+        continue
+    for node in ast.walk(ast.parse(wheel.read(name), filename=name)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # Resolve a relative import against the package of the file, so that
+            # "from ...utils import x" in torq/lab/a/b.py is checked as torq.utils.
+            package = name.split("/")[:-1]
+            if node.level > len(package):
+                continue
+            base = package[:len(package) - node.level + 1] if node.level else []
+            prefix = base + (node.module.split(".") if node.module else [])
+            if len(prefix) < 2:   # "from torq import utils", "from .. import utils"
+                modules = [".".join(prefix + [alias.name]) for alias in node.names]
+            else:
+                modules = [".".join(prefix)]
+        else:
+            continue
+        for module in modules:
+            parts = module.split(".")
+            if parts[0] == "torq" and len(parts) > 1 and f"torq.{parts[1]}" not in shipped:
+                errors.append(f"  {name}:{node.lineno}: import of {module}")
+if errors:
+    print("Error: packaged modules import torq packages that are not in the wheel "
+          f"(the wheel has {', '.join(sorted(shipped))}):", file=sys.stderr)
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+PY
 
 VENV="$(mktemp -d)/venv"
 cleanup() { rm -rf "$(dirname "${VENV}")"; }
@@ -183,4 +230,4 @@ for mod in (annotate, pl):
 print("torq.lab.profiling.annotate + profiling.perfetto OK from [profile] extra")
 PY
 
-echo "OK: torq.lab and torq.gen_config are packaged and importable from the wheel; torq.testing/torq.utils are excluded, and no packaged torq/gen_config module imports pytest."
+echo "OK: torq.lab and torq.gen_config are packaged and importable from the wheel; torq.testing/torq.utils are excluded, no packaged torq/gen_config module imports pytest, and packaged modules import only torq packages that are in the wheel."
