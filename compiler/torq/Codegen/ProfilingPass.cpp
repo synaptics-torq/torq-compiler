@@ -431,7 +431,7 @@ void writeToCsv(const std::string &filename, const ProfStruct &prof) {
     // TODO: print the profiling information sorted by startTime
 
     std::ofstream file(filename);
-    file << "taskId, elapsed_time(us), timestamp(us), event, location, bytes\n";
+    file << "taskId, elapsed_time(cycles), timestamp(cycles), event, location, bytes\n";
     for (int i = 0; i < prof.dmaTimeline.size(); i++) {
         const auto dmaT = prof.dmaTimeline[i];
         if (dmaT.dmaType == DmaType::In) {

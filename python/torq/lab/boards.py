@@ -1085,12 +1085,12 @@ def _setup_boards(args, control):
 
 
 def main(argv, prog="torq-lab boards"):
-    parser = argparse.ArgumentParser(prog=prog, description="Script to create and manage Torq boards using Jenkins or local ADB devices.")
+    parser = argparse.ArgumentParser(prog=prog, description="Create and manage Torq boards: local ADB devices (physical or emulated), or Jenkins benches.")
     default_control_file = str(Path.home() / ".config" / "torq-control.json")
     
     subcommands = parser.add_subparsers(dest="command", required=True)
     backend_parent = argparse.ArgumentParser(add_help=False)
-    backend_parent.add_argument("--backend", choices=("jenkins", "adb"), default=None, help="Board backend to use. Defaults to the control file backend or Jenkins.")
+    backend_parent.add_argument("--backend", choices=("jenkins", "adb"), default=None, help="Board backend to use (default: the backend of the control file, else adb).")
     backend_parent.add_argument("--adb-device", action="append", default=None, help="ADB device ID to manage for the local backend. Repeat to pin multiple devices.")
 
     create_parser = subcommands.add_parser("acquire", help="Acquire a new set of boards and wait until they are ready", parents=[backend_parent])    

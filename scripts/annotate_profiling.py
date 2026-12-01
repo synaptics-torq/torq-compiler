@@ -11,7 +11,7 @@ def main():
     parser.add_argument("profile_file", type=str, help="Path to the runtime CSV produced with --torq_profile_host")
     parser.add_argument("annotated_profile_file", type=str, help="Path to the output file (.csv, .xlsx, or .pb for a Perfetto trace)")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
-    parser.add_argument("--npu-frequency-mhz", type=int, help="Nominal NPU frequency in MHz (used to convert from cycles to seconds compile time profiling data)")
+    parser.add_argument("--npu-frequency-mhz", type=int, required=True, help="Nominal NPU frequency in MHz, used to convert cycles to time (SL2610: 1000, SR200: 800)")
     parser.add_argument("--measured-frequency-mhz", type=int, help="Runtime NPU frequency in MHz (used to normalize runtime profiling data to the nominal chip frequency)")
 
     args = parser.parse_args()

@@ -26,6 +26,11 @@ from torq.lab.pipeline.remote import RemoteTarget
 
 logger = logging.getLogger("torq.lab.pipeline")
 
+# Nominal NPU clock of each named chip, in MHz. Profiles convert the cycles the compiler estimates
+# and the NPU counts into time with it. Keep in sync with npu_frequency_mhz in the chip files of
+# the tests (tests/testdata/chips/).
+NPU_FREQUENCY_MHZ = {"SL2610": 1000, "SR200": 800}
+
 
 def _s(p):
     """Path -> str, preserving None (for JSON serialization)."""
@@ -133,6 +138,13 @@ class PipelineConfig:
     reuse_work_dir: bool = False
     target_frequency_mhz: Optional[float] = None
     measured_frequency_mhz: Optional[float] = None
+
+    def npu_frequency_mhz(self) -> Optional[float]:
+        """The NPU clock to profile with: ``target_frequency_mhz``, else the nominal clock of
+        ``chip``; None for a custom chip without ``target_frequency_mhz``."""
+        if self.target_frequency_mhz is not None:
+            return self.target_frequency_mhz
+        return NPU_FREQUENCY_MHZ.get(str(self.chip).upper())
 
     def to_dict(self) -> dict:
         """Serialize to a JSON-friendly dict (Paths -> str)."""
@@ -390,13 +402,15 @@ class ModelPipeline:
         self.debug_dir = self.work_dir / "debug"
         self.phases_dir = self.work_dir / "phases"
         self.remote_dir = self.work_dir / "remote"
-        # Preserve a caller-configured (e.g. timestamped) profiles dir across
-        # reallocation; only the work-dir default tracks the new work dir.
-        self.profiles_dir = (
-            Path(self.config.profiles_dir).resolve()
-            if self.config.profiles_dir
-            else self.work_dir / "profiles"
-        )
+        # A profiles dir inside the work dir (the default, or the timestamped one of the CLI) moves
+        # to the new work dir with the other artifacts; one the caller put elsewhere stays there.
+        self.profiles_dir = self.work_dir / "profiles"
+        if self.config.profiles_dir:
+            profiles_dir = Path(self.config.profiles_dir).resolve()
+            try:
+                self.profiles_dir = self.work_dir / profiles_dir.relative_to(original_work_dir)
+            except ValueError:
+                self.profiles_dir = profiles_dir
 
     def _vmfb_path(self) -> Path:
         """Resolve the VMFB path by precedence: explicit run() argument, config.vmfb_path, a .vmfb model_path, then <model-stem>.vmfb in the work dir."""
@@ -523,16 +537,21 @@ class ModelPipeline:
         from torq.lab.profiling import annotate
 
         try:
+            target_frequency_mhz = self.config.npu_frequency_mhz()
+            if target_frequency_mhz is None:
+                raise LabError(
+                    f"the NPU frequency of chip {self.config.chip!r} is unknown, so cycles can't be "
+                    "converted to time: set target_frequency_mhz in a --config file"
+                )
+
             host_profile = self.profiles_dir / "host_profile.csv"
             if self.config.profile_runtime and host_profile.exists():
-
-                target_frequency_mhz = self.config.target_frequency_mhz
 
                 # rescale only if the hardware is running on FPGA
                 if self.config.runtime_hw_type == 'aws_fpga':
                     measured_frequency_mhz = self.config.measured_frequency_mhz
                 else:
-                    measured_frequency_mhz = self.config.target_frequency_mhz
+                    measured_frequency_mhz = target_frequency_mhz
 
                 annotate.annotate_run_profile(
                     self.debug_dir, host_profile, self.profiles_dir,
@@ -544,7 +563,7 @@ class ModelPipeline:
                 annotate.write_compile_trace(
                     self.debug_dir,
                     self.profiles_dir,
-                    frequency_mhz=self.config.target_frequency_mhz,
+                    frequency_mhz=target_frequency_mhz,
                 )
 
             pb_files = sorted(self.profiles_dir.glob("*.pb"))

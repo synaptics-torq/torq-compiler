@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from torq.lab import LabError
-from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig
+from torq.lab.pipeline.workflow import NPU_FREQUENCY_MHZ, ModelPipeline, PipelineConfig
 from torq.lab.profiling import annotate as profiling
 from ._lab_fake_tools import write_fake_compile, write_fake_run
 
@@ -177,3 +177,93 @@ def test_run_without_profiling_skips_finalize(tmp_path, monkeypatch):
     )
     _, run_result = ModelPipeline(config).compile_run()
     assert run_result.perfetto_viewer is None
+
+
+# -- NPU frequency --------------------------------------------------------
+
+
+def test_npu_frequency_of_named_chips():
+    config = PipelineConfig(model_path=Path("m.mlir"), work_dir=Path("w"))
+    assert config.npu_frequency_mhz() == 1000
+    config.chip = "sr200"
+    assert config.npu_frequency_mhz() == 800
+    config.target_frequency_mhz = 50
+    assert config.npu_frequency_mhz() == 50
+    config.target_frequency_mhz = None
+    config.chip = "0x0:512:1:coral_v1:nss_v1"
+    assert config.npu_frequency_mhz() is None
+
+
+def test_npu_frequency_matches_the_test_chip_files():
+    chips_dir = Path(__file__).resolve().parents[1] / "testdata" / "chips"
+    chip_files = sorted(chips_dir.glob("*-v1.json"))
+    assert chip_files
+    for chip_file in chip_files:
+        chip = json.loads(chip_file.read_text())
+        assert NPU_FREQUENCY_MHZ[chip["target"]] == chip["npu_frequency_mhz"], chip_file.name
+
+
+def _profile_with_recorded_frequency(tmp_path, monkeypatch, **config_args):
+    monkeypatch.setenv("FAKE_COMPILE_RECORD", str(tmp_path / "c.txt"))
+    monkeypatch.setenv("FAKE_RUN_RECORD", str(tmp_path / "r.txt"))
+    monkeypatch.setenv("FAKE_OUTPUT_SIZES", str(1 * 4 * 4))
+    compile_tool = write_fake_compile(tmp_path / "tools")
+    run_tool = write_fake_run(tmp_path / "tools")
+    frequencies = []
+
+    def fake_annotate(debug, host, out_dir, target_frequency_mhz=None, measured_frequency_mhz=None):
+        frequencies.append((target_frequency_mhz, measured_frequency_mhz))
+        return {}
+
+    monkeypatch.setattr(profiling, "annotate_run_profile", fake_annotate)
+    monkeypatch.setattr(profiling, "write_perfetto_report", lambda pb_files, out_html: None)
+
+    model = tmp_path / "model.mlir"
+    model.write_text(TOSA_MLIR)
+    work = tmp_path / "out"
+    (work / "debug").mkdir(parents=True, exist_ok=True)
+    (work / "debug" / "info.json").write_text("{}")
+    config = PipelineConfig(
+        model_path=model, work_dir=work,
+        compile_tool=str(compile_tool), run_tool=str(run_tool),
+        random_inputs=True, **config_args,
+    )
+    ModelPipeline(config).profile()
+    return frequencies
+
+
+def test_profile_converts_cycles_at_the_chip_frequency(tmp_path, monkeypatch):
+    # torq-lab sets no target_frequency_mhz: the profile must use the chip's clock, not None.
+    assert _profile_with_recorded_frequency(tmp_path, monkeypatch) == [(1000, 1000)]
+
+
+def test_profile_of_custom_chip_stays_raw(tmp_path, monkeypatch):
+    # Without a known clock, the annotation is skipped (raw profile) instead of failing.
+    frequencies = _profile_with_recorded_frequency(
+        tmp_path, monkeypatch, chip="0x0:512:1:coral_v1:nss_v1")
+    assert frequencies == []
+
+
+# -- profiles directory of a new run --------------------------------------
+
+
+def test_profiles_follow_a_new_work_dir(tmp_path):
+    # A second run gets a new work dir; the CLI's timestamped profiles dir must move with it.
+    work = tmp_path / "out"
+    (work / "inputs").mkdir(parents=True)
+    config = PipelineConfig(model_path=tmp_path / "m.mlir", work_dir=work,
+                            profiles_dir=work / "profiles" / "stamp")
+    pipe = ModelPipeline(config)
+    pipe._ensure_work_dir()
+    assert pipe.work_dir != work.resolve()
+    assert pipe.profiles_dir == pipe.work_dir / "profiles" / "stamp"
+
+
+def test_profiles_outside_the_work_dir_stay(tmp_path):
+    work = tmp_path / "out"
+    (work / "inputs").mkdir(parents=True)
+    elsewhere = tmp_path / "my-profiles"
+    config = PipelineConfig(model_path=tmp_path / "m.mlir", work_dir=work, profiles_dir=elsewhere)
+    pipe = ModelPipeline(config)
+    pipe._ensure_work_dir()
+    assert pipe.profiles_dir == elsewhere.resolve()

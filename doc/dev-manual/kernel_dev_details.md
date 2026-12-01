@@ -86,7 +86,7 @@ breaks the compile.
   Add `--torq-disable-host --torq-disable-css` to keep every op on the NPU. Sum the `Slice`
   events for the kernel time. In pytest, `--torq-compile-time-profiling-output-dir=<dir>` keeps
   the compile-time profile of each test.
-- The CSV values are cycles, although the columns say `us` (synaptics-torq/torq-compiler-dev#2782).
+- The CSV times (`elapsed_time(cycles)`, `timestamp(cycles)`) are NPU cycles.
 - For the total time, take the end of the last event (the largest `timestamp + elapsed_time`):
   DMA transfers and slice programs overlap, so the sum of the events is not a duration.
 - Compare **slice time** for kernel changes. On small tests DMA transfers dominate the total.
