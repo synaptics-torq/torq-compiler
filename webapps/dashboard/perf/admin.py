@@ -11,10 +11,10 @@ class TestCaseAdmin(admin.ModelAdmin):
 
 @admin.register(TestSession)
 class TestSessionAdmin(admin.ModelAdmin):
-    list_display = ('id', 'timestamp', 'owner', 'git_commit', 'git_branch', 'workflow_url', 'num_passed', 'num_skipped', 'num_failed', 'num_total')
+    list_display = ('id', 'timestamp', 'owner', 'git_commit', 'git_branch', 'git_base_commit', 'workflow_url', 'num_passed', 'num_skipped', 'num_failed', 'num_total')
     readonly_fields = ('timestamp', 'num_passed', 'num_skipped', 'num_failed', 'num_total')
     list_filter = ('git_branch', 'owner')
-    search_fields = ('git_commit', 'git_branch', 'owner')
+    search_fields = ('git_commit', 'git_branch', 'git_base_commit', 'owner')
 
 
 @admin.register(TestRunBatch)

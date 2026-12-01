@@ -17,10 +17,10 @@ class TestSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = TestSession
         fields = [
-            'id', 'timestamp', 'owner', 'git_commit', 'git_branch', 'workflow_url',
+            'id', 'timestamp', 'owner', 'git_commit', 'git_branch', 'git_base_commit', 'workflow_url',
             'num_passed', 'num_failed', 'num_skipped', 'num_total'
         ]
-        read_only_fields = ['timestamp', 'owner', 'num_passed', 'num_failed', 'num_skipped', 'num_total']
+        read_only_fields = ['timestamp', 'owner', 'git_base_commit', 'num_passed', 'num_failed', 'num_skipped', 'num_total']
 
     def get_num_passed(self, obj):
         return getattr(obj, 'num_passed', 0)

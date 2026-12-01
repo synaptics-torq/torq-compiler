@@ -63,6 +63,21 @@ def get_change_histogram(session, other_session, metric_name, min_value):
     return get_histogram(sql, 'change_percent', fields, num_bins=10, min_value=-10.0, max_value=10.0)
 
 
+def get_unchanged_count(session, other_session, metric_name, min_value):
+    """Number of tests whose metric did not change; get_change_histogram() leaves them out."""
+
+    sql, fields = get_metric_changes_query()
+
+    fields['current_session_id'] = session.id
+    fields['baseline_session_id'] = other_session.id
+    fields['metric_name'] = metric_name
+    fields['min_value'] = min_value
+
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT COUNT(*) FROM ({sql}) AS subq WHERE subq.change_percent = 0", fields)
+        return cursor.fetchone()[0]
+
+
 def get_top_changes(session, other_session, limit, desc, metric_name, min_value):
 
     sub_sql, fields = get_metric_changes_query()
@@ -188,9 +203,13 @@ def get_metric_statistics(session, baseline_session, metric, cutoff_threshold=No
     metric = Metric.objects.get(name=metric)
     cutoff = cutoff_threshold if cutoff_threshold is not None else metric.absolute_precision    
 
+    change_histogram = get_change_histogram(session, baseline_session, metric.name, cutoff)
+
     return {
         'metric': metric,
-        'change_histogram': get_change_histogram(session, baseline_session, metric.name, cutoff),
+        'change_histogram': change_histogram,
+        'changed_count': sum(entry['count'] for entry in change_histogram),
+        'unchanged_count': get_unchanged_count(session, baseline_session, metric.name, cutoff),
         'top_improvements': get_top_changes(session, baseline_session, number_of_top, not metric.is_lower_better, metric.name, cutoff),
         'top_regressions': get_top_changes(session, baseline_session, number_of_top, metric.is_lower_better, metric.name, cutoff),
         'cutoff_threshold': cutoff,

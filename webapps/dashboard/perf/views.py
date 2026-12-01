@@ -27,6 +27,23 @@ def _latest_main_baseline_id(session):
     return latest.id if latest is not None else None
 
 
+def _baseline_selection_reason(session, baseline_session, default_baseline_session):
+    """
+    Why the baseline session was chosen. Compares it with the default baseline rather than looking
+    at the URL: the dashboard's own links pass the default baseline in `baseline_session` too.
+    """
+
+    if baseline_session is None:
+        return None
+    if baseline_session != default_baseline_session:
+        return 'Manually selected'
+    if session.git_base_commit and baseline_session.git_commit == session.git_base_commit:
+        return 'Base commit'
+    if session.git_base_commit:
+        return 'Fallback: no main session for the base commit, newest main before this session'
+    return 'Newest main before this session'
+
+
 def _sort_control(sort_by, column, label):
     if sort_by == column:
         return {
@@ -201,13 +218,7 @@ def test_session_summary(request, session_id):
         {'session': session, 
          'baseline_session': baseline_session, 
          'latest_main_session': latest_main_session,
-         'baseline_selection_reason': (
-             'Manually selected'
-             if 'baseline_session' in request.GET
-             else 'Base commit'
-             if baseline_session and session.git_base_commit == baseline_session.git_commit
-             else 'Fallback: newest main before this session'
-         ),
+         'baseline_selection_reason': _baseline_selection_reason(session, baseline_session, latest_main_session),
          'statistics': statistics, 
          'form': form,
         })
