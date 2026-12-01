@@ -108,15 +108,40 @@
             <div class="card h-100">
                 <div class="card-body">
                     <p class="text-body-secondary small mb-1">                        
-                        Average <strong>{{ metric.metric.short_description }}</strong> change                        
+                        <strong>{{ metric.metric.short_description }}</strong> change
                     </p>
-                    <p class="h4 mb-0">
-                        {% if metric.metric.is_lower_better %}
-                        {{ metric.value|format_regression:"%" }}
-                        {% else %}
-                        {{ metric.value|format_improvement:"%" }}
-                        {% endif %}
-                    </p>                    
+                    <div class="row text-center align-items-baseline">
+                        <div class="col">
+                            <span class="text-body-secondary small">Min</span>
+                            <p class="h6 mb-0">
+                                {% if metric.metric.is_lower_better %}
+                                {{ metric.min|format_regression:"%" }}
+                                {% else %}
+                                {{ metric.min|format_improvement:"%" }}
+                                {% endif %}
+                            </p>
+                        </div>
+                        <div class="col">
+                            <span class="text-body-secondary small">Average</span>
+                            <p class="h4 mb-0">
+                                {% if metric.metric.is_lower_better %}
+                                {{ metric.average|format_regression:"%" }}
+                                {% else %}
+                                {{ metric.average|format_improvement:"%" }}
+                                {% endif %}
+                            </p>
+                        </div>
+                        <div class="col">
+                            <span class="text-body-secondary small">Max</span>
+                            <p class="h6 mb-0">
+                                {% if metric.metric.is_lower_better %}
+                                {{ metric.max|format_regression:"%" }}
+                                {% else %}
+                                {{ metric.max|format_improvement:"%" }}
+                                {% endif %}
+                            </p>
+                        </div>
+                    </div>
                     <p class="text-body-secondary small" style="font-size: 0.7rem;">
                         for tests with {{ metric.metric.name}} > {{ metric.metric.absolute_precision|format_measurement:metric.metric.unit }}
                     </p>

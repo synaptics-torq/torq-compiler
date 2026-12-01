@@ -2,7 +2,7 @@ from ..models import TestSession, TestRun, TestRunBatch, Metric
 from django.db.models import Count, Q
 
 from .test_session_comparison import get_metric_changes_query
-from .utils import get_histogram, get_average
+from .utils import get_histogram, get_min_average_max
 
 from dataclasses import dataclass
 
@@ -104,7 +104,7 @@ def get_top_changes(session, other_session, limit, desc, metric_name, min_value)
     return rows
 
 
-def get_metric_change_percent(session, other_session, metric, min_value):
+def get_metric_change_stats(session, other_session, metric, min_value):
 
     sql, fields = get_metric_changes_query()
 
@@ -113,7 +113,7 @@ def get_metric_change_percent(session, other_session, metric, min_value):
     fields['min_value'] = min_value
     fields['metric_name'] = metric
 
-    return get_average(sql, 'change_percent', fields)
+    return get_min_average_max(sql, 'change_percent', fields)
 
 
 def get_outcomes_statistics_comparison(session, baseline_session=None):
@@ -208,6 +208,7 @@ def get_metric_statistics(session, baseline_session, metric, cutoff_threshold=No
     return {
         'metric': metric,
         'change_histogram': change_histogram,
+        'change_stats': get_metric_change_stats(session, baseline_session, metric.name, cutoff),
         'changed_count': sum(entry['count'] for entry in change_histogram),
         'unchanged_count': get_unchanged_count(session, baseline_session, metric.name, cutoff),
         'top_improvements': get_top_changes(session, baseline_session, number_of_top, not metric.is_lower_better, metric.name, cutoff),
@@ -241,7 +242,7 @@ def get_session_summary_statistics(session, baseline_session, metric_names: list
 
             metric_summary = {
                 'metric': metric,
-                'value': get_metric_change_percent(session, baseline_session, metric.name, metric.absolute_precision)
+                **get_metric_change_stats(session, baseline_session, metric.name, metric.absolute_precision)
             }
 
             summary['metrics_changes'].append(metric_summary)

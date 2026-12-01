@@ -94,6 +94,12 @@
                             {{ statistics.unchanged_count }} test{{ statistics.unchanged_count|pluralize }} unchanged, not shown.
                         </p>
                     </div>
+                    <p class="small mb-2">
+                        <span class="text-body-secondary">Min</span>
+                        <strong>{% if statistics.metric.is_lower_better %}{{ statistics.change_stats.min|format_regression:"%" }}{% else %}{{ statistics.change_stats.min|format_improvement:"%" }}{% endif %}</strong>
+                        <span class="text-body-secondary ms-3">Max</span>
+                        <strong>{% if statistics.metric.is_lower_better %}{{ statistics.change_stats.max|format_regression:"%" }}{% else %}{{ statistics.change_stats.max|format_improvement:"%" }}{% endif %}</strong>
+                    </p>
                     <div class="d-flex justify-content-center">
                         <figure class="figure mb-0">
                             {% chart statistics.change_histogram class_name="change-histogram-chart" width=800 height=300 %}

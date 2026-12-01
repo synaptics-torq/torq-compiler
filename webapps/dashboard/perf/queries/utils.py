@@ -67,19 +67,25 @@ def get_histogram(sql_query, field, fields, num_bins, min_value, max_value):
     return entries
 
 
-def get_average(sql_query, field, fields):
+def get_min_average_max(sql_query, field, fields):
     """
-    Compute the average of the given field for the given queryset.
+    Compute the minimum, average, and maximum of the given field for the given queryset.
     """
 
-    average_query = f"""
+    aggregate_query = f"""
         SELECT AVG(subq.\"{field}\"::double precision) AS average
+             , MIN(subq.\"{field}\"::double precision) AS minimum
+             , MAX(subq.\"{field}\"::double precision) AS maximum
         FROM ({sql_query}) AS subq
     """
 
     with connection.cursor() as cursor:
-        cursor.execute(average_query, fields)
+        cursor.execute(aggregate_query, fields)
         row = cursor.fetchone()
 
-    return row[0]
+    return {
+        'min': row[1],
+        'average': row[0],
+        'max': row[2],
+    }
 
