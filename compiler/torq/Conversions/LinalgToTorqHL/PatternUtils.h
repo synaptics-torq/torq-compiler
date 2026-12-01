@@ -258,6 +258,9 @@ bool foldForwardPerChannelAdd(
 FailureOr<FusionPlan>
 buildFusionPlanAndRebindOutput(Value &value, std::optional<int64_t> knownChannelDim = std::nullopt);
 
+// Locate the convolution channel in the cloned bias after a fused transpose.
+FailureOr<int> getConvBiasChannelDim(const FusionPlan &fusionPlan, int anchorChannelDim);
+
 // Build per-channel bias from the fusion plan rooted at `fusionPlan.anchor`.
 // Optionally surfaces folded weight zero-point through `optionalWeightZp`.
 // `biasChDim` can override the channel dimension used for reduction.

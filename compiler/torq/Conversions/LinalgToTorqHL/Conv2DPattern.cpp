@@ -660,6 +660,10 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
             return success();
         }
 
+        auto biasChannelDim = getConvBiasChannelDim(*fusionPlanOr, _channelDim);
+        if (failed(biasChannelDim))
+            return rewriter.notifyMatchFailure(convOp, "unsupported fused bias layout");
+
         bool isNchw = _2DNchwChw;
         // Convert strided insert_slice (transpose-conv upsample) to InterleavedInsertOp
         // plus optional tensor border pad (when pads are not HW-legal SAME).
@@ -776,7 +780,7 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         ScaleClampInfo scInfo = getDefaultScaleClampInfo(finalType, convOp);
 
         FailureOr<Value> biasV =
-            computeBiasAndRescaleInfo(*fusionPlanOr, _channelDim, optionalWeightZpV, scInfo);
+            computeBiasAndRescaleInfo(*fusionPlanOr, *biasChannelDim, optionalWeightZpV, scInfo);
         if (failed(biasV)) {
             LLVM_DEBUG({ llvm::dbgs() << "computeBias: no bias found, setting zero bias\n"; });
             biasV = getDefaultBiasScale(convOp, finalType, rewriter, 1);
@@ -808,9 +812,27 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         // Generate torq_hl op with input/output in the expected format
         input = preConversion(input, _dataPerm, loc, rewriter, isNchw, isDW1DStride1);
         bool nhwcInput = (!isNchw && _dataPerm == Permutation::none()) || isDW1DStride1;
-        auto newConvOutput = createOutput(
-            output, _dataPerm, rewriter, isNchw, isDW1DStride1, fusionPlanOr->includedCollapseShape
-        );
+        // In the reproduced 1x1 global depthwise case, dw_conv_valid_single wrote
+        // channels contiguously, but the next transpose read them with a 32-byte stride.
+        // Keep the task output in NHWC and materialize the NCHW transpose separately.
+        auto convType = cast<RankedTensorType>(convOutput.getType());
+        const SmallVector<int64_t> nhwcToNchw{0, 3, 1, 2};
+        bool restoreNchwOutput =
+            isDepthwise && nhwcInput && !isDW1DStride1 && _channelDim == 3 &&
+            fusionPlanOr->includedTranspose && !fusionPlanOr->includedCollapseShape &&
+            !isa<linalg::TransposeOp>(output.getDefiningOp()) && *biasChannelDim == 1 &&
+            convType.getRank() == 4 && convType.getDimSize(1) == 1 && convType.getDimSize(2) == 1 &&
+            finalType.getShape() == transposeType(convType, nhwcToNchw).getShape();
+        auto newConvOutput =
+            restoreNchwOutput
+                ? createInitTensor(
+                      output, rewriter,
+                      RankedTensorType::get(convType.getShape(), finalType.getElementType())
+                  )
+                : createOutput(
+                      output, _dataPerm, rewriter, isNchw, isDW1DStride1,
+                      fusionPlanOr->includedCollapseShape
+                  );
         auto torqOutType = newConvOutput.getType();
 
         {
@@ -840,6 +862,8 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
                         .getResult(0);
             }
             auto torqOut = postConversion(outV, _dataPerm, isNchw, isDW1DStride1, rewriter);
+            if (restoreNchwOutput)
+                torqOut = transposeValue(torqOut, nhwcToNchw, loc, rewriter);
 
             if (fusionPlanOr->includedCollapseShape) {
                 auto collapseOp =

@@ -4134,6 +4134,122 @@ static Value postProcessBias(Value bias, OpBuilder &builder) {
     return biasOp->getResult(0);
 }
 
+// Keep the endpoint selection in sync with createClonedBlock: it returns the
+// last generic or broadcast before the trailing rescale, not the fused output.
+static int getBiasCloneEnd(const FusionPlan &fusionPlan) {
+    return fusionPlan.neededOps.size() - isRescale(fusionPlan.neededOps.back());
+}
+
+static Operation *getFusedBiasOp(const FusionPlan &fusionPlan) {
+    Operation *biasOp = nullptr;
+    for (Operation *op :
+         ArrayRef<Operation *>(fusionPlan.neededOps).take_front(getBiasCloneEnd(fusionPlan)))
+        if (isa<linalg::GenericOp, linalg::BroadcastOp>(op))
+            biasOp = op;
+    return biasOp;
+}
+
+static FailureOr<int>
+mapChannelDimThroughCollapse(tensor::CollapseShapeOp collapse, Value input, int channelDim) {
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputType)
+        return failure();
+
+    for (auto [groupIndex, group] : llvm::enumerate(collapse.getReassociationIndices())) {
+        if (!llvm::is_contained(group, channelDim))
+            continue;
+        if (llvm::any_of(group, [&](int64_t dim) {
+                return dim != channelDim && inputType.getDimSize(dim) != 1;
+            }))
+            return failure();
+        return static_cast<int>(groupIndex);
+    }
+    return failure();
+}
+
+static FailureOr<int>
+mapChannelDimThroughExpand(tensor::ExpandShapeOp expand, int channelDim, int64_t channels) {
+    auto resultType = dyn_cast<RankedTensorType>(expand.getResultType());
+    auto reassociation = expand.getReassociationIndices();
+    if (!resultType || channelDim < 0 || channelDim >= static_cast<int>(reassociation.size()))
+        return failure();
+
+    int mappedDim = -1;
+    for (int64_t dim : reassociation[channelDim]) {
+        int64_t extent = resultType.getDimSize(dim);
+        if (extent != 1) {
+            if (extent != channels || mappedDim >= 0)
+                return failure();
+            mappedDim = static_cast<int>(dim);
+        }
+    }
+    if (mappedDim >= 0)
+        return mappedDim;
+
+    auto group = reassociation[channelDim];
+    if (group.size() != 1)
+        return failure();
+    return static_cast<int>(group.front());
+}
+
+static FailureOr<int> mapChannelDimToBiasOp(
+    const FusionPlan &fusionPlan, Value anchor, Operation *biasOp, int channelDim, int64_t channels
+) {
+    Value current = anchor;
+    while (current.getDefiningOp() != biasOp) {
+        if (!current.hasOneUse())
+            return failure();
+        Operation *user = *current.getUsers().begin();
+        if (!llvm::is_contained(fusionPlan.neededOps, user) || user->getNumResults() != 1)
+            return failure();
+
+        if (auto transpose = dyn_cast<linalg::TransposeOp>(user)) {
+            auto permutation = transpose.getPermutation();
+            auto axis = llvm::find(permutation, channelDim);
+            if (transpose.getInput() != current || axis == permutation.end())
+                return failure();
+            channelDim = std::distance(permutation.begin(), axis);
+        }
+        else if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(user)) {
+            FailureOr<int> mappedDim = mapChannelDimThroughCollapse(collapse, current, channelDim);
+            if (failed(mappedDim))
+                return failure();
+            channelDim = *mappedDim;
+        }
+        else if (auto expand = dyn_cast<tensor::ExpandShapeOp>(user)) {
+            FailureOr<int> mappedDim = mapChannelDimThroughExpand(expand, channelDim, channels);
+            if (failed(mappedDim))
+                return failure();
+            channelDim = *mappedDim;
+        }
+
+        current = user->getResult(0);
+        auto type = dyn_cast<RankedTensorType>(current.getType());
+        if (!type || channelDim < 0 || channelDim >= type.getRank() ||
+            type.getDimSize(channelDim) != channels)
+            return failure();
+    }
+    return channelDim;
+}
+
+FailureOr<int> getConvBiasChannelDim(const FusionPlan &fusionPlan, int anchorChannelDim) {
+    if (!fusionPlan.isFusable() || !fusionPlan.includedTranspose)
+        return anchorChannelDim;
+
+    Operation *biasOp = getFusedBiasOp(fusionPlan);
+    if (!biasOp)
+        return anchorChannelDim;
+
+    Value anchor = fusionPlan.anchor->getResult(0);
+    auto anchorType = dyn_cast<RankedTensorType>(anchor.getType());
+    if (!anchorType || anchorChannelDim < 0 || anchorChannelDim >= anchorType.getRank())
+        return failure();
+
+    return mapChannelDimToBiasOp(
+        fusionPlan, anchor, biasOp, anchorChannelDim, anchorType.getDimSize(anchorChannelDim)
+    );
+}
+
 static FailureOr<Value> createNewBias(
     FusionPlan &fusionPlan, OpBuilder &builder, llvm::SmallVectorImpl<Operation *> &opsToDelete,
     std::optional<Value> &optionalWeightZp
@@ -4146,14 +4262,9 @@ static FailureOr<Value> createNewBias(
     // subgraph, optionally extracting weight zero-point information, normalizing
     // shape (including inverse collapse when needed), and reducing non-channel
     // dimensions into a 1D bias vector with appropriate accumulator type handling.
-    int endIdx = fusionPlan.neededOps.size() - 1;
-    if (!isRescale(fusionPlan.neededOps.back())) {
-        // If the tail op is not a rescale/clamp stage, include the full fusion range.
-        // This usually happens in BF16 cases where there is no rescale after anchor op
-        endIdx = fusionPlan.neededOps.size();
-    }
-    auto bias =
-        createClonedBlock(builder, fusionPlan, fusionPlan.neededOps, 0, endIdx, opsToDelete);
+    auto bias = createClonedBlock(
+        builder, fusionPlan, fusionPlan.neededOps, 0, getBiasCloneEnd(fusionPlan), opsToDelete
+    );
 
     if (!bias) {
         // Fallback: no cloneable bias-producing chain was found.
