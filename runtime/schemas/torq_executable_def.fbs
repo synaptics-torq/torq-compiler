@@ -223,6 +223,23 @@ table HostAction {
   params: HostActionParams (required);
 }
 
+// A chainable NSS program boundary: program K's CFG chain end can become a
+// jump into program K+1 without a host round trip. The compiler emits a
+// boundary only where the action list has program K's WaitNSS immediately
+// followed by program K+1's StartNSS (program K's chain has preloaded
+// program K+1's first block into the free slot). The word at
+// (terminator_section, terminator_offset) carries the chain terminator's
+// last_cmd bit; the runtime clears that bit to let the engine follow the
+// chain-link word right after it (the link target arrives through the link
+// word's own relocation record).
+table ChainBoundary {
+  // action-list index of program K's WaitNSS (the next action is program
+  // K+1's StartNSS; both become no-ops when the boundary is chained)
+  wait_action_index: uint32;
+  terminator_section: uint32;
+  terminator_offset: uint32;
+}
+
 // A Torq module and runtime configuration description.
 // This information is used to setup the Torq hardware and run the program.
 table ExecutableDef {
@@ -259,8 +276,14 @@ table ExecutableDef {
   // present (possibly empty) in runtime_version 3 files; absent in older
   // files. Words not covered by a relocation keep their baked value. Words
   // covered by a relocation are poisoned in
-  // the serialized data (0x0BAD0000|offset) so a missing patch faults loudly.
+  // the serialized data (0xDEAD0000|offset; 0xDEAD00|offset in 24-bit LRAM
+  // fields) so a missing patch faults loudly.
   relocations: [Relocation];
+
+  // NSS program boundaries the runtime may chain (only present when the
+  // relocation format is enabled). Absent means "no chaining" and is fully
+  // backward compatible.
+  chain_boundaries: [ChainBoundary];
 
 }
 

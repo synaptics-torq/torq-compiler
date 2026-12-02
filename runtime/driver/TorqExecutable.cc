@@ -1231,6 +1231,25 @@ iree_status_t TorqExecutable::buildReplayList() {
     replayList_.push_back(entry);
   }
 
+  // chained boundaries turn the WaitNSS/StartNSS pair into no-ops — the
+  // engine walks from one program into the next on its own
+  if (chainingActive_) {
+    for (const ChainBoundary& boundary : chainBoundaries_) {
+      size_t waitIdx = boundary.waitActionIndex;
+      if (waitIdx + 1 >= replayList_.size() ||
+          replayList_[waitIdx].kind != ReplayEntry::Kind::NssWait ||
+          replayList_[waitIdx + 1].kind != ReplayEntry::Kind::NssStart) {
+        return iree_make_status(
+            IREE_STATUS_DATA_LOSS,
+            "chain boundary at action %d does not bracket a WaitNSS/StartNSS pair: vmfb skew",
+            (int)waitIdx
+        );
+      }
+      replayList_[waitIdx].kind = ReplayEntry::Kind::Noop;
+      replayList_[waitIdx + 1].kind = ReplayEntry::Kind::Noop;
+    }
+  }
+
   replayListBuilt_ = true;
   return iree_ok_status();
 }
@@ -1674,6 +1693,38 @@ iree_status_t TorqExecutable::parseRelocations() {
     relocationsBySection_[sectionIndex].push_back(reloc);
   }
 
+  // chainable NSS program boundaries (present only on relocation-enabled
+  // executables whose programs carry chain stubs)
+  chainBoundaries_.clear();
+  if (iree_hal_torq_ExecutableDef_chain_boundaries_is_present(executableDef)) {
+    iree_hal_torq_ChainBoundary_vec_t boundaries =
+        iree_hal_torq_ExecutableDef_chain_boundaries_get(executableDef);
+    size_t boundaryCount = iree_hal_torq_ChainBoundary_vec_len(boundaries);
+    chainBoundaries_.reserve(boundaryCount);
+    for (size_t i = 0; i < boundaryCount; i++) {
+      iree_hal_torq_ChainBoundary_table_t b = iree_hal_torq_ChainBoundary_vec_at(boundaries, i);
+      ChainBoundary boundary;
+      boundary.waitActionIndex = iree_hal_torq_ChainBoundary_wait_action_index_get(b);
+      boundary.terminatorSection = iree_hal_torq_ChainBoundary_terminator_section_get(b);
+      boundary.terminatorOffset = iree_hal_torq_ChainBoundary_terminator_offset_get(b);
+      if (boundary.terminatorSection >= segmentCount) {
+        return iree_make_status(
+            IREE_STATUS_DATA_LOSS, "chain boundary %d references missing section %d", (int)i,
+            (int)boundary.terminatorSection
+        );
+      }
+      // a chainable program always carries its chain-link stub's relocation,
+      // so its section must be on the patched path
+      if (relocationsBySection_[boundary.terminatorSection].empty()) {
+        return iree_make_status(
+            IREE_STATUS_DATA_LOSS, "chain boundary %d terminator section %d has no relocations",
+            (int)i, (int)boundary.terminatorSection
+        );
+      }
+      chainBoundaries_.push_back(boundary);
+    }
+  }
+
   return iree_ok_status();
 }
 
@@ -1784,7 +1835,7 @@ iree_status_t TorqExecutable::applyRelocations(uint32_t sectionIndex, std::vecto
 }
 
 iree_status_t TorqExecutable::loadNpuCode() {
-  
+
   if (!iree_hal_torq_ExecutableDef_code_is_present(executableDef())) {
     return iree_make_status(IREE_STATUS_INTERNAL, "code is missing");
   }
@@ -1792,6 +1843,14 @@ iree_status_t TorqExecutable::loadNpuCode() {
   iree_hal_torq_Segment_vec_t segments = iree_hal_torq_ExecutableDef_code_get(executableDef());
   size_t segments_count = iree_hal_torq_Segment_vec_len(segments);
 
+  // chain marked boundaries: the terminator's last_cmd bit clears so the
+  // engine follows the chain-link word into the next program instead of
+  // stopping for the host. Only on the replay path — the walk drives every
+  // boundary from the host and would deadlock on a chained image.
+  chainingActive_ = requiresRelocation_ && replayUsable() && !chainBoundaries_.empty();
+  if (chainingActive_) {
+    LOGD << "NSS chaining active with " << chainBoundaries_.size() << " chain boundaries";
+  }
 
   for (size_t i = 0; i < segments_count; i++) {
     iree_hal_torq_Segment_table_t segment = iree_hal_torq_Segment_vec_at(segments, i);
@@ -1819,6 +1878,31 @@ iree_status_t TorqExecutable::loadNpuCode() {
         iree_status_t relocStatus = applyRelocations(i, patched);
         if (!iree_status_is_ok(relocStatus)) {
           return relocStatus;
+        }
+        // chained boundaries: clear the terminator's last_cmd bit, turning
+        // the chain-link word after it into the jump to the next program
+        if (chainingActive_) {
+          for (const ChainBoundary& boundary : chainBoundaries_) {
+            if (boundary.terminatorSection != i) {
+              continue;
+            }
+            if (boundary.terminatorOffset + 4 > patched.size()) {
+              return iree_make_status(
+                  IREE_STATUS_DATA_LOSS, "chain terminator offset past section %d data", (int)i
+              );
+            }
+            uint32_t word;
+            memcpy(&word, patched.data() + boundary.terminatorOffset, 4);
+            if ((word >> 28) != 0xE) {
+              return iree_make_status(
+                  IREE_STATUS_DATA_LOSS, "chain terminator at section %d offset %d is not a "
+                  "last-command word (found 0x%08x): vmfb skew",
+                  (int)i, (int)boundary.terminatorOffset, word
+              );
+            }
+            word &= ~(1u << 31); // 0xE... -> 0x6...: wait without last_cmd
+            memcpy(patched.data() + boundary.terminatorOffset, &word, 4);
+          }
         }
         LOGD << "Loading relocated model segment at XRAM address "
              << rebaseXram(xram_code_address) << ", len " << code_len;

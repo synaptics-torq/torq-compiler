@@ -34,6 +34,20 @@ namespace mlir::syna::torq {
 // emission for HW test-vector generation.
 extern llvm::cl::opt<bool> clDisableAsyncSliceWait;
 
+// Defined in Serialization.cpp; enables the relocation format
+// (runtime_version 3), which the chain-stub tail is part of.
+extern llvm::cl::opt<bool> clEmitRelocations;
+
+// Bytes reserved at the end of an NSS program's last block for the chain-link
+// word appended compiler-side after the chain terminator (the runtime turns
+// it into a jump when it chains the next program).
+static constexpr int64_t kChainStubTailBytes = 4;
+
+// Set on an invocation whose last block leaves no room for the chain-link word
+// in the LRAM code slot: the program is left unchained instead of failing the
+// compile, since chaining is an optimisation and compiling is not.
+static constexpr const char *kNoChainStubAttr = "torq-no-chain-stub";
+
 llvm::cl::opt<unsigned> clDmaInMtu(
     "torq-dma-in-mtu",
     llvm::cl::desc("DMA In (XRAM read) burst length as MTU value: burst = (1 << mtu) beats."),
@@ -361,10 +375,14 @@ static LogicalResult compileInvocation(
         if (addrWords) {
             // Scan the assembled bitstream for address-carrying words and
             // translate the records to code-blob offsets; verify each one by
-            // reading the blob word back.
+            // reading the blob word back. The scanner also enforces the
+            // grammar the chain-link word relies on: the terminating wait with
+            // last-command set (0xE) has to be the last word of its segment,
+            // because the link word is placed directly after it.
             auto scanned = _npu.getAddrWords();
             if (!scanned) {
-                return createInvocationOp.emitError("malformed NSS CFG bitstream");
+                return createInvocationOp.emitError()
+                       << "malformed NSS CFG bitstream: " << _npu.addrWordsError();
             }
             for (auto &w : *scanned) {
                 int64_t blobOffset = (int64_t)w.xram_addr - xramCodeAddress + w.offset_bytes;
@@ -387,6 +405,40 @@ static LogicalResult compileInvocation(
                 LLVM_DEBUG(llvm::dbgs() << "addr word: blob+0x"
                                         << llvm::utohexstr((uint32_t)blobOffset) << " tag=" << w.tag
                                         << " value=0x" << llvm::utohexstr(w.value) << "\n";);
+            }
+
+            if (clEmitRelocations && !createInvocationOp->hasAttr(kNoChainStubAttr)) {
+                // Append the reserved chain-link word right after the chain
+                // terminator: the last block's DMA load carries it into LRAM
+                // (measureBlockSizes reserved the tail unless the block had no
+                // room for it, in which case the program is not chained), and
+                // the engine never reads it while the terminator's
+                // last-command bit is set.
+                int64_t termOffset = -1;
+                for (auto &w : *addrWords) {
+                    if (w.tag != TORQ_AW_CHAIN_TERM) {
+                        continue;
+                    }
+                    if (termOffset >= 0) {
+                        return createInvocationOp.emitError(
+                            "multiple NSS CFG chain terminators in one program"
+                        );
+                    }
+                    termOffset = w.offset_bytes;
+                }
+                if (termOffset < 0) {
+                    return createInvocationOp.emitError(
+                        "NSS CFG chain terminator not found; cannot place the chain-link stub"
+                    );
+                }
+                if (termOffset + 8 != (int64_t)code->size()) {
+                    return createInvocationOp.emitError(
+                        "NSS chain terminator is not at the end of the code blob"
+                    );
+                }
+                uint32_t stub = 0x70000000; // link word, placeholder target 0
+                memcpy(code->data() + termOffset + 4, &stub, 4);
+                addrWords->push_back({0, (uint32_t)(termOffset + 4), TORQ_AW_CHAIN_LINK, stub});
             }
         }
     }
@@ -630,6 +682,28 @@ LogicalResult measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp) 
 
     for (auto blockSize : blockSizes) {
         assert(blockSize % 4 == 0 && "Unexpected non-aligned block size");
+    }
+
+    if (clEmitRelocations && !createInvocationOp->hasAttr(kNoChainStubAttr)) {
+        // the chain-link word is appended compiler-side after the chain
+        // terminator, so it is not covered by the per-task accounting;
+        // reserve its room on the final block (it rides into LRAM with the
+        // last block's DMA load)
+        if (blockSizes.back() + kChainStubTailBytes <= (int32_t)HwInfo::nss_max_program_size) {
+            blockSizes.back() += kChainStubTailBytes;
+        }
+        else {
+            // No room for the link word: leave the program unchained rather
+            // than reject a model that fits the slot without it. Its code is
+            // recompiled below without the stub, and the serializer marks no
+            // boundary where there is no link word.
+            createInvocationOp->setAttr(
+                kNoChainStubAttr, UnitAttr::get(createInvocationOp.getContext())
+            );
+            createInvocationOp->emitWarning()
+                << "NSS program's last block leaves no room for the chain-link word in the "
+                   "LRAM code slot; the program will not be chained";
+        }
     }
 
     createInvocationOp.getProgram().getDefiningOp<torq_hl::ProgramOp>().setBlockSizes(blockSizes);

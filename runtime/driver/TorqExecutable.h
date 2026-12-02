@@ -106,6 +106,20 @@ private:
   bool requiresRelocation_{false};
   uint32_t rebaseDelta_{0};
 
+  // a chainable NSS program boundary: clearing the terminator's last_cmd bit
+  // lets the engine follow the chain-link word into the next program, and
+  // the Wait/Start action pair becomes a no-op
+  struct ChainBoundary {
+    uint32_t waitActionIndex;
+    uint32_t terminatorSection;
+    uint32_t terminatorOffset;
+  };
+  std::vector<ChainBoundary> chainBoundaries_;
+  // chaining runs only on the replay path: the legacy walk drives every
+  // program boundary from the host and would deadlock on a chained image
+  // (the engine interrupts once at the end of the chain, not per program)
+  bool chainingActive_{false};
+
   // parse and index the relocation table; rejects malformed version-3 executables
   iree_status_t parseRelocations();
 

@@ -41,7 +41,10 @@ enum {
     TORQ_AW_DMA_XR_LADDR = 3, // DMA_XR.CFG.laddr (LRAM, 24-bit field)
     TORQ_AW_DMA_XW_LADDR = 4, // DMA_XW.CFG.laddr (LRAM, 24-bit field)
     TORQ_AW_LINK_LADDR = 5,   // next-descriptor link word (LRAM, 24-bit field)
-    TORQ_AW_SLC_CFG = 6       // SLC DE_CFG.desc (LRAM slice program, 24-bit field)
+    TORQ_AW_SLC_CFG = 6,      // SLC DE_CFG.desc (LRAM slice program, 24-bit field)
+    TORQ_AW_CHAIN_TERM = 7,   // chain terminator (0xE wait+last word); recorded only
+    TORQ_AW_CHAIN_LINK = 8    // reserved chain-link word after the terminator
+                              // (LRAM, 24-bit field; appended compiler-side)
 };
 
 class Ndl {
@@ -354,13 +357,18 @@ class DescGen {
 
     const torq_bitstream_segment_t *getBitstream() const;
 
-    /// Address-carrying words found by scanning the assembled CFG bitstream
-    /// (empty optional when a stream is malformed).
+    /// Address-carrying words found by scanning the assembled CFG bitstream.
+    /// Returns an empty optional when a stream is malformed; addrWordsError()
+    /// then says which grammar rule the stream broke, including the word index
+    /// when the shape of the stream is at fault.
     std::optional<std::vector<torq_addr_word_t>> getAddrWords() const;
+    const std::string &addrWordsError() const { return _addrWordsError; }
 
   private:
     TorqHandle _d;
     int _slcId;
+    // last getAddrWords() failure reason, for the caller's diagnostic
+    mutable std::string _addrWordsError;
 };
 
 } // namespace mlir::syna::torq

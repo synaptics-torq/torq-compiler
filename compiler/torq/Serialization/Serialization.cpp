@@ -34,6 +34,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -69,7 +70,7 @@ static llvm::cl::opt<bool> clEnableBufferDebugInfo(
 // Emit relocation metadata: every XRAM address word inside NSS CFG
 // blobs is poisoned (0xDEAD0000|offset) and recorded in the relocation table
 // so the runtime can patch it at load/record time.
-static llvm::cl::opt<bool> clEmitRelocations(
+llvm::cl::opt<bool> clEmitRelocations(
     "torq-emit-relocations", llvm::cl::desc("Emit relocation records for XRAM address words"),
     llvm::cl::init(true)
 );
@@ -77,6 +78,19 @@ static llvm::cl::opt<bool> clEmitRelocations(
 // Poison pattern written into every relocation-covered word (an
 // unpatched word must fault loudly, not silently hold a stale address).
 static constexpr uint32_t kRelocPoisonBase = 0xDEAD0000;
+
+// LRAM-carrying words live in 24-bit low fields; the poison for them keeps
+// the top byte (command bits) intact and stays beyond any real LRAM offset.
+static constexpr uint32_t kLramAddrMask = 0x00FFFFFF;
+static constexpr uint32_t kRelocPoisonLram = 0xDEAD00;
+
+// The LRAM slot a program's chain leaves free for the next program: the two
+// slots alternate block by block, so the free slot is the entry slot plus the
+// program's block count, modulo the two slots.
+static uint32_t freeLramSlot(uint32_t entrySlot, size_t blockCount) {
+    const uint32_t stride = (uint32_t)HwInfo::nss_max_program_size;
+    return ((entrySlot / stride + (uint32_t)blockCount) % 2) * stride;
+}
 
 // i2/i4 bit-packed (4/2 per byte). Keep in sync with getStorageBitWidth.
 static bool shouldPackSubByteIntegerBitWidth(int64_t bitWidth) {
@@ -174,6 +188,24 @@ class Serializer {
     // executable-global NSS descriptor-region LRAM addresses (program entries
     // plus block-link targets), collected before descriptors are serialized
     llvm::DenseSet<uint32_t> _lramDescriptorAddrs;
+    // per NSS descriptor: blob offsets of its chain terminator (the word
+    // carrying last_cmd) and its reserved chain-link word right after it
+    struct ChainStubInfo {
+        uint32_t sectionIndex = 0;
+        uint32_t terminatorOffset = 0;
+        uint32_t linkOffset = 0;
+    };
+    // MapVector: stub relocations are emitted in iteration order, which must
+    // be deterministic across processes — pointer-keyed DenseMap order is not
+    llvm::MapVector<Operation *, ChainStubInfo> _chainStubs;
+    // program K -> entry slot of the program started right after K's wait,
+    // filled during the action-list walk (program K's chain-link target)
+    llvm::DenseMap<Operation *, uint32_t> _chainLinkTargets;
+    // chainable boundaries found while serializing the action list
+    SmallVector<iree_hal_torq_ChainBoundary_ref_t> _chainBoundaries;
+    // program K -> the invocations it carries as start_program args, i.e. the
+    // programs it loads into its free LRAM slot (filled during the walk)
+    llvm::DenseMap<Operation *, SmallVector<Operation *>> _preloadedPrograms;
 
     int _nssBlockSize = 0;
     int _nssProgramCount = 0;
@@ -651,9 +683,6 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
     // program's entry plus every link target. LRAM allocations are disjoint,
     // so membership by value is exact (data-buffer and slice-program
     // addresses stay baked).
-    constexpr uint32_t kLramAddrMask = 0x00FFFFFF;
-    constexpr uint32_t kRelocPoisonLram = 0xDEAD00; // beyond any real LRAM offset
-
     uint32_t lramEntry = descriptorOp.getExecutorCodeAddress() & kLramAddrMask;
 
     llvm::DenseSet<uint32_t> descriptorAddrs;
@@ -689,6 +718,24 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
             uint32_t poison = kRelocPoisonBase | (offset & 0xFFFF);
             memcpy(data.data() + offset, &poison, 4);
             _pendingRelocations.push_back({segmentIndex, offset, value});
+            continue;
+        }
+
+        if (tag == TORQ_AW_CHAIN_TERM) {
+            // chain terminator: recorded only — the runtime needs the baked
+            // word intact to clear last_cmd when it chains the boundary
+            _chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _chainStubs[descriptorOp].terminatorOffset = offset;
+            continue;
+        }
+        if (tag == TORQ_AW_CHAIN_LINK) {
+            // reserved chain-link word: poison like any LRAM word; the
+            // relocation is emitted after the action-list walk fixes the
+            // execution order (the jump target is the next program's entry)
+            _chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _chainStubs[descriptorOp].linkOffset = offset;
+            uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
+            memcpy(data.data() + offset, &poisoned, 4);
             continue;
         }
 
@@ -942,6 +989,14 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
     DenseMap<Value, uint64_t> allocIdMap;
 
     SmallVector<iree_hal_torq_HostAction_ref_t> actions;
+
+    // chain-boundary detection state: an NSS wait immediately followed (in
+    // the action list) by the next program's NSS start is a chainable
+    // boundary — the waited program's chain has preloaded the started
+    // program's first block into the free slot
+    int prevNssWaitActionIdx = -1;
+    torq_hl::DescriptorOp prevNssWaitProgram;
+
     for (auto &op : funcOp.getFunctionBody().getOps()) {
 
         // add the memref result ids to the map
@@ -1069,6 +1124,18 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                 if (!programOp) {
                     op.emitOpError("program is not a torq_hl::ProgramOp");
                     return failure();
+                }
+
+                // What this program preloads into its free LRAM slot is the
+                // invocations among its start args.
+                {
+                    SmallVector<Operation *> preloaded;
+                    for (Value arg : startOp.getArgs()) {
+                        if (auto argDescriptor = arg.getDefiningOp<torq_hl::DescriptorOp>()) {
+                            preloaded.push_back(argDescriptor.getOperation());
+                        }
+                    }
+                    _preloadedPrograms[descriptorOp.getOperation()] = std::move(preloaded);
                 }
 
                 auto maybeCodeAddress = _addressResolver.getAddress(startOp.getCodeSections()[0]);
@@ -1263,6 +1330,80 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
             return op.emitOpError("unsupported in function body");
         }
 
+        if (clEmitRelocations) {
+            // track action-list adjacency: an NSS wait right before an NSS
+            // start marks a chainable boundary between the two programs
+            if (auto waitOp = dyn_cast<torq_hl::WaitProgramOp>(op);
+                waitOp &&
+                waitOp.getInvocation().getType().getExecutor() == torq_hl::Executor::NSS) {
+                prevNssWaitActionIdx = actions.size();
+                prevNssWaitProgram = waitOp.getInvocation().getDefiningOp<torq_hl::DescriptorOp>();
+            }
+            else {
+                if (auto startOp = dyn_cast<torq_hl::StartProgramOp>(op);
+                    startOp &&
+                    startOp.getInvocation().getType().getExecutor() == torq_hl::Executor::NSS &&
+                    prevNssWaitProgram) {
+                    auto stubIt = _chainStubs.find(prevNssWaitProgram);
+                    auto nextProgram =
+                        startOp.getInvocation().getDefiningOp<torq_hl::DescriptorOp>();
+                    // no link word means no chain stub: the program's last
+                    // block had no room for it, so the boundary stays a stop
+                    if (stubIt != _chainStubs.end() && stubIt->second.linkOffset != 0 &&
+                        nextProgram && nextProgram != prevNssWaitProgram) {
+                        // Two halves built by different passes meet here: the
+                        // preload (from outlining, via the start args) and the
+                        // link target (from the action order). A boundary is
+                        // only sound when they agree, otherwise the engine
+                        // would jump into a slot holding stale code and nothing
+                        // would notice. Leave such a boundary unchained: the
+                        // host keeps its wait/start pair and the model runs.
+                        const uint32_t nextEntry =
+                            nextProgram.getExecutorCodeAddress() & kLramAddrMask;
+                        auto prevProgramOp =
+                            prevNssWaitProgram.getProgram().getDefiningOp<torq_hl::ProgramOp>();
+                        const bool preloadedByPrev = [&] {
+                            auto it = _preloadedPrograms.find(prevNssWaitProgram);
+                            if (it == _preloadedPrograms.end()) {
+                                return false;
+                            }
+                            for (Operation *candidate : it->second) {
+                                if (candidate == nextProgram.getOperation()) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }();
+                        const bool entersFreeSlot =
+                            prevProgramOp && prevProgramOp.getBlockSizes() &&
+                            nextEntry ==
+                                freeLramSlot(
+                                    prevNssWaitProgram.getExecutorCodeAddress() & kLramAddrMask,
+                                    prevProgramOp.getBlockSizes()->size()
+                                );
+                        if (!preloadedByPrev || !entersFreeSlot) {
+                            op.emitWarning()
+                                << "not chaining the boundary after program '"
+                                << prevNssWaitProgram.getName() << "': program '"
+                                << nextProgram.getName() << "' "
+                                << (preloadedByPrev ? "" : "is not one it preloads, ")
+                                << (entersFreeSlot ? "" : "does not enter its free LRAM slot");
+                        }
+                        else {
+                            _chainBoundaries.push_back(iree_hal_torq_ChainBoundary_create(
+                                _builder, prevNssWaitActionIdx, stubIt->second.sectionIndex,
+                                stubIt->second.terminatorOffset
+                            ));
+                            // the waited program's chain link jumps to the
+                            // started program's entry slot
+                            _chainLinkTargets[prevNssWaitProgram] = nextEntry;
+                        }
+                    }
+                }
+                prevNssWaitProgram = nullptr;
+            }
+        }
+
         auto action = iree_hal_torq_HostAction_create(_builder, params);
 
         actions.push_back(action);
@@ -1325,6 +1466,25 @@ LogicalResult Serializer::resolveRelocations() {
                          << llvm::utohexstr(value) << "\n";
             return failure();
         }
+    }
+
+    // chain-link stubs: the jump target is the entry slot of the program
+    // started right after this program's wait (0 when nothing follows — the
+    // word is then a never-read terminator tail)
+    for (auto &[descOp, stub] : _chainStubs) {
+        if (stub.linkOffset == 0) {
+            // no chain-link word: the program's last block had no room for it
+            continue;
+        }
+        uint32_t target = 0;
+        auto targetIt = _chainLinkTargets.find(descOp);
+        if (targetIt != _chainLinkTargets.end()) {
+            target = targetIt->second;
+        }
+        _relocations.push_back(iree_hal_torq_Relocation_create(
+            _builder, stub.sectionIndex, stub.linkOffset, kLramAddrMask,
+            iree_hal_torq_RelocTarget_LramDescriptor, 0, target
+        ));
     }
 
     return success();
@@ -1472,9 +1632,17 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         );
     }
 
+    flatbuffers_vec_ref_t chainBoundariesRef =
+        iree_hal_torq_ChainBoundary_vec_create(_builder, nullptr, 0);
+    if (clEmitRelocations && !_chainBoundaries.empty()) {
+        chainBoundariesRef = flatcc_builder_create_offset_vector_direct(
+            _builder, _chainBoundaries.data(), _chainBoundaries.size()
+        );
+    }
+
     iree_hal_torq_ExecutableDef_create_as_root(
         _builder, executableName, codeRef, bindingRef, *maybeRuntimeProgram, bufferDebugInfo,
-        *maybeHostCode, runtimeVersion, hwId, lramSize, relocationsRef
+        *maybeHostCode, runtimeVersion, hwId, lramSize, relocationsRef, chainBoundariesRef
     );
 
     return success();

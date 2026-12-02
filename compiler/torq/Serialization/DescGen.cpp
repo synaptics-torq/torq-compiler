@@ -756,7 +756,16 @@ static constexpr uint32_t kXrLaddrWord =
 static constexpr uint32_t kXwLaddrWord =
     (offsetof(torq_nss_regs_t, DMA.DMA_XW.CFG) - kDmaXwBlock) / 4 + 3;
 
+// Reason strings name the rule and, where it helps, the word index, so the
+// caller's error points at the stream shape instead of just "malformed".
+static std::string describeAddrWordsFailure(const char *rule, size_t word, size_t nwords) {
+    std::ostringstream os;
+    os << rule << " (word " << word << " of " << nwords << ")";
+    return os.str();
+}
+
 std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
+    _addrWordsError.clear();
     std::vector<torq_addr_word_t> out;
     // the bitstream list is prepended per segment (reverse generation order);
     // scan in generation order so the record sequence is deterministic
@@ -770,13 +779,18 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
             continue; // dry-run segment, never serialized
         }
         if (seg->size < 4 || (seg->size & 3)) {
+            _addrWordsError = "segment size is not a whole number of 32-bit words";
             return std::nullopt;
         }
         const uint32_t *w = reinterpret_cast<const uint32_t *>(seg->data);
         size_t nwords = seg->size / 4;
         uint32_t firstTag = w[0] >> 28;
         if (firstTag != 0x1 && firstTag != 0x9) {
-            return std::nullopt; // NSS programs carry CFG segments only
+            // NSS programs carry CFG segments only
+            _addrWordsError = describeAddrWordsFailure(
+                "segment does not start with a register-block header", 0, nwords
+            );
+            return std::nullopt;
         }
         size_t i = 0;
         while (i < nwords) {
@@ -787,6 +801,9 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
                 uint32_t n = (word >> 16) & 0xfff;
                 uint32_t a = word & 0xffff;
                 if (i + 1 + n > nwords) {
+                    _addrWordsError = describeAddrWordsFailure(
+                        "register block's payload overruns the segment", i, nwords
+                    );
                     return std::nullopt;
                 }
                 if (a == kDmaXrBlock && kXrSrcWord < n) {
@@ -820,6 +837,9 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
                 i += 1 + n;
                 if (n == 0) {
                     if (i >= nwords) {
+                        _addrWordsError = describeAddrWordsFailure(
+                            "empty register block ends the segment", i, nwords
+                        );
                         return std::nullopt;
                     }
                     i += 1; // bare command word after an empty block
@@ -827,7 +847,24 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
                 break;
             }
             case 0x6: // wait
-            case 0xE: // wait with last-command marker
+                i += 1;
+                break;
+            case 0xE: // wait with last-command marker: the chain terminator
+                // must be the last word of its stream; anything after it would
+                // be dead space the chain-link word cannot be placed after.
+                // The terminator comes from nssEnd() (torq_cfg_end), called
+                // once after the whole program is assembled, so this holds by
+                // construction; if it ever fires, the terminator placement
+                // changed, not the scanner.
+                if (i + 1 != nwords) {
+                    _addrWordsError = describeAddrWordsFailure(
+                        "chain terminator is not the last word of its segment, so the chain-link "
+                        "word has nowhere to go",
+                        i, nwords
+                    );
+                    return std::nullopt;
+                }
+                out.push_back({seg->xram_addr, (uint32_t)i * 4, TORQ_AW_CHAIN_TERM, word});
                 i += 1;
                 break;
             case 0x7: // link
@@ -835,10 +872,14 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
                 i += 1;
                 break;
             default:
-                return std::nullopt; // unknown word kind: fail loudly, never desync silently
+                // unknown word kind: fail loudly, never desync silently
+                _addrWordsError = describeAddrWordsFailure("unknown command word", i, nwords);
+                return std::nullopt;
             }
         }
         if (i != nwords) {
+            _addrWordsError =
+                describeAddrWordsFailure("trailing words after the last command", i, nwords);
             return std::nullopt;
         }
     }
