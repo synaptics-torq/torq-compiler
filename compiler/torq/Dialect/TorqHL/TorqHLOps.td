@@ -812,6 +812,35 @@ def TorqHL_LoadOp: TorqHL_Op<"load"> {
 }
 
 
+def TorqHL_CdmaCopyOp: TorqHL_Op<"cdma_copy", [DestinationStyleOpInterface]> {
+  let summary = "Copy contents with the CDMA, started by the CSS program itself";
+  let description = [{
+    Copy `src` to `dest` with the CDMA. The op lives in a CSS program: the CSS
+    kernel starts the transfer and waits for it. It moves the data of one tile
+    between a binding of the program (LRAM) and a buffer on the CSS stack (DTCM).
+  }];
+
+  let arguments = (ins
+    TensorOrMemref:$dest,
+    TensorOrMemref:$src
+  );
+
+  let results = (outs
+    Optional<AnyRankedTensor>:$output
+  );
+
+  let assemblyFormat = [{
+    `src` `(` $src `:` type($src) `)` `dest` `(` $dest `:` type($dest) `)` attr-dict ( `->` type($output)^)?
+  }];
+
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    MutableOperandRange getDpsInitsMutable() { return getDestMutable(); }
+  }];
+}
+
+
 def TorqHL_HostCopyOp: TorqHL_Op<"host_copy"> {
   let summary = "Copy between memrefs using the host";
 

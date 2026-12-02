@@ -180,7 +180,8 @@ static void addStartRanges(Operation *start, Hazards &hazards) {
         addOperandRange(cdma.getDest(), hazards);
     }
     else if (auto css = dyn_cast<torq_hw::CSSStartOp>(start)) {
-        // A program on the CSS, reading and writing the buffers it is handed.
+        // A program on the CSS, reading and writing the buffers it is handed. CSS also owns CDMA
+        // channel 0 while running, so no NSS CDMAStartOp may overlap CSSStartOp..CSSWaitOp.
         addOperandRange(css.getProgram(), hazards);
         addOperandRange(css.getArgsAddresses(), hazards);
         for (Value arg : css.getArgs()) {

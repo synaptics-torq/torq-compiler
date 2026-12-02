@@ -56,7 +56,8 @@ foreach(TORQ_CSS_CONFIG ${TORQ_RISCV_CONFIGS})
     set(C_CODE_OPTIONS ${CSS_CONFIG_CFLAGS}
                 -I${TORQ_HW_DIR}  -I${TORQ_HW_DIR}/reg 
                 -I${CMAKE_SOURCE_DIR}/third_party/iree/runtime/src
-                -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -O2)
+                -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -O2
+                -ffunction-sections -fdata-sections)
 
     # add the stubs directory that contains fake header files that provide some base
     # functionality that is not available in a freestanding environment

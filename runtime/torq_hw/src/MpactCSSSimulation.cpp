@@ -93,6 +93,15 @@ static void dump_riscv_fault(uint32_t mcode, uint32_t mtval) {
     case 0xb:
         fprintf(stderr, "Environment call from M-mode.\n");
         break;
+    case 0xFFFFFFFC:
+        fprintf(stderr, "CDMA transfer error, status: 0x%08x\n", mtval);
+        break;
+    case 0xFFFFFFFD:
+        fprintf(stderr, "Invalid CDMA address: 0x%08x\n", mtval);
+        break;
+    case 0xFFFFFFFE:
+        fprintf(stderr, "CSS stack overflow detected.\n");
+        break;
     default:
         fprintf(stderr, "Unknown or unhandled RISC-V exception code: 0x%08x\n", mcode);
         break;

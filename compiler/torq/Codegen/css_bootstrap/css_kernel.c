@@ -1,5 +1,6 @@
 #include "css_sw/common/css_sw_reg_inc.h"
 #include "iree/hal/local/executable_library.h"
+#include "torq_regs_host_view.h"
 #include <stdint.h>
 
 #ifdef CSS_HW_CORALNPU
@@ -174,6 +175,122 @@ static inline void writeMailbox(int id, uint32_t value) { writeCssReg(mailboxAdd
 
 static inline void raiseIrq1() { writeCssReg(REG_ADDR__TORQ_CSS_REGS_MBX_IRQ_1, 1); }
 
+static inline void writeReg(uint32_t addr, uint32_t value) { *(volatile uint32_t *)addr = value; }
+
+static inline uint32_t readReg(uint32_t addr) { return *(volatile uint32_t *)addr; }
+
+// The CDMA addresses the memories with the host view of the address map. Translate an address
+// that the CSS program uses (DTCM for its stack, LRAM for its arguments, ITCM for its constants)
+// and make sure the transfer stays inside that memory. ITCM is read-only and allowed only for src.
+static uint32_t cssAddrToCdmaAddr(uint32_t cssAddr, uint32_t size, int allowItcm) {
+    if (cssAddr - REG_ADDR__TORQ_CV_DTCM < REG_SIZE__TORQ_CV_DTCM &&
+        size <= REG_SIZE__TORQ_CV_DTCM - (cssAddr - REG_ADDR__TORQ_CV_DTCM)) {
+        return cssAddr - REG_ADDR__TORQ_CV_DTCM + REG_ADDR__TORQ_HV_DTCM;
+    }
+    if (cssAddr - REG_ADDR__TORQ_CV_LRAM < REG_SIZE__TORQ_CV_LRAM &&
+        size <= REG_SIZE__TORQ_CV_LRAM - (cssAddr - REG_ADDR__TORQ_CV_LRAM)) {
+        return cssAddr - REG_ADDR__TORQ_CV_LRAM + REG_ADDR__TORQ_HV_LRAM;
+    }
+    if (allowItcm && cssAddr - REG_ADDR__TORQ_CV_ITCM < REG_SIZE__TORQ_CV_ITCM &&
+        size <= REG_SIZE__TORQ_CV_ITCM - (cssAddr - REG_ADDR__TORQ_CV_ITCM)) {
+        return cssAddr - REG_ADDR__TORQ_CV_ITCM + REG_ADDR__TORQ_HV_ITCM;
+    }
+
+    print("Invalid address for a CDMA copy\n");
+    writeMailbox(0, 0xFFFFFFFD); // special value to indicate an invalid CDMA address
+    writeMailbox(1, cssAddr);
+    // Do not raise IRQ1 on fault: hardware NSS treats IRQ1 as normal completion without checking
+    // mailbox 0, while the simulator inspects mailbox 0 after halt().
+    halt();
+    return 0;
+}
+
+// Start a CDMA transfer of `size` bytes. The register values are the same as the ones NSS uses
+// for its own CDMA transfers (see _css_dma_start in torq-hw/ct/torq_api.c). CSS owns CDMA channel
+// 0 exclusively while running: NSS never issues a CDMA transfer between css_start and css_wait.
+static void cdmaStart(uint32_t src, uint32_t dst, uint32_t size) {
+    // Order prior memory writes to DTCM/LRAM before the CDMA MMIO register writes.
+    asm volatile("fence iorw, iorw" ::: "memory");
+    writeReg(RA_(CDMA, NSEC_CTRL), RF_LSH(CDMA, NSEC_CTRL_INTREN_ANYCHINTR, 1));
+    writeReg(RA_(CDMA, DMACH0_CH_INTREN), RF_LSH(CDMA, DMACH0_CH_INTREN_INTREN_DONE, 1));
+    writeReg(
+        RA_(CDMA, DMACH0_CH_CTRL), RF_LSH(CDMA, DMACH0_CH_CTRL_TRANSIZE, 0) |
+                                       RF_LSH(CDMA, DMACH0_CH_CTRL_XTYPE, 1) |
+                                       RF_LSH(CDMA, DMACH0_CH_CTRL_DONETYPE, 1)
+    );
+    writeReg(RA_(CDMA, DMACH0_CH_SRCADDR), src);
+    writeReg(RA_(CDMA, DMACH0_CH_DESADDR), dst);
+    writeReg(
+        RA_(CDMA, DMACH0_CH_XSIZE), RF_BMSK_LSH(CDMA, DMACH0_CH_XSIZE_SRCXSIZE, size) |
+                                        RF_BMSK_LSH(CDMA, DMACH0_CH_XSIZE_DESXSIZE, size)
+    );
+    writeReg(
+        RA_(CDMA, DMACH0_CH_SRCTRANSCFG), RF_LSH(CDMA, DMACH0_CH_SRCTRANSCFG_SRCMEMATTRLO, 4) |
+                                              RF_LSH(CDMA, DMACH0_CH_SRCTRANSCFG_SRCMEMATTRHI, 4) |
+                                              RF_LSH(CDMA, DMACH0_CH_SRCTRANSCFG_SRCMAXBURSTLEN, 0)
+    );
+    writeReg(
+        RA_(CDMA, DMACH0_CH_DESTRANSCFG), RF_LSH(CDMA, DMACH0_CH_DESTRANSCFG_DESMEMATTRLO, 4) |
+                                              RF_LSH(CDMA, DMACH0_CH_DESTRANSCFG_DESMEMATTRHI, 4) |
+                                              RF_LSH(CDMA, DMACH0_CH_DESTRANSCFG_DESMAXBURSTLEN, 0)
+    );
+    writeReg(
+        RA_(CDMA, DMACH0_CH_XADDRINC), RF_LSH(CDMA, DMACH0_CH_XADDRINC_SRCXADDRINC, 1) |
+                                           RF_LSH(CDMA, DMACH0_CH_XADDRINC_DESXADDRINC, 1)
+    );
+    writeReg(RA_(CDMA, DMACH0_CH_CMD), RF_LSH(CDMA, DMACH0_CH_CMD_ENABLECMD, 1));
+}
+
+// Wait for the end of the CDMA transfer, then clear its done status. Halt on a CDMA error so a
+// fault never loops forever or raises IRQ1.
+// TODO: sleep until the CDMA interrupt, do not poll
+static void cdmaWait() {
+    uint32_t status;
+    do {
+        status = readReg(RA_(CDMA, DMACH0_CH_STATUS));
+    } while (!RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_DONE, status) &&
+             !RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, status));
+
+    if (RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, status)) {
+        writeReg(RA_(CDMA, DMACH0_CH_STATUS), RF_LSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, 1));
+        print("CDMA transfer error\n");
+        writeMailbox(0, 0xFFFFFFFC); // special value to indicate a CDMA error
+        writeMailbox(1, status);
+        halt();
+    }
+
+    writeReg(RA_(CDMA, DMACH0_CH_STATUS), RF_LSH(CDMA, DMACH0_CH_STATUS_STAT_DONE, 1));
+    // Read back the status register so the posted clear completes before a later transfer starts.
+    (void)readReg(RA_(CDMA, DMACH0_CH_STATUS));
+    // Order the CDMA completion status read/clear before subsequent reads of DTCM/LRAM.
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
+// Copy `size` bytes with the CDMA. `dst` and `src` are CSS addresses. The compiled CSS programs
+// call this function to move data between their arguments (LRAM) and their stack (DTCM), see
+// LowerCdmaCopyToCallPass. The size field of one transfer has 16 bits, thus a large copy is a
+// sequence of transfers.
+void cdmaCopy(uint32_t dst, uint32_t src, uint32_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    const uint32_t maxTransferSize = RBM_(CDMA, DMACH0_CH_XSIZE_SRCXSIZE);
+
+    // TODO: translate the addresses in the IR, so that the compiler can fold the translation
+    uint32_t cdmaDst = cssAddrToCdmaAddr(dst, size, /*allowItcm=*/0);
+    uint32_t cdmaSrc = cssAddrToCdmaAddr(src, size, /*allowItcm=*/1);
+
+    while (size > 0) {
+        uint32_t transferSize = size < maxTransferSize ? size : maxTransferSize;
+        cdmaStart(cdmaSrc, cdmaDst, transferSize);
+        cdmaWait();
+        cdmaSrc += transferSize;
+        cdmaDst += transferSize;
+        size -= transferSize;
+    }
+}
+
 void main(
     iree_hal_executable_environment_v0_t *environment,
     iree_hal_executable_dispatch_state_v0_t *dispatch_state,
@@ -205,7 +322,7 @@ void trap_handler(void) {
     // reset the trap handler
     asm volatile("csrw mtvec, %0" ::"r"(0));
 
-    // halt cpu
+    // halt cpu without raising IRQ1 so hardware NSS does not treat a trap as normal completion
     halt();
 }
 

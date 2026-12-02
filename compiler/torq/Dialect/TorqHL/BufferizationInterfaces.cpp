@@ -514,6 +514,9 @@ void registerBufferizationInterfaceExternalModels(DialectRegistry &registry) {
             TorqHLBufferizableOpInterface<syna::torq_hl::SelectOp>>(*context);
 
         BitcastOp::attachInterface<BitcastOpBufferizableOpInterface>(*context);
+
+        syna::torq_hl::CdmaCopyOp::attachInterface<
+            TorqHLBufferizableOpInterface<syna::torq_hl::CdmaCopyOp>>(*context);
     });
 }
 

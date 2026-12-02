@@ -796,6 +796,48 @@ LogicalResult LoadOp::verify() {
     return success();
 }
 
+LogicalResult CdmaCopyOp::verify() {
+    auto srcType = cast<ShapedType>(getSrc().getType());
+    auto destType = cast<ShapedType>(getDest().getType());
+
+    bool srcIsTensor = isa<RankedTensorType>(srcType);
+    bool destIsTensor = isa<RankedTensorType>(destType);
+    if (srcIsTensor != destIsTensor) {
+        return emitOpError("src and dest must both be tensors or both be memrefs");
+    }
+
+    if (srcIsTensor) {
+        if (!getOutput()) {
+            return emitOpError("tensor cdma_copy must have an output result");
+        }
+        if (getOutput().getType() != destType) {
+            return emitOpError("output type must match dest type");
+        }
+    }
+    else if (getOutput()) {
+        return emitOpError("memref cdma_copy must not have an output result");
+    }
+
+    if (srcType.getElementType() != destType.getElementType()) {
+        return emitOpError("src and dest element types must match");
+    }
+
+    Type elemType = srcType.getElementType();
+    if (!elemType.isIntOrFloat()) {
+        return emitOpError("element type must be an integer or float");
+    }
+    unsigned bitWidth = elemType.getIntOrFloatBitWidth();
+    if (bitWidth < 8 || bitWidth % 8 != 0) {
+        return emitOpError("element type must be byte-sized");
+    }
+
+    if (failed(verifyCompatibleShape(srcType.getShape(), destType.getShape()))) {
+        return emitOpError("src and dest shapes must be compatible");
+    }
+
+    return success();
+}
+
 LogicalResult ConvertOp::verify() {
 
     auto initEncoding = syna::getEncoding(getInit().getType());

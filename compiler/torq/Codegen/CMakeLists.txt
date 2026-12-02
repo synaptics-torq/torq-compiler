@@ -44,6 +44,7 @@ set(sources
     SwapConvertExtractSlicePass.cpp
     LowerArithConstantsPass.cpp
     LowerCallProgramToStartWaitPass.cpp
+    LowerCdmaCopyToCallPass.cpp
     LowerHostCopiesToNpuPass.cpp
     MapBindingsPass.cpp
     MarkHostExecutorPass.cpp

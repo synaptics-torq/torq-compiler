@@ -100,7 +100,33 @@ bool convert(T &cfgOp, mlir::syna::torq::DmaNdl &readNdl, mlir::syna::torq::DmaN
     return true;
 }
 
-static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
+// Verify and update CSS/CDMA channel 0 exclusivity across NSS tasks. CSS programs own CDMA
+// channel 0 exclusively while running, so an NSS CDMA transfer must not overlap an active CSS
+// program.
+static LogicalResult checkAndUpdateCssCdmaState(
+    syna::torq_hw::NssTaskOp taskOp, const CssParams &cssParams, const CDmaParams &cdmaParams,
+    bool &cssActive, bool &cdmaActive
+) {
+    if ((cdmaParams.start && (cssActive || cssParams.start)) || (cssParams.start && cdmaActive)) {
+        return taskOp->emitError("NSS CDMA transfer cannot overlap an active CSS program");
+    }
+    if (cssParams.start) {
+        cssActive = true;
+    }
+    if (cssParams.wait) {
+        cssActive = false;
+    }
+    if (cdmaParams.start) {
+        cdmaActive = true;
+    }
+    if (cdmaParams.wait) {
+        cdmaActive = false;
+    }
+    return success();
+}
+
+static LogicalResult
+toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task, bool &cssActive, bool &cdmaActive) {
     DmaParams dmaParams{};
     CssParams cssParams{};
     CDmaParams cdmaParams{};
@@ -213,6 +239,10 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
             return op.emitError("Unsupported operation in NSS task");
         }
     }
+    if (failed(checkAndUpdateCssCdmaState(taskOp, cssParams, cdmaParams, cssActive, cdmaActive))) {
+        return failure();
+    }
+
     task.setCssParams(cssParams);
     task.setCdmaParams(cdmaParams);
     dmaParams.mtuXr = clDmaInMtu;
@@ -226,11 +256,11 @@ static LogicalResult toNssTask(syna::torq_hw::NssTaskOp taskOp, NssTask &task) {
 
 static LogicalResult processNssTask(
     DescGen &_npu, torq_hw::NssTaskOp nssTaskOp, int lramAddress, int xramAddress,
-    size_t &remainingBlockSize
+    size_t &remainingBlockSize, bool &cssActive, bool &cdmaActive
 ) {
 
     NssTask task;
-    if (failed(toNssTask(nssTaskOp, task))) {
+    if (failed(toNssTask(nssTaskOp, task, cssActive, cdmaActive))) {
         return failure();
     }
 
@@ -309,6 +339,8 @@ static LogicalResult compileInvocation(
 
     int64_t nextLramAddress = AddressConstants::APPEND;
     int64_t nextXramAddress = AddressConstants::APPEND;
+    bool cssActive = false;
+    bool cdmaActive = false;
 
     for (auto [idx, block] : llvm::enumerate(programOp.getBody().getBlocks())) {
 
@@ -332,7 +364,8 @@ static LogicalResult compileInvocation(
             }
 
             if (failed(processNssTask(
-                    _npu, nssTaskOp, nextLramAddress, nextXramAddress, remainingBlockSize
+                    _npu, nssTaskOp, nextLramAddress, nextXramAddress, remainingBlockSize,
+                    cssActive, cdmaActive
                 ))) {
                 return failure();
             }

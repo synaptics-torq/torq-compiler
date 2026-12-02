@@ -79,6 +79,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createMapBindingsPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createLowerArithConstantsPass();
 
+std::unique_ptr<OperationPass<ModuleOp>> createLowerCdmaCopyToCallPass();
+
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPrefetchConstantLoadsPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>>

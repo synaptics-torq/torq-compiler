@@ -53,4 +53,8 @@ SECTIONS {
         css_regs = .;
         . += __css_regs_size;
     } > CSS_REGS
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+    }
 }

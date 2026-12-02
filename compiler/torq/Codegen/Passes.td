@@ -419,6 +419,21 @@ def LowerHostCopiesToNpu :
   ];
 }
 
+def LowerCdmaCopyToCall :
+    Pass<"torq-lower-cdma-copy-to-call", "ModuleOp"> {
+
+    let summary = "Lower bufferized torq_hl.cdma_copy ops to calls of the cdmaCopy function of the CSS kernel";
+    let constructor = "mlir::syna::torq::createLowerCdmaCopyToCallPass()";
+
+    let dependentDialects = [
+        "mlir::LLVM::LLVMDialect",
+        "mlir::memref::MemRefDialect",
+        "mlir::arith::ArithDialect",
+        "mlir::scf::SCFDialect",
+        "syna::torq_hl::TorqHLDialect"
+    ];
+}
+
 def OutlineNSSPrograms :
     InterfacePass<"torq-outline-nss-programs",
          "mlir::FunctionOpInterface"> {
