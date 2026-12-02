@@ -294,14 +294,15 @@ class BroadcastElementwiseBinaryOpPattern : public OpRewritePattern<linalg::Gene
             // (required for implicit broadcast) so we need explicit broadcast on all dimensions
             mode = BroadcastMode::All;
         }
-        if ((input1Type.getNumElements() == 1 || input2Type.getNumElements() == 1)) {
-            if (isa<arith::MulIOp, arith::MulFOp>(eleOp)) {
+        if (isa<arith::MulIOp, arith::MulFOp>(eleOp)) {
+            if (input1Type.getNumElements() == 1 || input2Type.getNumElements() == 1) {
                 return rewriter.notifyMatchFailure(srcOp, "scalar broadcast handled in mul op\n");
             }
-            if (isa<arith::AddIOp, arith::AddFOp, arith::SubIOp, arith::SubFOp>(eleOp) &&
-                (isConstScalar(input1) || isConstScalar(input2))) {
-                return rewriter.notifyMatchFailure(srcOp, "scalar broadcast handled in add op\n");
-            }
+            mode = BroadcastMode::ReshapeOnly;
+        }
+        if (isa<arith::AddIOp, arith::AddFOp, arith::SubIOp, arith::SubFOp>(eleOp) &&
+            (isConstScalar(input1) || isConstScalar(input2))) {
+            return rewriter.notifyMatchFailure(srcOp, "scalar const broadcast handled in add op\n");
         }
 
         // TODO: add more recursive scalar input processing for elementwise binary ops

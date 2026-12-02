@@ -22,7 +22,7 @@ static LogicalResult lowerScalarMul(
     torq_hl::MulOp op, PatternRewriter &rewriter, LData input, LData scalarWeight, LData biasScale,
     LData output, int shift, int outZp, int outMin, int outMax
 ) {
-    Slice slice("mul");
+    Slice slice("mul-scalar");
 
     struct In : Vectorized {
         enum { NonDenseDims };
@@ -96,7 +96,8 @@ static LogicalResult lowerElementwiseMul(
     const int recordWidth = biasScaleWidth(biasScale.elementType());
     const bool perLastDimBias = elementCount(biasScale.shape()) > recordWidth;
 
-    int inDenseDims = std::min(input1.denseDims(), input2.denseDims());
+    int denseOrBroadcastIn2Dims = std::max(input2.denseDims(), input2.broadcastDims());
+    int inDenseDims = std::min(input1.denseDims(), denseOrBroadcastIn2Dims);
     int denseDims = std::min(inDenseDims, output.denseDims());
     if (perLastDimBias)
         denseDims = std::min(denseDims, 1);
@@ -157,7 +158,7 @@ static LogicalResult lowerElementwiseMulWithInput1Offset(
     if (elementCount(biasScale.shape()) != biasScaleWidth(biasScale.elementType()))
         return rewriter.notifyMatchFailure(op, "input1 offset needs a single bias/scale record");
 
-    Slice slice("mul");
+    Slice slice("mul-with-offs");
 
     struct In : Vectorized {
         enum {
@@ -168,7 +169,8 @@ static LogicalResult lowerElementwiseMulWithInput1Offset(
 
     input1.broadcastAs(output);
     input2.broadcastAs(output);
-    int denseDims = std::min({input1.denseDims(), input2.denseDims(), output.denseDims()});
+    int denseOrBroadcastIn2Dims = std::max(input2.denseDims(), input2.broadcastDims());
+    int denseDims = std::min({input1.denseDims(), denseOrBroadcastIn2Dims, output.denseDims()});
 
     // elementwiseProductAccumulate takes at most wWidth items
     int vectorSize = std::min(
@@ -223,20 +225,21 @@ LogicalResult MulPattern::transform(torq_hl::MulOp op, PatternRewriter &rewriter
     // input vector natively.
     // The scalar has to be the weight operand, so swap when it arrives as input1;
     // the product commutes.
-    bool scalarWeight = elementCount(output.shape()) > 1 && elementCount(input2.shape()) == 1;
-    if (!scalarWeight && elementCount(input1.shape()) == 1 &&
-        input1.elementType() == input2.elementType()) {
+    // Same for broadcasted input1 which can be computed more efficiently as input2
+    if ((elementCount(input1.shape()) == 1 || input1.broadcastAs(output).broadcastDims() > 0) &&
+        elementCount(input2.shape()) > 1) {
+        // Move scalar or broadcast to input2
         std::swap(input1, input2);
-        scalarWeight = elementCount(output.shape()) > 1;
     }
 
-    if (scalarWeight)
-        return lowerScalarMul(
-            op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
-        );
-    return lowerElementwiseMul(
-        op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
-    );
+    bool scalarWeight = elementCount(input2.shape()) == 1;
+    return scalarWeight
+               ? lowerScalarMul(
+                     op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
+                 )
+               : lowerElementwiseMul(
+                     op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
+                 );
 }
 
 } // namespace mlir::syna::torq

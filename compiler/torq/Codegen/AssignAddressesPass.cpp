@@ -1248,10 +1248,22 @@ struct SwapTraffic {
     int64_t spilledComputed = 0;
 };
 
+// Estimate the extra traffic introduced by a placement's swaps, excluding original loads
+// moved to a later op rather than duplicated.
 static SwapTraffic swapTraffic(const SwapSchedule &schedule) {
     SwapTraffic traffic;
     llvm::SmallDenseSet<Value> cancelledFills;
+    // SwapSchedule is a DenseMap, whose iteration order is not chronological. Visit its
+    // keys in op order so cancelledFills sees a cancelled load before its deferred fill:
+    // that first fill moves the original load and adds no traffic. Visiting it first
+    // would count it as an extra transfer and could select a more expensive spill plan.
+    SmallVector<OpIdx> opIndices;
     for (const auto &[opIdx, swaps] : schedule) {
+        opIndices.push_back(opIdx);
+    }
+    llvm::sort(opIndices);
+    for (OpIdx opIdx : opIndices) {
+        const auto &swaps = schedule.find(opIdx)->second;
         llvm::SmallDenseSet<Value> swappedOut;
         for (const Swap &swap : swaps) {
             int64_t bytes = swap.transfers ? getEncodedTotalSizeBytes(swap.buffer.getType()) : 0;
