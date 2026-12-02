@@ -10,104 +10,58 @@
 #include "torq/Utils/Kernel.h"
 #include "torq/Utils/TorqUtils.h"
 
-#include "llvm/Support/Debug.h"
-
 #define DEBUG_TYPE "torq-lower-torqhl-mul"
 
+using namespace std;
 namespace mlir::syna::torq {
-
-// input * scalar: the scalar weight is a single element that the ALU applies to a whole input
-// vector natively, so it is loaded once and multiplied with scalarProductAccumulate.
-static LogicalResult lowerScalarMul(
-    torq_hl::MulOp op, PatternRewriter &rewriter, LData input, LData scalarWeight, LData biasScale,
-    LData output, int shift, int outZp, int outMin, int outMax
-) {
-    Slice slice("mul-scalar");
-
-    struct In : Vectorized {
-        enum { NonDenseDims };
-    };
-
-    input.broadcastAs(output);
-
-    // Multiple bias/scale records form a per-last-dimension table. For a rank-2 multiply, each
-    // record belongs to one output column and the sequence is reused for every row. The ACT
-    // applies one record per item, so this dimension cannot be fused and BRAM reloads per vector.
-    const int recordWidth = biasScaleWidth(biasScale.elementType());
-    const bool perLastDimBias = elementCount(biasScale.shape()) > recordWidth;
-
-    int denseDims = std::min(input.denseDims(), output.denseDims());
-    if (perLastDimBias)
-        denseDims = std::min(denseDims, 1);
-
-    int vectorSize =
-        slice.act.width(input.elementType(), scalarWeight.elementType(), perLastDimBias);
-    input.fuse(denseDims).vectorize(vectorSize);
-    output.fuse(denseDims);
-
-    std::optional<BData> bdata;
-    if (perLastDimBias) {
-        const int recordCount = elementCount(biasScale.shape()) / recordWidth;
-        assert(recordCount == output.dim(-1) && "bias table must match the output's last dim");
-        biasScale.forceReshapeDim(
-            -1, {(int)div_ceil(recordCount, vectorSize), vectorSize, recordWidth}
-        );
-    }
-    else {
-        bdata = slice.bram.load(biasScale);
-    }
-
-    WData scalar = slice.wram.load(scalarWeight[Indexes(scalarWeight.shape().size(), 0)]);
-
-    For(auto ndd = slice.iterate(input.dims(In::NonDenseDims, In::Vectors))) {
-        For(auto i = slice.iterate(input.dim(In::Vectors))) {
-            IData data1 = slice.iram.load(input[ndd][i]);
-            PData pdata = slice.alu.scalarProductAccumulate(data1, scalar);
-            // BRAM holds at most the current vector's records, so a per-last-dimension table is
-            // reloaded every iteration; a single {bias,scale} pair was loaded once outside.
-            BData vectorBias = perLastDimBias ? slice.bram.load(biasScale[i]) : *bdata;
-            QData res = slice.act.rescaleClamp(pdata, vectorBias, shift, outZp, outMin, outMax);
-            slice.append(output[ndd], res);
-        }
-    }
-
-    rewriter.replaceOp(op, slice.createOp(rewriter, op.getLoc()));
-    return success();
-}
 
 // input1 * input2: both operands are vectorized and the second is loaded per vector into WRAM,
 // so each pair is multiplied with elementwiseProductAccumulate.
-static LogicalResult lowerElementwiseMul(
-    torq_hl::MulOp op, PatternRewriter &rewriter, LData input1, LData input2, LData biasScale,
-    LData output, int shift, int outZp, int outMin, int outMax
-) {
-    Slice slice("mul");
-
+static Operation *lowerElementwiseMul(torq_hl::MulOp op, PatternRewriter &rewriter) {
     struct In : Vectorized {
         enum { NonDenseDims };
     };
 
+    Slice slice("mul");
+    LData input1(op.getInput1());
+    LData input2(op.getInput2());
+    LData biasScale(op.getScaleBias());
+    LData output(op.getInit());
+
+    // A single-element operand is a scalar multiplier which can be applied to a whole input vector.
+    // The scalar has to be the weight operand, so swap if it arrives as input1 (product commutes).
+    // Same for broadcasted input1 which can be computed more efficiently as input2
+    if ((elementCount(input1.shape()) == 1 || input1.broadcastAs(output).broadcastDims() > 0) &&
+        elementCount(input2.shape()) > 1) {
+        // Move scalar or broadcast to input2
+        swap(input1, input2);
+    }
+
+    const bool in2Scalar = elementCount(input2.shape()) == 1;
     input1.broadcastAs(output);
     input2.broadcastAs(output);
+    int denseOrBroadcastIn2Dims = max(input2.denseDims(), input2.broadcastDims());
+    int inDenseDims = min(input1.denseDims(), denseOrBroadcastIn2Dims);
+    int denseDims = min(inDenseDims, output.denseDims());
 
     // Multiple bias/scale records form a per-last-dimension table. For a rank-2 multiply, each
     // record belongs to one output column and the sequence is reused for every row. The ACT
     // applies one record per item, so this dimension cannot be fused and BRAM reloads per vector.
     const int recordWidth = biasScaleWidth(biasScale.elementType());
     const bool perLastDimBias = elementCount(biasScale.shape()) > recordWidth;
-
-    int denseOrBroadcastIn2Dims = std::max(input2.denseDims(), input2.broadcastDims());
-    int inDenseDims = std::min(input1.denseDims(), denseOrBroadcastIn2Dims);
-    int denseDims = std::min(inDenseDims, output.denseDims());
     if (perLastDimBias)
-        denseDims = std::min(denseDims, 1);
+        denseDims = min(denseDims, 1);
 
     int vectorSize = slice.act.width(input1.elementType(), input2.elementType(), perLastDimBias);
     input1.fuse(denseDims).vectorize(vectorSize);
     input2.fuse(denseDims).vectorize(vectorSize);
     output.fuse(denseDims);
 
-    std::optional<BData> bdata;
+    auto rhsScalar =
+        in2Scalar ? make_optional(slice.wram.load(input2[Indexes(input2.shape().size() - 1, 0)]))
+                  : nullopt;
+
+    optional<BData> bdata;
     if (perLastDimBias) {
         const int recordCount = elementCount(biasScale.shape()) / recordWidth;
         assert(recordCount == output.dim(-1) && "bias table must match the output's last dim");
@@ -122,18 +76,19 @@ static LogicalResult lowerElementwiseMul(
     For(auto ndd = slice.iterate(input1.dims(In::NonDenseDims, In::Vectors))) {
         For(auto i = slice.iterate(input1.dim(In::Vectors))) {
             IData data1 = slice.iram.load(input1[ndd][i]);
-            PData pdata =
-                slice.alu.elementwiseProductAccumulate(data1, slice.wram.load(input2[ndd][i]));
+            WData data2 = rhsScalar ? *rhsScalar : slice.wram.load(input2[ndd][i]);
+            PData pdata = slice.alu.elementwiseProductAccumulate(data1, data2);
             // BRAM holds at most the current vector's records, so a per-last-dimension table is
             // reloaded every iteration; a single {bias,scale} pair was loaded once outside.
-            BData vectorBias = perLastDimBias ? slice.bram.load(biasScale[i]) : *bdata;
-            QData res = slice.act.rescaleClamp(pdata, vectorBias, shift, outZp, outMin, outMax);
+            BData bias = bdata ? *bdata : slice.bram.load(biasScale[i]);
+            QData res = slice.act.rescaleClamp(
+                pdata, bias, op.getShift(), op.getOutputZp(), op.getOutputMin(), op.getOutputMax()
+            );
             slice.append(output[ndd], res);
         }
     }
 
-    rewriter.replaceOp(op, slice.createOp(rewriter, op.getLoc()));
-    return success();
+    return slice.createOp(rewriter, op.getLoc());
 }
 
 // A view of the input1 offset vector with the dims of the vectorized input1. Each vector reads the
@@ -142,7 +97,7 @@ static LogicalResult lowerElementwiseMul(
 static LData offsetViewLike(LData offset, const LData &input1) {
     offset.subviewDim(0, 0, input1.dim(-1));
     for (int i = input1.shape().size() - 2; i >= 0; --i)
-        offset.insertDim(0, ShapeItem(input1.dim(i), Stride(int64_t{0})));
+        offset.insertDim(0, ShapeItem(input1.dim(i), Stride(0)));
     return offset;
 }
 
@@ -151,15 +106,8 @@ static LData offsetViewLike(LData offset, const LData &input1) {
 // steps per vector, so the vectors use the ALU width and the ACT processes each product in several
 // steps: the ALU steps then run in parallel with the ACT steps and the offset costs no time.
 // The offset comes from a per-tensor zero point, so the scale_bias is a single record.
-static LogicalResult lowerElementwiseMulWithInput1Offset(
-    torq_hl::MulOp op, PatternRewriter &rewriter, LData input1, LData input2, LData input1Offset,
-    LData biasScale, LData output, int shift, int outZp, int outMin, int outMax
-) {
-    if (elementCount(biasScale.shape()) != biasScaleWidth(biasScale.elementType()))
-        return rewriter.notifyMatchFailure(op, "input1 offset needs a single bias/scale record");
-
-    Slice slice("mul-with-offs");
-
+static Operation *
+lowerElementwiseMulWithInput1Offset(torq_hl::MulOp op, PatternRewriter &rewriter) {
     struct In : Vectorized {
         enum {
             InputTensors, // Selects between input1 and the offset
@@ -167,16 +115,23 @@ static LogicalResult lowerElementwiseMulWithInput1Offset(
         };
     };
 
+    Slice slice("mul-with-offs");
+    LData input1(op.getInput1());
+    LData input2(op.getInput2());
+    LData input1Offset(op.getInput1Offset());
+    LData biasScale(op.getScaleBias());
+    LData output(op.getInit());
+    assert(elementCount(biasScale.shape()) == biasScaleWidth(biasScale.elementType()));
+
     input1.broadcastAs(output);
     input2.broadcastAs(output);
-    int denseOrBroadcastIn2Dims = std::max(input2.denseDims(), input2.broadcastDims());
-    int denseDims = std::min({input1.denseDims(), denseOrBroadcastIn2Dims, output.denseDims()});
+    int denseOrBroadcastIn2Dims = max(input2.denseDims(), input2.broadcastDims());
+    int denseDims = min({input1.denseDims(), denseOrBroadcastIn2Dims, output.denseDims()});
 
     // elementwiseProductAccumulate takes at most wWidth items
-    int vectorSize = std::min(
-        slice.alu.iWidth(input1.elementType(), input2.elementType()),
-        slice.alu.wWidth(input2.elementType())
-    );
+    int vectorSize =
+        min(slice.alu.iWidth(input1.elementType(), input2.elementType()),
+            slice.alu.wWidth(input2.elementType()));
     input1.fuse(denseDims).vectorize(vectorSize);
     input2.fuse(denseDims).vectorize(vectorSize);
     output.fuse(denseDims);
@@ -193,53 +148,24 @@ static LogicalResult lowerElementwiseMulWithInput1Offset(
                 pdata = slice.alu.elementwiseProductAccumulate(idata, wdata);
             }
             For(auto av = slice.iterate(pdata.dim(PData::Vectors))) {
-                QData res = slice.act.rescaleClamp(pdata[av], bdata, shift, outZp, outMin, outMax);
+                QData res = slice.act.rescaleClamp(
+                    pdata[av], bdata, op.getShift(), op.getOutputZp(), op.getOutputMin(),
+                    op.getOutputMax()
+                );
                 slice.append(output[ndd], res);
             }
         }
     }
 
-    rewriter.replaceOp(op, slice.createOp(rewriter, op.getLoc()));
-    return success();
+    return slice.createOp(rewriter, op.getLoc());
 }
 
 template <>
 LogicalResult MulPattern::transform(torq_hl::MulOp op, PatternRewriter &rewriter) const {
-    LData input1(op.getInput1());
-    LData input2(op.getInput2());
-    LData biasScale(op.getScaleBias());
-    LData output(op.getInit());
-
-    const int shift = op.getShift();
-    const int outMin = op.getOutputMin();
-    const int outMax = op.getOutputMax();
-    const int outZp = op.getOutputZp();
-
-    if (op.getInput1Offset())
-        return lowerElementwiseMulWithInput1Offset(
-            op, rewriter, input1, input2, LData(op.getInput1Offset()), biasScale, output, shift,
-            outZp, outMin, outMax
-        );
-
-    // A single-element operand is a scalar multiplier, which the ALU applies to a whole
-    // input vector natively.
-    // The scalar has to be the weight operand, so swap when it arrives as input1;
-    // the product commutes.
-    // Same for broadcasted input1 which can be computed more efficiently as input2
-    if ((elementCount(input1.shape()) == 1 || input1.broadcastAs(output).broadcastDims() > 0) &&
-        elementCount(input2.shape()) > 1) {
-        // Move scalar or broadcast to input2
-        std::swap(input1, input2);
-    }
-
-    bool scalarWeight = elementCount(input2.shape()) == 1;
-    return scalarWeight
-               ? lowerScalarMul(
-                     op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
-                 )
-               : lowerElementwiseMul(
-                     op, rewriter, input1, input2, biasScale, output, shift, outZp, outMin, outMax
-                 );
+    auto sliceTaskOp = op.getInput1Offset() ? lowerElementwiseMulWithInput1Offset(op, rewriter)
+                                            : lowerElementwiseMul(op, rewriter);
+    rewriter.replaceOp(op, sliceTaskOp);
+    return success();
 }
 
 } // namespace mlir::syna::torq

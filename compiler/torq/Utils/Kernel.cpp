@@ -1083,7 +1083,7 @@ LData &LData::broadcastAs(const LData &other, int numDims) {
     if (shape().empty() || (shape().size() == 1 && shape()[0].count == 1)) {
         // Broadcasting from scalar or single-element vector
         // Expand shape to match other rank
-        setShape(Shape(other.shape().size(), 1));
+        setShape(Shape(other.shape().size(), ShapeItem(1, Stride(0))));
     }
     if (shape().size() != other.shape().size()) {
         llvm::errs() << "Error: can't broadcast " << shape() << " to " << other.shape() << "\n";
@@ -2750,7 +2750,6 @@ PData SlicePrivate::aluProductAccumulate(
 
     // Get weight shape
     auto wShape = wdata.subShape();
-    LLVM_DEBUG(llvm::dbgs() << "wShape: " << wShape.size() << "\n";);
 
     const DType weightType = wdata.elementType();
     const int weightSize = sizeofType(weightType);
