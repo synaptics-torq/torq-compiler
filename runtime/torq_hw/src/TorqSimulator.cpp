@@ -17,6 +17,7 @@
 #include "iree/base/tooling/flags.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
@@ -28,6 +29,13 @@ IREE_FLAG(int32_t, torq_sim_timeout_seconds, 300,
 #else
 static constexpr int32_t FLAG_torq_sim_timeout_seconds = 300;
 #endif
+
+// mprotect works on whole host pages: 4 KB on x86-64 and most arm64 Linux
+// kernels, 16 KB on macOS arm64.
+static size_t hostPageSize() {
+    static const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    return page;
+}
 
 using namespace std;
 
@@ -165,11 +173,12 @@ std::optional<TorqDeviceBuffer> TorqSimulator::mapDeviceBufferAt(uint32_t xramAd
     if (_xramMode != TorqHwXramMode::MappedRegions) {
         return std::nullopt;
     }
-    // Commit the pages backing [xramAddr, xramAddr+size). The whole span is
-    // reserved, so this is mprotect + the 0x77 canary fill. Callers map all
-    // of an executable's regions before writing any data, so the fill never
-    // clobbers live contents.
-    const size_t page = 4096;
+    // Commit the host pages backing [xramAddr, xramAddr+size). The whole span
+    // is reserved, so this is mprotect + the 0x77 canary fill. Callers map all
+    // of an executable's regions before writing any data, and the fill covers
+    // only this buffer, so it never clobbers live contents, even in a host page
+    // shared with another buffer.
+    const size_t page = hostPageSize();
     size_t begin = (size_t)xramAddr - _xramStartAddr;
     size_t alignedBegin = begin & ~(page - 1);
     size_t alignedEnd = (begin + size + page - 1) & ~(page - 1);
@@ -177,9 +186,16 @@ std::optional<TorqDeviceBuffer> TorqSimulator::mapDeviceBufferAt(uint32_t xramAd
         cerr << "mapDeviceBufferAt out of span: addr " << xramAddr << " size " << size << endl;
         return std::nullopt;
     }
-    if (mprotect(_xram + alignedBegin, alignedEnd - alignedBegin, PROT_READ | PROT_WRITE) != 0) {
-        cerr << "mapDeviceBufferAt mprotect failed: " << strerror(errno) << endl;
-        return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(_pageRefsMutex);
+        if (mprotect(_xram + alignedBegin, alignedEnd - alignedBegin, PROT_READ | PROT_WRITE) !=
+            0) {
+            cerr << "mapDeviceBufferAt mprotect failed: " << strerror(errno) << endl;
+            return std::nullopt;
+        }
+        for (size_t offset = alignedBegin; offset < alignedEnd; offset += page) {
+            _pageRefs[offset]++;
+        }
     }
     memset(_xram + begin, 0x77, size);
     TorqDeviceBuffer buffer{};
@@ -192,10 +208,23 @@ std::optional<TorqDeviceBuffer> TorqSimulator::mapDeviceBufferAt(uint32_t xramAd
 }
 
 void TorqSimulator::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
-    // The pages belong to the shared span; decommit them instead of freeing.
+    // The pages belong to the shared span; decommit them instead of freeing,
+    // except the ones another mapped buffer still uses.
     if (buffer.mapped) {
-        size_t alignedBegin = ((size_t)xramAddr - _xramStartAddr) & ~(size_t)4095;
-        mprotect(_xram + alignedBegin, buffer.allocatedSize, PROT_NONE);
+        const size_t page = hostPageSize();
+        size_t alignedBegin = ((size_t)xramAddr - _xramStartAddr) & ~(page - 1);
+        size_t alignedEnd = alignedBegin + buffer.allocatedSize;
+        std::lock_guard<std::mutex> lock(_pageRefsMutex);
+        for (size_t offset = alignedBegin; offset < alignedEnd; offset += page) {
+            auto it = _pageRefs.find(offset);
+            if (it != _pageRefs.end() && --it->second > 0) {
+                continue;
+            }
+            if (it != _pageRefs.end()) {
+                _pageRefs.erase(it);
+            }
+            mprotect(_xram + offset, page, PROT_NONE);
+        }
     }
     buffer.mapped = nullptr;
 }

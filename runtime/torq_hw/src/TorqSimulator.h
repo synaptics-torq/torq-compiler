@@ -7,7 +7,9 @@
 #pragma once
 
 #include "TorqHw.h"
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace synaptics {
@@ -58,6 +60,12 @@ class TorqSimulator: public TorqHw {
     /// mapDeviceBufferAt().
     uint8_t* _xram{nullptr};
     size_t _xramMapped{0};
+    /// MappedRegions mode: how many mapped buffers use each host page, by
+    /// offset in the span. Buffers are 4 KB aligned in XRAM, so with larger
+    /// host pages (16 KB on macOS arm64) two buffers can share a page, which
+    /// must stay committed until both are unmapped.
+    std::unordered_map<size_t, uint32_t> _pageRefs;
+    std::mutex _pageRefsMutex;
     /// directory where to dump the CModel data
     std::string _dump_dir{};
 
