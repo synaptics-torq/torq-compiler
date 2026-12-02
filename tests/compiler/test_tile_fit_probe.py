@@ -5,18 +5,19 @@ import numpy as np
 import pytest
 
 from torq.testing.iree import MODELS_DIR
+from torq.testing.versioned_fixtures import versioned_cached_data_fixture
 
-
-@pytest.mark.ci
-@pytest.mark.parametrize("input_size, dtype, scale_w, output_width", [
+# Large integer downsamples: the compile must tile them, and the selected runtime must give the
+# strided input.
+DOWNSAMPLE_CASES = [
     (512, "i8", 2, 256),
     (511, "i16", 3, 255),
-])
-def test_large_integer_downsample_is_tiled(
-    input_size, dtype, scale_w, output_width, torq_compiler, torq_runtime, tmp_path
-):
+]
+
+
+def _downsample_module(input_size, dtype, scale_w, output_width):
     input_width = output_width * scale_w - (input_size % 2) * (scale_w - 1)
-    module = f"""module {{
+    return f"""module {{
     func.func @main(%input: tensor<1x8x{input_size}x{input_width}x{dtype}>) -> tensor<1x8x256x{output_width}x{dtype}> {{
         %init = tensor.empty() : tensor<1x8x256x{output_width}x{dtype}>
         %result = linalg.generic {{
@@ -31,31 +32,47 @@ def test_large_integer_downsample_is_tiled(
         return %result : tensor<1x8x256x{output_width}x{dtype}>
     }}
 }}"""
-    source = tmp_path / "downsample.mlir"
-    source.write_text(module)
+
+
+_DOWNSAMPLE_OPTIONS = ["--torq-disable-host", "--torq-disable-css", "--mlir-disable-threading"]
+
+
+@pytest.fixture(params=DOWNSAMPLE_CASES, ids=lambda case: f"{case[0]}-{case[1]}")
+def case_config(request, tmp_path_factory):
+    source = tmp_path_factory.mktemp("downsample") / "downsample.mlir"
+    source.write_text(_downsample_module(*request.param))
+    return {
+        "mlir_model_file": "static_mlir_model_file",
+        "static_mlir_model_file": source,
+        "input_data": "full_range_input_data",
+        "scale_w": request.param[2],
+        "torq_compiler_options": list(_DOWNSAMPLE_OPTIONS),
+    }
+
+
+@versioned_cached_data_fixture
+def full_range_input_data(request, mlir_io_spec):
+    spec = mlir_io_spec.inputs[0]
+    dtype = np.int8 if spec.fmt == "i8" else np.int16
+    limits = np.iinfo(dtype)
+    return [np.random.default_rng(0).integers(limits.min, limits.max + 1, size=spec.shape, dtype=dtype)]
+
+
+@pytest.mark.ci
+def test_large_integer_downsample_is_tiled(case_config, chip_config, torq_compiler, tmp_path,
+                                           input_data, torq_results):
+    # the tiling is checked on the IR of a compile-only run, the output on the selected runtime
     proc = subprocess.run([
-        str(torq_compiler.file_path), str(source), "-o", str(tmp_path / "model.vmfb"),
-        "--torq-hw=SL2610", "--torq-target-host-triple=native",
-        "--torq-disable-host", "--torq-disable-css", "--mlir-disable-threading",
+        str(torq_compiler.file_path), str(case_config["static_mlir_model_file"]),
+        "-o", str(tmp_path / "model.vmfb"), f"--torq-hw={chip_config.data['target']}",
+        "--torq-target-host-triple=native", *_DOWNSAMPLE_OPTIONS,
         "--mlir-print-ir-after=torq-tile-and-fuse",
     ], capture_output=True, text=True)
     assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
     assert re.search(r"scf\.(for|forall)\b", proc.stderr), proc.stderr
 
-    numpy_dtype = np.int8 if dtype == "i8" else np.int16
-    limits = np.iinfo(numpy_dtype)
-    input_data = np.random.default_rng(0).integers(
-        limits.min, limits.max + 1, size=(1, 8, input_size, input_width), dtype=numpy_dtype)
-    input_path = tmp_path / "input.npy"
-    output_path = tmp_path / "output.npy"
-    np.save(input_path, input_data)
-    proc = subprocess.run([
-        str(torq_runtime.file_path), f"--module={tmp_path / 'model.vmfb'}",
-        "--function=main", "--torq_hw_type=sim",
-        f"--input=@{input_path}", f"--output=@{output_path}",
-    ], capture_output=True, text=True, timeout=180)
-    assert proc.returncode == 0, f"execution failed:\n{proc.stderr}"
-    np.testing.assert_array_equal(np.load(output_path), input_data[:, :, ::2, ::scale_w])
+    data = input_data.data[0]
+    np.testing.assert_array_equal(torq_results.data[0], data[:, :, ::2, ::case_config["scale_w"]])
 
 
 # The tile-fit probe is stricter than the real pipeline, so it can answer "no

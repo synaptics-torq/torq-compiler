@@ -340,6 +340,7 @@ A marker on the test function, or on a case, selects the CI jobs that run it:
 | ``ci`` | The C model job, on every pull request |
 | ``fpga_ci`` | The AWS FPGA job, in the merge queue and on ``main``; on a pull request, only with the ``test-aws`` label |
 | ``astra_machina_sl_ci`` | The Astra Machina board job, in the merge queue and on ``main``; on a pull request, only with the ``test-astra-machina-sl`` label |
+| ``host_sim_smoke`` | With ``ci``, also the host_sim smoke job, on every pull request: give it to a fast test that covers a host runtime path (host programs, CSS, relocation), so that ``host_sim`` keeps working |
 
 A test without these markers runs only when someone selects it.
 

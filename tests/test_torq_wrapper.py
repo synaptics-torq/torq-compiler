@@ -14,6 +14,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from torq.lab.pipeline.io import MlirIoSpec, TensorType
+from torq.testing.versioned_fixtures import versioned_cached_data_fixture, versioned_hashable_object_fixture
+
 
 MODEL = """
 module {
@@ -290,9 +293,8 @@ def test_css_target_flags_unknown_platform(compiler_path):
     assert "--torq-hw=list" in result.stderr
 
 
-@pytest.fixture(params=["SL2610", "SR200"])
-def css_library(tmp_path, request, compiler_path):
-    target = request.param
+def build_css_library(compiler_path, directory, target):
+    """Build libexternal.a (prepare and finish, plus unused members) for the CSS of `target`."""
     query = subprocess.run(
         [compiler_path, f"--torq-print-css-target-flags={target}"],
         capture_output=True, text=True,
@@ -304,7 +306,7 @@ def css_library(tmp_path, request, compiler_path):
     assert clang
     assert archiver
     assert shutil.which("llvm-nm"), "CSS library tests require llvm-nm"
-    source = tmp_path / "external.c"
+    source = directory / "external.c"
     source.write_text("""
 void prepare(const signed char *x, const signed char *y,
                          unsigned short *a, unsigned short *b) {
@@ -322,7 +324,7 @@ void finish(const unsigned short *a, const unsigned short *b, int *out) {
 extern void unavailable(void);
 void unused_same_member(void) { unavailable(); }
 """)
-    unused = tmp_path / "unused.c"
+    unused = directory / "unused.c"
     unused.write_text("extern void unavailable(void);\n"
                       "void unused_archive_member(void) { unavailable(); }\n")
     objects = []
@@ -334,9 +336,14 @@ void unused_same_member(void) { unavailable(); }
             check=True, capture_output=True, text=True,
         )
         objects.append(str(object_path))
-    archive = tmp_path / "libexternal.a"
+    archive = directory / "libexternal.a"
     subprocess.run([archiver, "rcs", str(archive), *objects], check=True)
-    return archive, target
+    return archive
+
+
+@pytest.fixture(params=["SL2610", "SR200"])
+def css_library(tmp_path, request, compiler_path):
+    return build_css_library(compiler_path, tmp_path, request.param), request.param
 
 
 @pytest.mark.ci
@@ -394,10 +401,7 @@ def test_css_library_diagnostics(compiler_path, tmp_path, flags, diagnostic):
     assert diagnostic in result.stderr
 
 
-@pytest.mark.ci
-def test_wrapper_css_library_cmodel(compiler_path, runtime_path, tmp_path, css_library):
-    archive, target = css_library
-    model = """
+CSS_LIBRARY_MODEL = """
 module {
   func.func @model(%x: tensor<4xi16>, %y: tensor<4xi16>)
       -> (tensor<4xi16>, tensor<4xi16>) {
@@ -417,34 +421,8 @@ module {
   }
 }
 """
-    result = compile_wrapper(
-        compiler_path, tmp_path, WRAPPER.replace("bf16", "i16"), phase="end", model=model,
-        flags=(f"--torq-css-library={archive}", f"--torq-hw={target}",
-               "--torq-target-host-triple=native"),
-    )
-    assert result.returncode == 0, result.stderr
-    left = np.array([1, 3, 5, 7], dtype=np.int8)
-    right = np.array([2, 4, 6, 8], dtype=np.int8)
-    for name, value in (("left", left), ("right", right)):
-        np.save(tmp_path / f"{name}.npy", value)
-    output = tmp_path / "output.npy"
-    run = subprocess.run(
-        [runtime_path, f"--module={tmp_path / 'model.vmfb'}", "--function=wrapped",
-         "--torq_hw_type=sim", f"--input=@{tmp_path / 'left.npy'}",
-         f"--input=@{tmp_path / 'right.npy'}", f"--output=@{output}"],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert run.returncode == 0, run.stdout + run.stderr
-    expected = np.concatenate((left.astype(np.int32) + right, left.astype(np.int32)))
-    actual = np.load(output)
-    assert actual.dtype == np.int32
-    np.testing.assert_array_equal(actual, expected)
 
-
-@pytest.mark.ci
-@pytest.mark.parametrize("target", ["SL2610", "SR200"])
-def test_linalg_wrapper_cmodel(compiler_path, runtime_path, tmp_path, target):
-        model = """
+LINALG_MODEL = """
 module {
     func.func @model(%input: tensor<4xi16>) -> tensor<4xi16> {
         %empty = tensor.empty() : tensor<4xi16>
@@ -461,27 +439,88 @@ module {
     }
 }
 """
-        result = compile_wrapper(
-                compiler_path, tmp_path, LINALG_WRAPPER, phase="end", model=model,
-                flags=(f"--torq-hw={target}", "--torq-target-host-triple=native",
-                             "--torq-disable-css", "--torq-disable-host"),
-        )
-        assert result.returncode == 0, result.stderr
-        assert "torq_hl.external_call" not in result.stderr
-        assert "call @model" not in result.stderr
-        values = np.array([-7, -1, 0, 5], dtype=np.int16)
-        input_path = tmp_path / "input.npy"
-        output_path = tmp_path / "output.npy"
-        np.save(input_path, values)
-        run = subprocess.run(
-                [runtime_path, f"--module={tmp_path / 'model.vmfb'}", "--function=wrapped",
-                 "--torq_hw_type=sim", f"--input=@{input_path}", f"--output=@{output_path}"],
-                capture_output=True, text=True, timeout=60,
-        )
-        assert run.returncode == 0, run.stdout + run.stderr
-        actual = np.load(output_path)
-        assert actual.dtype == np.int16
-        np.testing.assert_array_equal(actual, 2 * (values + 1) ** 2)
+
+CSS_LIBRARY_INPUTS = [np.array([1, 3, 5, 7], dtype=np.int8), np.array([2, 4, 6, 8], dtype=np.int8)]
+LINALG_INPUTS = [np.array([-7, -1, 0, 5], dtype=np.int16)]
+
+
+# The run tests compile the model with its wrapper and run the wrapped function on the selected
+# runtime through the shared fixtures: case_config gives the files and options of each case.
+@pytest.fixture
+def case_config(request, tmp_path, chip_config, compiler_path):
+    model_path = tmp_path / "model.mlir"
+    wrapper_path = tmp_path / "wrapper.mlir"
+    options = ["--iree-input-type=linalg-torq", f"--torq-wrapper={wrapper_path}"]
+    if request.param == "css_library":
+        model_path.write_text(CSS_LIBRARY_MODEL)
+        wrapper_path.write_text(WRAPPER.replace("bf16", "i16"))
+        archive = build_css_library(compiler_path, tmp_path, chip_config.data["target"])
+        options.append(f"--torq-css-library={archive}")
+        inputs, outputs = [[4], "i8"], [[8], "i32"]
+        io = ([inputs, inputs], [outputs])
+    else:
+        model_path.write_text(LINALG_MODEL)
+        wrapper_path.write_text(LINALG_WRAPPER)
+        options += ["--torq-disable-css", "--torq-disable-host"]
+        io = ([[[4], "i16"]], [[[4], "i16"]])
+    return {
+        "mlir_model_file": "static_mlir_model_file",
+        "static_mlir_model_file": model_path,
+        "input_data": "wrapper_input_data",
+        "wrapper_case": request.param,
+        "wrapped_io": io,
+        "torq_compiler_options": options,
+    }
+
+
+# The shared parsers read the model's signature: give the wrapped function's.
+@versioned_hashable_object_fixture
+def mlir_io_spec(case_config):
+    inputs, outputs = case_config["wrapped_io"]
+    return MlirIoSpec(inputs=[TensorType(*spec) for spec in inputs],
+                      outputs=[TensorType(*spec) for spec in outputs])
+
+
+@versioned_hashable_object_fixture
+def torq_mlir_func_name():
+    return "wrapped"
+
+
+@versioned_cached_data_fixture
+def wrapper_input_data(request, mlir_io_spec):
+    return CSS_LIBRARY_INPUTS if len(mlir_io_spec.inputs) == 2 else LINALG_INPUTS
+
+
+@pytest.mark.ci
+@pytest.mark.host_sim_smoke
+@pytest.mark.parametrize("case_config", ["css_library"], indirect=True)
+def test_wrapper_css_library_cmodel(case_config, torq_results):
+    left, right = CSS_LIBRARY_INPUTS
+    expected = np.concatenate((left.astype(np.int32) + right, left.astype(np.int32)))
+    actual = torq_results.data[0]
+    assert actual.dtype == np.int32
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("target", ["SL2610", "SR200"])
+def test_linalg_wrapper_inlines_model(compiler_path, tmp_path, target):
+    # the wrapper's linalg prologue and epilogue need no CSS: the model call is inlined
+    result = compile_wrapper(compiler_path, tmp_path, LINALG_WRAPPER, model=LINALG_MODEL,
+                             flags=(f"--torq-hw={target}",))
+    assert result.returncode == 0, result.stderr
+    assert "torq_hl.external_call" not in result.stderr
+    assert "call @model" not in result.stderr
+
+
+@pytest.mark.ci
+@pytest.mark.host_sim_smoke
+@pytest.mark.parametrize("case_config", ["linalg"], indirect=True)
+def test_linalg_wrapper_cmodel(case_config, torq_results):
+    (values,) = LINALG_INPUTS
+    actual = torq_results.data[0]
+    assert actual.dtype == np.int16
+    np.testing.assert_array_equal(actual, 2 * (values + 1) ** 2)
 
 
 @pytest.mark.ci

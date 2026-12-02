@@ -81,6 +81,7 @@ def mlp_input_data(request, mlir_io_spec):
 
 
 @pytest.mark.ci
+@pytest.mark.host_sim_smoke
 def test_compiled_sizes_run_and_others_fail(request, case_config, input_data, runtime_hw_type, chip_config):
     # torq_results is requested in the body (the unsupported size must fail it), so name the runtime
     # and the chip here for the plugin to run the test for each of them

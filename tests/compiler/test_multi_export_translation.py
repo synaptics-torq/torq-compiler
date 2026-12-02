@@ -149,6 +149,7 @@ def sequence_input_data(request, mlir_io_spec):
 
 
 @pytest.mark.ci
+@pytest.mark.host_sim_smoke
 def test_exports_of_one_executable_run_from_one_image(torq_compiled_model, torq_results, input_data):
     # the weight is stored once for both exports
     weight = _weight()

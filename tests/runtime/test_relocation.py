@@ -1,4 +1,3 @@
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,42 +46,29 @@ def case_config(request):
 
 
 @pytest.mark.ci
+@pytest.mark.host_sim_smoke
 def test_relocation(request, torq_results, llvmcpu_reference_results, case_config):
     compare_test_results(request, torq_results, llvmcpu_reference_results, case_config)
 
 
-@pytest.mark.ci
-def test_rebase_rejected_without_relocations(torq_compiler, torq_runtime, runtime_hw_type, chip_config, tmp_path):
-    # runtime_hw_type is unused, but requesting it makes the plugin run the test for each chip.
-    vmfb = tmp_path / "model.vmfb"
-    proc = subprocess.run(
-        [
-            str(torq_compiler.file_path),
-            str(CASES[0]),
-            "-o",
-            str(vmfb),
-            f"--torq-hw={chip_config.data['target']}",
-            "--torq-target-host-triple=native",
-            # explicit off: the CI branch flips the default to on, and the
-            # test needs a version 2 (baked-address) vmfb either way
-            "--torq-emit-relocations=0",
-            "--mlir-disable-threading",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"compile failed:\n{proc.stderr[-4000:]}"
+# A version 2 vmfb (relocations off) run with --torq_rebase: the runtime must refuse it.
+REBASE_WITHOUT_RELOCATIONS = {
+    "mlir_model_file": "static_mlir_model_file",
+    "static_mlir_model_file": CASES[0],
+    "input_data": "tweaked_random_input_data",
+    # explicit off: the CI branch flips the default to on, and the test needs a version 2
+    # (baked-address) vmfb either way
+    "torq_compiler_options": ["--torq-emit-relocations=0", "--mlir-disable-threading"],
+    "torq_runtime_options": ["--torq_rebase=4096"],
+}
 
-    proc = subprocess.run(
-        [
-            str(torq_runtime.file_path),
-            f"--module={vmfb}",
-            "--device=torq",
-            "--torq_hw_type=sim",
-            "--torq_rebase=4096",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode != 0, "v2 vmfb unexpectedly accepted --torq_rebase"
-    assert "relocation-enabled" in proc.stderr
+
+@pytest.mark.ci
+@pytest.mark.host_sim_smoke
+@pytest.mark.parametrize("case_config", [REBASE_WITHOUT_RELOCATIONS], ids=[CASES[0].name])
+def test_rebase_rejected_without_relocations(request, case_config, runtime_hw_type, chip_config):
+    # torq_results is requested in the body (it must fail), so name the runtime and the chip here
+    # for the plugin to run the test for each of them
+    with pytest.raises(Exception) as failure:
+        request.getfixturevalue("torq_results")
+    assert "relocation-enabled" in str(failure.value), "v2 vmfb unexpectedly accepted --torq_rebase"

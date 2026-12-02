@@ -69,6 +69,7 @@ def case_config(request):
 
 
 @pytest.mark.ci
+@pytest.mark.host_sim_smoke
 def test_mlir_files(request, torq_results, llvmcpu_reference_results, case_config):    
     compare_test_results(request, torq_results, llvmcpu_reference_results, case_config)
 

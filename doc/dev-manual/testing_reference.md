@@ -51,6 +51,7 @@ Source: ``pytest.ini`` (``pytest --markers`` lists them).
 | ``astra_machina_sl_ci`` | Run by the Astra Machina SL board CI job |
 | ``release_only`` | Run by the CI jobs in the merge queue and on ``main``; on a pull request only with the ``run-release-only`` label |
 | ``not_fpga_ci`` | Not run by the FPGA CI job, even when its test function is ``fpga_ci`` |
+| ``host_sim_smoke`` | Also run by the host_sim smoke job, the only CI job that uses the C model in the host runtime (``host_sim``) |
 | ``int8``, ``int16`` | Keras op cases of one quantization |
 | ``pooling``, ``conv``, ... | Keras op cases of one family module (the module name) |
 | ``layer``, ``full_model`` | Layer and full-model cases of the TFLite model tests |
@@ -187,9 +188,10 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | C model (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only`` | ``sim``; one job per chip of the ``TEST_CHIPS`` variable | 18, ``--dist worksteal --slow-tests-first`` |
 | AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal --slow-tests-first`` |
 | Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
+| host_sim smoke (``test-cmodel.yml``) | ``-m "ci and host_sim_smoke"``, in ``tests/compiler``, ``tests/runtime`` and ``tests/test_torq_wrapper.py`` | ``host_sim``; ``sl2610-v1`` | 8 |
 | torq-lab (``test-torq-lab.yml``) | ``tests/lab/test_lab_*.py``, without the ``torq.testing`` plugin | none | 1 |
 
-- **When:** the C model and torq-lab jobs run on every pull request. The FPGA and board jobs run
+- **When:** the C model, host_sim smoke and torq-lab jobs run on every pull request. The FPGA and board jobs run
   in the merge queue and on pushes, and on a pull request only with their label. They start after
   the C model jobs pass (or are skipped).
 - **Emulated boards:** The shared test action starts the Astra SL emulators for both the C model

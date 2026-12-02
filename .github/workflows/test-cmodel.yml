@@ -160,3 +160,49 @@ jobs:
           name: cmodel_compile_profiling_logs_${{ matrix.chip }}
           path: ${{ env.CMODEL_PROFILING_LOGS_PATH }}
           retention-days: 60
+
+  # The C model jobs above run on emulated boards (sim), so nothing else runs the C model in the
+  # host runtime (host_sim), which developers use locally. This job keeps it working with the few
+  # fast tests marked host_sim_smoke, on one chip.
+  test_host_sim:
+    name: Test on host C model (host_sim smoke)
+
+    timeout-minutes: 30
+
+    runs-on:
+      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
+        image:custom-linux-${{ inputs.docker_image_tests_name }}
+        instance-size:large
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+          submodules: false
+
+      - name: Configure AWS credentials
+        uses: ./.github/actions/configure-aws-credentials
+        id: configure-aws-credentials
+        with:
+          aws_region: ${{ vars.AWS_REGION }}
+          protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
+          non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
+
+      - name: Run host_sim smoke tests
+        uses: ./.github/actions/tests
+        with:
+          # where the build job copied the wheels (see build-torq.yml)
+          wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}
+          app_id: ${{ vars.CI_APP_ID }}
+          app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          # only where the marked tests are: collecting the whole tree generates model test data
+          pytest_args: >-
+            tests/compiler tests/runtime tests/test_torq_wrapper.py
+            -m "ci and host_sim_smoke"
+            -n 8 --durations=10
+            --show-capture=no --tb=short
+            --torq-runtime-hw-type host_sim
+            --torq-chips sl2610-v1
