@@ -42,6 +42,8 @@ std::unique_ptr<OperationPass<ModuleOp>> createOutlineTorqDispatchesPass();
 
 std::unique_ptr<OperationPass<ModuleOp>> createAnnotateTiedOperandsPass();
 
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createMakeSingleDispatchPass();
+
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createUnrollStaticScfForLoopsPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createSinglePixelConvToMatmulPass();

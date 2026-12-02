@@ -118,6 +118,16 @@ struct AnnotateTiedOperandsPass : public impl::AnnotateTiedOperandsBase<Annotate
                 if (!resultTensorType)
                     continue;
 
+                // Equal types do not mean equal sizes when a dim is dynamic
+                // (an output with S + 2 rows and an input with S rows).
+                if (!resultTensorType.hasStaticShape()) {
+                    LLVM_DEBUG(
+                        llvm::dbgs() << "Not tying result #" << i << " of @" << funcOp.getName()
+                                     << ": dynamic shape " << resultTensorType << "\n"
+                    );
+                    continue;
+                }
+
                 // Trace backward to function arguments.
                 SmallPtrSet<BlockArgument, 4> reachedArgs;
                 traceToFuncArgs(returnVal, &entryBlock, reachedArgs);

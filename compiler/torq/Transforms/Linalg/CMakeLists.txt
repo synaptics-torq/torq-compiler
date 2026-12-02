@@ -20,6 +20,7 @@ iree_cc_library(
     AnnotateLinalgAffinitiesPass.cpp
     OutlineTorqDispatchesPass.cpp
     AnnotateTiedOperandsPass.cpp
+    MakeSingleDispatchPass.cpp
     TypeConversionPasses.cpp
     PreCalcI8TablePattern.cpp
     OptimizeLinalgForTorqPass.cpp
@@ -67,6 +68,8 @@ iree_cc_library(
     BroadcastElementwiseInputsPass.cpp
   DEPS
     ::PassesIncGen
+    MLIRAffineDialect
+    MLIRAnalysis
     MLIRArithDialect
     MLIRFuncDialect
     MLIRFunctionInterfaces
@@ -74,12 +77,15 @@ iree_cc_library(
     MLIRLinalgDialect
     MLIRLinalgTransforms
     MLIRMathTransforms
+    MLIRMemRefTransforms
     MLIRParser
     MLIRPass
     MLIRTensorDialect
     MLIRTosaDialect
     MLIRTransformUtils
+    iree::compiler::Dialect::Flow::IR
     iree::compiler::Dialect::HAL::IR
+    iree::compiler::Dialect::LinalgExt::IR
     iree::compiler::Dialect::Util::IR
     iree::target::torq::Conversions::LinalgToTorqHL
     iree::target::torq::Utils

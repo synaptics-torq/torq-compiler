@@ -8,7 +8,10 @@
 
 #include "Passes.h"
 
+#include "iree/compiler/Dialect/Flow/IR/FlowDialect.h"
 #include "iree/compiler/Dialect/Stream/IR/StreamDialect.h"
+#include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -27,6 +30,7 @@ namespace mlir::syna::torq {
 #define GEN_PASS_DEF_RAISERESIZENEARESTNEIGHBOR
 #define GEN_PASS_DEF_FOLDUNITEXTENTWRAPPER
 #define GEN_PASS_DEF_FOLDCONSTANTS
+#define GEN_PASS_DEF_MAKESINGLEDISPATCH
 #define GEN_PASS_DEF_GENERALIZELINALGNAMEDOPS
 #define GEN_PASS_DEF_OPTIMIZELINALGFORTORQ
 #define GEN_PASS_DEF_OPTIMIZETRANSPOSELAYOUT

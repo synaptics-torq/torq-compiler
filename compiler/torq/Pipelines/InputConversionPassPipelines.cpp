@@ -20,7 +20,6 @@
 #include "compiler/plugins/input/StableHLO/Conversion/Passes.h"
 #include "compiler/plugins/input/TOSA/InputConversion/Passes.h"
 #include "compiler/plugins/input/Torch/InputConversion/Passes.h"
-#include "iree/compiler/Preprocessing/Common/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
@@ -96,9 +95,7 @@ void buildTosaTransformPassPipeline(OpPassManager &passManager) {
 
     // divide operations into  dispatch into Flow::RegionOps
     if (!clDisableDispatchFusion) {
-        passManager.addNestedPass<func::FuncOp>(
-            iree_compiler::Preprocessing::createMakeSingleDispatchForFunctionPass()
-        );
+        passManager.addNestedPass<func::FuncOp>(createMakeSingleDispatchPass());
     }
 }
 
@@ -128,6 +125,11 @@ void buildTorchTransformPassPipeline(OpPassManager &passManager) {
     // See torch-mlir issue #3840 for the upstream dense_resource problem.
     passManager.addPass(createInlineDenseResourcesPass());
 
+    // Turn shape computations on tensors (onnx.Shape -> Gather -> Mul ...) into
+    // scalar index math. With a dynamic dim they would otherwise stay tensor
+    // ops whose contents feed a dynamic size, which dispatch formation cannot
+    // compute outside the dispatch.
+    passManager.addNestedPass<func::FuncOp>(mlir::torch::Torch::createScalarizeShapesPass());
     passManager.addPass(mlir::torch::Torch::createLowerToBackendContractPass(10, true, true, {}, "")
     );
     mlir::torch::TorchConversion::LinalgOnTensorsBackendPipelineOptions linalgPipelineOptions;
@@ -171,9 +173,7 @@ void buildTorchTransformPassPipeline(OpPassManager &passManager) {
         passManager.addPass(createAnnotateTiedOperandsPass());
 
     if (!clDisableDispatchFusion) {
-        passManager.addNestedPass<func::FuncOp>(
-            iree_compiler::Preprocessing::createMakeSingleDispatchForFunctionPass()
-        );
+        passManager.addNestedPass<func::FuncOp>(createMakeSingleDispatchPass());
     }
 }
 

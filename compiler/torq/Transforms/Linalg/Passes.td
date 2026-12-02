@@ -254,6 +254,26 @@ def AnnotateTiedOperands : Pass<"torq-annotate-tied-operands", "mlir::ModuleOp">
   let constructor = "mlir::syna::torq::createAnnotateTiedOperandsPass()";
 }
 
+def MakeSingleDispatch :
+    InterfacePass<"torq-make-single-dispatch", "mlir::FunctionOpInterface"> {
+  let summary = "Move the compute of a function into one flow.dispatch.region";
+  let description = [{
+    Forms one dispatch per function so that the whole graph is fused and
+    scheduled in one executable. Ops at the function boundary (ABI ops, static
+    reshapes of inputs or outputs) stay outside. Dynamic dims of the dispatch
+    results, and scalars used outside the dispatch, are computed before the
+    dispatch from values defined outside it. That copy starts from
+    `util.optimization_barrier`s on its leaf scalars, so the dispatch keeps its
+    own index math and captures only the dims it reads, not derived values.
+  }];
+  let constructor = "mlir::syna::torq::createMakeSingleDispatchPass()";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "mlir::iree_compiler::IREE::Flow::FlowDialect",
+    "mlir::iree_compiler::IREE::Util::UtilDialect",
+  ];
+}
+
 def UnrollStaticScfForLoops :
     InterfacePass<"torq-unroll-static-scf-for-loops",
                   "mlir::FunctionOpInterface"> {
