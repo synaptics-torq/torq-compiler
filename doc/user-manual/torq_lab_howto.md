@@ -102,6 +102,83 @@ information of the compile. Without it, `profile` reports `profile: raw` and wri
 Add `--profile-compile` to also get the compiler's estimate of each operation. See
 [Performance Profiling](profiling.md) for how to read the profile.
 
+## Find the best compiler options for a model
+
+```shell
+$ torq-lab tune model.mlir --jobs auto
+```
+
+`tune` compiles the model with several sets of `torq-compile` options and recommends the fastest,
+using the compiler's own estimate, **without running the model**. It always compiles a
+**baseline** (no extra options: the compiler's default schedule), then each candidate with its
+options added. An `.onnx` or `.tflite` model is imported once, and all the builds use the same
+`.mlir`. Before the first build, `tune` deletes `<work-dir>/tune`, the builds of an earlier run
+(the report and the imported model stay); to keep the builds of a run, give the next run another
+`--work-dir`. `--print-plan` shows the candidates and their work directories without importing or
+compiling.
+
+With no `--candidates`, `tune` tries a built-in list of option sets (a baseline plus 8
+stream-schedule variations: tile budgets, fusion mode, slicing off and list-scheduler settings).
+The built-in list was tuned on SL2610 (512 KB LRAM, 2 slices). The tile-budget options are a
+percentage of LRAM, so on a chip with another LRAM size or slice count (for example SR200: 256 KB,
+1 slice) the best options can be different: pass your own `--candidates` there. That list is a JSON file shipped with the package (`torq/lab/cli/default_candidates.json`): copy
+it as a starting point. To try your own sets, write a JSON file and pass it with `--candidates`:
+
+```json
+{
+  "candidates": [
+    {
+      "name": "stream-prefetch",
+      "compiler_options": ["--torq-prefetch-algorithm=stream-schedule"]
+    },
+    {
+      "name": "stream-prefetch-60",
+      "compiler_options": [
+        "--torq-prefetch-algorithm=stream-schedule",
+        "--torq-list-prefetch-percent=60"
+      ]
+    }
+  ]
+}
+```
+
+```shell
+$ torq-lab tune model.mlir --candidates candidates.json --output tuning-report.json
+```
+
+By default `tune` compiles one candidate at a time. `--jobs N` compiles `N` candidates at the same
+time, and `--jobs auto` one per CPU (never more than the number of builds). Each build mostly uses
+one core, so `--jobs auto` is usually much faster. Each build also needs memory: about 3 GB for a
+full LLM such as Gemma3-270m, much less for a vision model. On a machine with 16 GB or less, use a small `N` for LLMs.
+
+Each build stops after `--timeout` seconds (default 600), because an unusual option set can make
+the compiler run for a very long time; a build that stops is reported as an error. Each build is
+compiled with compile-time profiling on, and the candidates are ranked by the compiler's
+**estimated cycles**. The estimate depends on the chip (`--chip`), so compare reports only for the
+same chip.
+
+`tune` supports only builds with one dispatch. That is the default: the compiler puts the full
+model in one dispatch. The debug information gives the cycles of one call per executable, not the
+number of calls, so a build with more than one executable (for example with
+`--torq-disable-dispatch-fusion`) is reported as an error.
+
+The estimate models only the NPU work (DMA, CDMA and slice programs): host work counts 0 cycles,
+and each CSS program a fixed 8000 cycles. So don't compare candidates that move work between the
+NPU, the CSS and the host (for example `--torq-disable-css`, `--torq-disable-host` or
+`--torq-fallback-f32-to-host`): such a candidate can look faster than it is.
+
+The JSON report (`<work-dir>/tuning-report.json`, or `--output`) records the chip, the number of
+parallel builds (`jobs`) and, for each candidate, the estimated cycles, compile time, options and
+status; `--json` also prints it. To reuse the winner, pass each entry of
+`recommended.effective_compiler_options` to `torq-lab compile` as `--compiler-option=<flag>`.
+
+```{warning}
+Because nothing is executed, `tune` does **not** verify numerical correctness (a candidate only
+has to compile), and the compiler's estimate can differ from the hardware. It doesn't search
+arbitrary option combinations or guarantee a global optimum. Always measure the recommended
+options on the target (for example with `torq-lab profile` on a board) before relying on them.
+```
+
 ## Run a model on a board
 
 You need an Astra Machina board that runs the Torq runtime, reachable over SSH or ADB.

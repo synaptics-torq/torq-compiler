@@ -1,0 +1,13 @@
+{
+  "_comment": "Built-in torq-compile option sets that `torq-lab tune` tries when no --candidates file is given. The baseline (no extra flags = the compiler's default schedule) is always added automatically, so this file lists only the variations to compare against it. Copy this file, edit it, and pass it with `--candidates` to try your own sets. The list was tuned on SL2610 (512 KB LRAM, 2 slices) with the models of the tune sweep. The tile-budget options are a percentage of LRAM, so the list is not tuned for a chip with another LRAM size or slice count (for example SR200: 256 KB, 1 slice); for such a chip, pass your own --candidates.",
+  "candidates": [
+    {"name": "stream-tile-budget-60", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-prefetch-tile-budget-percent=60"]},
+    {"name": "stream-tile-budget-80", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-prefetch-tile-budget-percent=80"]},
+    {"name": "stream-tile-budget-100", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-prefetch-tile-budget-percent=100"]},
+    {"name": "stream-fuse-max-size", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-tile-and-fuse-producers-fuse-mode=max-size"]},
+    {"name": "stream-no-slicing", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-disable-slicing"]},
+    {"name": "stream-urgent-starts-8", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-list-urgent-starts=8"]},
+    {"name": "stream-cap80-urgent8", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-list-cap-percent=80", "--torq-list-urgent-starts=8"]},
+    {"name": "stream-matmul-budget-33", "compiler_options": ["--torq-prefetch-algorithm=stream-schedule", "--torq-prefetch-matmul-tile-budget-percent=33"]}
+  ]
+}

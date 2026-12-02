@@ -352,6 +352,10 @@ setup(
         "torq._compiler_libs": [
             "torq-compile*",
         ],
+        # torq-lab tune's built-in candidate list (overridable via --candidates).
+        "torq.lab.cli": [
+            "default_candidates.json",
+        ],
     },
     entry_points={
         "console_scripts": [

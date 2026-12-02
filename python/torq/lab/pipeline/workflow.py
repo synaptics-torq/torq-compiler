@@ -633,18 +633,13 @@ class ModelPipeline:
             message += "\n\nRe-export the model with static shapes and try again."
         return LabError(message)
 
-    def compile(self) -> CompileResult:
-        """Compile ``config.model_path`` (an ``.mlir``) to a VMFB.
+    def check_static_io_shapes(self, source: Path) -> None:
+        """Raise :class:`~torq.lab.LabError` if the entry function I/O of ``source`` has dynamic dimensions.
 
-        Creates the work-dir layout, invokes ``torq-compile`` with flags derived
-        from the config (chip, IR/phase dumps, profiling), and returns a
-        :class:`~torq.lab.pipeline.workflow.CompileResult`. Raises
-        :class:`~torq.lab.LabError` / ``ToolError`` on tool failure.
+        The TORQ backend requires fully static shapes; this fails before invoking
+        torq-compile with an actionable message instead of a raw compiler error
+        (or an MLIR assertion abort). It parses the full ``.mlir`` (with its weights).
         """
-        source = self.ensure_mlir()
-        # The TORQ backend requires fully static shapes; fail before invoking
-        # torq-compile with an actionable message instead of a raw compiler
-        # error (or an MLIR assertion abort).
         dynamic = io.dynamic_io_types(source, self.config.function)
         if dynamic:
             types = ", ".join(sorted(set(dynamic)))
@@ -652,6 +647,20 @@ class ModelPipeline:
                 f"{Path(self.config.model_path).name} has dynamic dimension(s) in its "
                 f"entry function I/O: {types}"
             )
+
+    def compile(self, check_io_shapes: bool = True) -> CompileResult:
+        """Compile ``config.model_path`` (an ``.mlir``) to a VMFB.
+
+        Creates the work-dir layout, invokes ``torq-compile`` with flags derived
+        from the config (chip, IR/phase dumps, profiling), and returns a
+        :class:`~torq.lab.pipeline.workflow.CompileResult`. Raises
+        :class:`~torq.lab.LabError` / ``ToolError`` on tool failure.
+        ``check_io_shapes=False`` skips :meth:`check_static_io_shapes`, for a caller
+        that already checked the same source (``tune`` compiles it many times).
+        """
+        source = self.ensure_mlir()
+        if check_io_shapes:
+            self.check_static_io_shapes(source)
         self._ensure_work_dir()
         self.debug_dir.mkdir(parents=True, exist_ok=True)
         if self.config.dump_ir:

@@ -21,6 +21,7 @@ $ torq-lab                                           # interactive mode
 | `run` | Compile if needed, then run the model |
 | `verify` | Compile and run if needed, then compare the outputs with a reference |
 | `profile` | Compile and run if needed, with profiling on; write the profile |
+| `tune` | Compile the model with several option sets and recommend the one with the fewest estimated cycles; never runs the model (see [Find the best compiler options](torq_lab_howto.md#find-the-best-compiler-options-for-a-model)) |
 | `inspect` | Describe a `.vmfb`, `.mlir`, `.onnx` or work directory, and print the next commands |
 | `debug` | Diagnose a compile failure (see [Debugging compile errors](debugging_compile_errors.md)) |
 | `gen_config` | Per-layer executor discovery; the same as `torq-gen-config` (see [torq-gen-config](torq-gen-config.md)) |
@@ -43,11 +44,11 @@ Source: `torq-lab <command> --help`. Each group applies to the commands in its t
 |---|---|
 | `--config PATH` | JSON configuration file; repeat to layer them, later wins (see [Configuration keys](#configuration-keys)) |
 | `--work-dir DIR` | Work directory (default `./<model-stem>-run`) |
-| `--timeout SECONDS` | Time limit of each tool run (compile, run, each remote command), not of the whole command. Default: none; 15 s for each remote command; 600 s for `debug` |
+| `--timeout SECONDS` | Time limit of each tool run (compile, run, each remote command), not of the whole command. Default: none; 15 s for each remote command; 600 s for `debug` and for each `tune` build |
 | `--reuse-work-dir` | Run into an existing work directory instead of a new one with a suffix |
 | `--no-auto-debug` | Don't diagnose a compile failure (the diagnosis compiles again) |
 
-**Target and compile** (`compile`, `debug`, `run`, `verify`, `profile`)
+**Target and compile** (`compile`, `debug`, `run`, `verify`, `profile`, `tune`)
 
 | Option | Description |
 |---|---|
@@ -99,6 +100,14 @@ The reference runs with ONNX Runtime; when ONNX Runtime can't run a node (some b
 |---|---|
 | `--print-plan` | Print what the command would do, and stop |
 | `--json` | Print the result as one JSON object |
+
+**tune**
+
+| Option | Description |
+|---|---|
+| `--candidates JSON` | JSON file of option sets to try (default: the built-in `torq/lab/cli/default_candidates.json`) |
+| `--jobs N\|auto` | Number of candidates to compile at the same time; `auto`: one per CPU, never more than the number of builds (default `1`) |
+| `--output PATH` | Path of the report (default `<work-dir>/tuning-report.json`) |
 
 **inspect**: `--artifact MANIFEST` (read this manifest), `--source MODEL` (read the I/O from this
 `.mlir` or `.onnx`), `--function NAME`.
@@ -273,7 +282,9 @@ Source: `torq.lab.pipeline.workflow`.
 ├── debug/              # compiler debug information; ir/ with --dump-ir; diagnosis files
 ├── phases/             # --dump-phases
 ├── profiles/<date>/    # host_profile.csv, Perfetto traces, perfetto_viewer.html
-└── remote/             # files staged for a board run
+├── remote/             # files staged for a board run
+├── tune/NN-<name>/     # tune: the build of each candidate (00-baseline first)
+└── tuning-report.json  # tune: the report
 ```
 
 `manifest.json` has three parts: `config` (the configuration of the run, usable as a `--config`

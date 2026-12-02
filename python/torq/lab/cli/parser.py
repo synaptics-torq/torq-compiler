@@ -291,6 +291,23 @@ Delegated command groups (see `{PROG} <group> --help`):
     _add_output_options(profile_sub)
     profile_sub.set_defaults(handler=commands._cmd_profile)
 
+    # tune command
+    tune_sub = subparsers.add_parser(
+        "tune",
+        help="Find the best torq-compile options for a model",
+        description="Try different sets of torq-compile options for a model and recommend the fastest one, using the compiler's own performance estimate (the model is never run). Numerical correctness is not verified. Each build stops after --timeout seconds (default: 600). --profile-compile, --no-auto-debug and --reuse-work-dir are refused, and the run fields of a --config file are ignored.",
+        allow_abbrev=False,
+    )
+    _add_model_arg(tune_sub, ".onnx/.tflite/.mlir source to tune (optional when --config supplies it)")
+    _add_shared_options(tune_sub)
+    _add_target_options(tune_sub)
+    _add_compile_options(tune_sub)
+    tune_sub.add_argument("--candidates", metavar="JSON", help="JSON file of candidate option sets to try (default: a built-in list of torq-compile option sets)")
+    tune_sub.add_argument("--output", dest="report_output", help="Tuning report JSON path (default: <work-dir>/tuning-report.json)")
+    tune_sub.add_argument("--jobs", default="1", metavar="N|auto", help="Number of candidates to compile at the same time, or 'auto' for one per CPU (default: 1)")
+    _add_output_options(tune_sub)
+    tune_sub.set_defaults(handler=commands._cmd_tune)
+
     # inspect command
     inspect_sub = subparsers.add_parser(
         "inspect",

@@ -16,6 +16,7 @@ from typing import Optional
 from torq.lab.pipeline import artifacts
 from torq.lab.cli.output import Plan, StageTime, Summary, format_diagnosis, format_inspect, format_plan, format_summary
 from torq.lab.cli.parser import PROG, _MODEL_SUFFIXES, _build_parser, _config_from_args, _opt, _remote_from_args
+from torq.lab.cli.tuning import candidate_list, candidate_work_dir, tune
 from torq.lab import LabError
 from torq.lab.debug import diagnose
 from torq.lab.pipeline.remote import RemoteTarget
@@ -318,6 +319,93 @@ def _cmd_profile(args) -> int:
     logger.info("Profiled (%s: %s); manifest: %s", quality, detail, manifest_path)
     _emit_summary(args, _run_summary(pipe, "profile", compile_result, run_result, "ok"))
     return _OK
+
+
+# Options of the shared groups that tune accepts but cannot use, with the reason.
+_TUNE_UNUSED_OPTIONS = {
+    "profile_compile": ("--profile-compile", "every build is already profiled to read the estimate"),
+    "no_auto_debug": ("--no-auto-debug", "tune does not run the auto-debug"),
+    "reuse_work_dir": ("--reuse-work-dir", "tune deletes the builds of an earlier run"),
+}
+
+
+def _vs_baseline_text(candidate: dict) -> str:
+    """Return e.g. ``"-8.0% vs baseline, "`` for a candidate, or ``""`` for the baseline."""
+    if candidate["name"] == "baseline" or candidate["vs_baseline_percent"] is None:
+        return ""
+    return f"{candidate['vs_baseline_percent']:+.1f}% vs baseline, "
+
+
+def _cmd_tune(args) -> int:
+    for name, (flag, reason) in _TUNE_UNUSED_OPTIONS.items():
+        if _opt(args, name, False):
+            logger.error("tune does not use %s: %s", flag, reason)
+            return _USAGE_ERROR
+    config = _config_from_args(args)
+    if config.timeout is None:
+        # Bound each build: an unusual flag set can make torq-compile hang.
+        config.timeout = 600
+    report_path = (
+        Path(args.report_output)
+        if args.report_output
+        else Path(config.work_dir) / "tuning-report.json"
+    )
+    candidates_path = Path(args.candidates) if args.candidates else None
+    if _opt(args, "print_plan", False):
+        try:
+            candidates = candidate_list(candidates_path)
+        except LabError as exc:
+            logger.error("%s", exc)
+            return _ERROR
+        print(_format_tune_plan(config, candidates, report_path))
+        return _OK
+    try:
+        report = tune(config, candidates_path, report_path, args.jobs)
+    except LabError as exc:
+        logger.error("%s", exc)
+        return _ERROR
+
+    if _opt(args, "json", False):
+        print(json.dumps(report))
+    else:
+        for candidate in report["candidates"]:
+            if candidate["status"] == "ok":
+                logger.info(
+                    "%s: estimated cycles %d (%scompile %.3fs)",
+                    candidate["name"],
+                    candidate["estimated_cycles"],
+                    _vs_baseline_text(candidate),
+                    candidate["compile_time_s"],
+                )
+            else:
+                # Only the first line: the full compiler diagnostics are in the report.
+                logger.info("%s: %s (%s)", candidate["name"], candidate["status"], candidate["error"].splitlines()[0])
+        recommendation = report["recommended"]
+        logger.info(
+            "Fewest estimated cycles: %s (%d; %scompile %.3fs)",
+            recommendation["name"],
+            recommendation["estimated_cycles"],
+            _vs_baseline_text(recommendation),
+            recommendation["compile_time_s"],
+        )
+        logger.info("Recommended compiler options: %s", recommendation["effective_compiler_options"])
+        logger.info("Note: correctness is not verified; benchmark on the target before relying on these flags.")
+        logger.info("Tuning report: %s", report_path)
+    return _OK
+
+
+def _format_tune_plan(config: PipelineConfig, candidates, report_path: Path) -> str:
+    """Render what ``tune`` would compile, with no import or compile."""
+    plan = _build_plan("tune", config, None)
+    plan.compile_output = None
+    plan.execution_target = "nothing (compile only)"
+    lines = [format_plan(plan), f"  candidates ({len(candidates)}, each built with --torq-enable-profiling):"]
+    for index, candidate in enumerate(candidates):
+        work_dir = candidate_work_dir(config.work_dir, index, candidate["name"])
+        options = " ".join([*config.compiler_options, *candidate["compiler_options"]]) or "(no extra flags)"
+        lines.append(f"    {candidate['name']}: {options} -> {work_dir}")
+    lines.append(f"  report: {report_path}")
+    return "\n".join(lines)
 
 
 def _cmd_inspect(args) -> int:

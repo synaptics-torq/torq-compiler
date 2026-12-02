@@ -73,6 +73,8 @@ for f in \
     torq/lab/reporting.py \
     torq/lab/utils/cli.py \
     torq/lab/utils/onnxruntime.py \
+    torq/lab/cli/tuning.py \
+    torq/lab/cli/default_candidates.json \
     torq/gen_config/__init__.py \
     torq/gen_config/cli.py \
     torq/gen_config/_runner.py \

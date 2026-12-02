@@ -1,12 +1,12 @@
 # torq.lab developer guide
 
-`torq.lab` is the generic compile / run / verify / profile orchestration layer around `torq-compile` and `torq-run-module`. It is exposed three ways: the `torq-lab` command line, a no-argument interactive session, and an importable Python package. End-user usage is documented in the [torq.lab user guide](https://synaptics-torq.github.io/torq-compiler/v/latest/user-manual/torq_lab.html); this page is for people modifying the code.
+`torq.lab` is the generic compile / run / verify / profile / tune orchestration layer around `torq-compile` and `torq-run-module`. It is exposed three ways: the `torq-lab` command line, a no-argument interactive session, and an importable Python package. End-user usage is documented in the [torq.lab user guide](https://synaptics-torq.github.io/torq-compiler/v/latest/user-manual/torq_lab.html); this page is for people modifying the code.
 
 ## Source layout
 
 | Path | Contents |
 |------|----------|
-| `cli/` | The `torq-lab` command line: `parser.py` (subcommands + option groups), `commands.py` (dispatch, `main()`, delegated-command interception), `interactive.py` (the no-argument session), `output.py` (`Plan`/`Summary` dataclasses and their human/JSON formatters). |
+| `cli/` | The `torq-lab` command line: `parser.py` (subcommands + option groups), `commands.py` (dispatch, `main()`, delegated-command interception), `tuning.py` (compile-only candidate ranking by estimated cycles + JSON reports), `interactive.py` (the no-argument session), `output.py` (`Plan`/`Summary` dataclasses and their human/JSON formatters). |
 | `pipeline/` | `workflow.py` (`PipelineConfig`, `ModelPipeline`, result types, config-file layering), `io.py` (MLIR I/O-spec parsing, input/output materialization, the converted-dtype policy), `artifacts.py` (`describe`, `manifest.json`), `remote.py` (`RemoteTarget`, SSH/ADB transports, remote staging/execution), `tools.py` (discovery of the `torq-compile` / `torq-run-module` binaries). |
 | `verification/` | `compare.py` (numeric output comparison) and `reference.py` (ONNX/numpy golden-reference generation). |
 | `quantization/onnx/` | The `static` / `dynamic` / `weights` quantization and sensitivity-analysis implementations; `cli.py` is the `torq-quantize-model` entry point that `torq-lab quantize` and `torq-lab analyze` delegate to. |
@@ -77,5 +77,5 @@ The delegated mains have the same signature: `lab_cli.main(["quantize", "static"
 
 `torq-lab` commands come in two shapes (see `cli/commands.py`):
 
-1. **Native pipeline subcommands** (`compile` / `run` / `verify` / `profile` / `inspect`): add the subparser in `cli/parser.py` (`_build_parser`) and a `_cmd_*` handler in `cli/commands.py`. Options flow through `PipelineConfig` (and `RemoteTarget`), which gives you config-file layering (`--config`), `--print-plan`, and `--json`. Subparsers keep `allow_abbrev=False`.
+1. **Native pipeline subcommands** (`compile` / `run` / `verify` / `profile` / `tune` / `inspect`): add the subparser in `cli/parser.py` (`_build_parser`) and a `_cmd_*` handler in `cli/commands.py`. Options flow through `PipelineConfig` (and `RemoteTarget`), which gives you config-file layering (`--config`), `--print-plan`, and `--json`. Subparsers keep `allow_abbrev=False`. `tune` is not in the interactive session menu: it is a batch of builds, not one step of a session.
 2. **Delegated standalone tools** (`gen_config` / `quantize` / `analyze` / `convert_dtype` / `convert_static`): the tool implements its own `main()` under `python/torq/...` and registers a console script in `compiler/setup.py`; `commands.main()` intercepts the task name *before* the parser is built so the tool's heavy dependencies (onnxruntime, tensorflow) are not imported at parse time. The delegated groups are listed in the parser epilog, which is how `torq-lab --help` advertises them.
