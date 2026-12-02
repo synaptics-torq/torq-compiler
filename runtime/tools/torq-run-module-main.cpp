@@ -228,36 +228,47 @@ static iree_status_t iree_tooling_dump_dispatches(
           }
 
           output << "\n      ]\n";
-             output << "      ,\n";
-             output << "      \"bindings\": [\n";
-
-             bool wrote_binding = false;
-             iree_hal_torq_Binding_vec_t bindings =
-            iree_hal_torq_ExecutableDef_bindings_get(executable_def);
-             for (size_t j = 0; j < iree_hal_torq_Binding_vec_len(bindings); ++j) {
-               iree_hal_torq_Binding_table_t binding =
-              iree_hal_torq_Binding_vec_at(bindings, j);
-               if (wrote_binding) {
-            output << ",\n";
-               }
-               wrote_binding = true;
-               output << "        {\"index\": " << j;
-               output << ", \"id\": " << iree_hal_torq_Binding_id_get(binding);
-               output << ", \"address\": "
-                 << iree_hal_torq_Binding_address_get(binding);
-               output << ", \"offset\": "
-                 << iree_hal_torq_Binding_offset_get(binding);
-               output << ", \"size\": " << iree_hal_torq_Binding_size_get(binding);
-               output << ", \"is_read_only\": "
-                 << (iree_hal_torq_Binding_is_read_only_get(binding) ? "true"
-                             : "false");
-               output << ", \"is_write_only\": "
-                 << (iree_hal_torq_Binding_is_write_only_get(binding) ? "true"
-                              : "false");
-               output << "}";
-             }
-
-             output << "\n      ]\n";
+          // the entry points of the executable; version 2 and 3 executables
+          // have one, in the image fields
+          output << "      ,\n";
+          output << "      \"entry_points\": [\n";
+          auto write_entry_point = [&](const char* name,
+                                       iree_hal_torq_Binding_vec_t bindings) {
+            output << "        {\"name\": ";
+            iree_tooling_write_json_string(output, std::string(name ? name : ""));
+            output << ", \"bindings\": [";
+            for (size_t j = 0; j < iree_hal_torq_Binding_vec_len(bindings); ++j) {
+              iree_hal_torq_Binding_table_t binding =
+                  iree_hal_torq_Binding_vec_at(bindings, j);
+              output << (j ? ", " : "") << "{\"index\": " << j;
+              output << ", \"id\": " << iree_hal_torq_Binding_id_get(binding);
+              output << ", \"address\": "
+                     << iree_hal_torq_Binding_address_get(binding);
+              output << ", \"offset\": "
+                     << iree_hal_torq_Binding_offset_get(binding);
+              output << ", \"size\": " << iree_hal_torq_Binding_size_get(binding);
+              output << ", \"is_read_only\": "
+                     << (iree_hal_torq_Binding_is_read_only_get(binding) ? "true" : "false");
+              output << ", \"is_write_only\": "
+                     << (iree_hal_torq_Binding_is_write_only_get(binding) ? "true" : "false");
+              output << "}";
+            }
+            output << "]}";
+          };
+          iree_hal_torq_EntryPoint_vec_t entry_points =
+              iree_hal_torq_ExecutableDef_entry_points(executable_def);
+          if (iree_hal_torq_EntryPoint_vec_len(entry_points) == 0) {
+            write_entry_point(iree_hal_torq_ExecutableDef_executable_name(executable_def),
+                              iree_hal_torq_ExecutableDef_bindings(executable_def));
+          }
+          for (size_t j = 0; j < iree_hal_torq_EntryPoint_vec_len(entry_points); ++j) {
+            iree_hal_torq_EntryPoint_table_t entry_point =
+                iree_hal_torq_EntryPoint_vec_at(entry_points, j);
+            output << (j ? ",\n" : "");
+            write_entry_point(iree_hal_torq_EntryPoint_name(entry_point),
+                              iree_hal_torq_EntryPoint_bindings(entry_point));
+          }
+          output << "\n      ]\n";
           output << "    }";
         }
 

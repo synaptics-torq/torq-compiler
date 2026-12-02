@@ -10,6 +10,7 @@
 #include "TorqHw.h"
 #include "TestVectorWriter.h"
 #include "iree/base/api.h"
+#include "torq_executable_def_reader.h"
 
 #include <memory>
 #include <string>
@@ -27,9 +28,13 @@ void dumpBinding(const std::string& executableName, uint32_t bindingId,
                  const void* data, size_t size, bool isInput);
 
 // Dump all live intermediate buffers after the given action to the buffers
-// directory. Reads XRAM/LRAM/DTCM/ITCM via torq and saves numpy arrays.
+// directory for the entry point with the given name, buffers and actions.
+// Reads XRAM/LRAM/DTCM/ITCM via torq and saves numpy arrays.
 void dumpBuffers(TorqHw* torq, int32_t actionId,
-                 iree_hal_torq_native_executable_t* executable);
+                 iree_hal_torq_native_executable_t* executable,
+                 const std::string& executableName,
+                 iree_hal_torq_BufferDebugInfo_vec_t buffers,
+                 iree_hal_torq_HostAction_vec_t actions);
 
 // Create the per-executable subdirectory inside FLAG_torq_dump_io_data_dir.
 iree_status_t setupIODumpDirs(const std::string& executableName);

@@ -1599,7 +1599,7 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
     auto bindingRef = flatcc_builder_create_offset_vector_direct(
         _builder, bindingRefs.data(), bindingRefs.size()
     );
-    auto executableName = _builder.createString(getDispatchName(funcOp));
+    auto dispatchName = getDispatchName(funcOp);
 
     flatbuffers_vec_ref_t bufferDebugInfo = 0;
 
@@ -1619,31 +1619,52 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
     auto hwId = TorqHw::get().getHwId();
     uint32_t lramSize = TorqHw::get().getLramSize();
 
-    // mark the file to ensure that models are not the same as v1.5 models even if
-    // that runtime doesn't check the version number
-    // version 3: carries relocation records (poisoned placeholders)
-    int32_t runtimeVersion = clEmitRelocations ? 3 : 2;
-
-    flatbuffers_vec_ref_t relocationsRef =
-        iree_hal_torq_Relocation_vec_create(_builder, nullptr, 0);
-    if (clEmitRelocations && !_relocations.empty()) {
-        relocationsRef = flatcc_builder_create_offset_vector_direct(
+    // version 2: one schedule in the image fields, baked addresses; version 4:
+    // an entry point table with relocation records (poisoned placeholders)
+    // per entry point
+    flatbuffers_vec_ref_t entryPointsRef = 0;
+    if (clEmitRelocations) {
+        auto relocationsRef = flatcc_builder_create_offset_vector_direct(
             _builder, _relocations.data(), _relocations.size()
         );
-    }
-
-    flatbuffers_vec_ref_t chainBoundariesRef =
-        iree_hal_torq_ChainBoundary_vec_create(_builder, nullptr, 0);
-    if (clEmitRelocations && !_chainBoundaries.empty()) {
-        chainBoundariesRef = flatcc_builder_create_offset_vector_direct(
-            _builder, _chainBoundaries.data(), _chainBoundaries.size()
+        // NSS program boundaries the runtime may chain (empty: no chaining);
+        // the generated create fails on a null reference, so pass an empty vector
+        flatbuffers_vec_ref_t chainBoundariesRef =
+            iree_hal_torq_ChainBoundary_vec_create(_builder, nullptr, 0);
+        if (!_chainBoundaries.empty()) {
+            chainBoundariesRef = flatcc_builder_create_offset_vector_direct(
+                _builder, _chainBoundaries.data(), _chainBoundaries.size()
+            );
+        }
+        auto entryPointRef = iree_hal_torq_EntryPoint_create(
+            _builder, _builder.createString(dispatchName), 0, bindingRef, *maybeRuntimeProgram,
+            bufferDebugInfo, *maybeHostCode, relocationsRef, chainBoundariesRef
         );
+        entryPointsRef = flatcc_builder_create_offset_vector_direct(_builder, &entryPointRef, 1);
     }
-
-    iree_hal_torq_ExecutableDef_create_as_root(
-        _builder, executableName, codeRef, bindingRef, *maybeRuntimeProgram, bufferDebugInfo,
-        *maybeHostCode, runtimeVersion, hwId, lramSize, relocationsRef, chainBoundariesRef
+    auto executableName = _builder.createString(
+        clEmitRelocations
+            ? funcOp->getParentOfType<iree_compiler::IREE::HAL::ExecutableOp>().getSymName()
+            : StringRef(dispatchName)
     );
+
+    iree_hal_torq_ExecutableDef_start_as_root(_builder);
+    iree_hal_torq_ExecutableDef_executable_name_add(_builder, executableName);
+    iree_hal_torq_ExecutableDef_code_add(_builder, codeRef);
+    iree_hal_torq_ExecutableDef_hw_id_add(_builder, hwId);
+    iree_hal_torq_ExecutableDef_lram_size_add(_builder, lramSize);
+    if (clEmitRelocations) {
+        iree_hal_torq_ExecutableDef_runtime_version_add(_builder, 4);
+        iree_hal_torq_ExecutableDef_entry_points_add(_builder, entryPointsRef);
+    }
+    else {
+        iree_hal_torq_ExecutableDef_runtime_version_add(_builder, 2);
+        iree_hal_torq_ExecutableDef_bindings_add(_builder, bindingRef);
+        iree_hal_torq_ExecutableDef_actions_add(_builder, *maybeRuntimeProgram);
+        iree_hal_torq_ExecutableDef_buffers_debug_info_add(_builder, bufferDebugInfo);
+        iree_hal_torq_ExecutableDef_host_code_add(_builder, *maybeHostCode);
+    }
+    iree_hal_torq_ExecutableDef_end_as_root(_builder);
 
     return success();
 }

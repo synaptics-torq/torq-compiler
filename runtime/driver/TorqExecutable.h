@@ -26,6 +26,65 @@ class TorqDispatchEventLog;
 class TorqExecutable {
 
 public:
+  // Record/replay: the action list is walked once and
+  // pre-resolved into replay entries; a dispatch then replays the flat list
+  // instead of re-reading the flatbuffer. Per-inference variance enters only
+  // through binding contents and push constants (read from the dispatch state
+  // at replay time). Relocatable executables always replay; version 2 keeps the
+  // legacy walk, as do the debug modes (test vectors, step-by-step,
+  // clear-memory).
+  struct ReplayEntry {
+    enum class Kind { NssStart, NssWait, HostCopy, HostStart, HostWait, Noop };
+    Kind kind;
+    int actionIndex{0};  // flatbuffer action index, for eventLog/dump parity
+    ns(HostAction_table_t) action{nullptr};  // kept for params access
+
+    // NssStart
+    uint32_t lramEntry{0};
+
+    // HostStart (symbol resolved at record time; args rebased)
+    void* hostFn{nullptr};
+  };
+
+  // a chainable NSS program boundary: clearing the terminator's last_cmd bit
+  // lets the engine follow the chain-link word into the next program, and
+  // the Wait/Start action pair becomes a no-op
+  struct ChainBoundary {
+    uint32_t waitActionIndex;
+    uint32_t terminatorSection;
+    uint32_t terminatorOffset;
+  };
+
+  // One entry point of the executable (ADR0008): a HAL export and what is
+  // needed to schedule it. Version 4 executables carry a table of them;
+  // older executables have one, built from the deprecated image fields.
+  struct EntryPoint {
+    std::string name;
+    ns(Binding_vec_t) bindings{nullptr};
+    ns(HostAction_vec_t) actions{nullptr};
+    ns(BufferDebugInfo_vec_t) buffersDebugInfo{nullptr};
+    flatbuffers_uint8_vec_t hostCode{nullptr};
+    ns(Relocation_vec_t) relocations{nullptr};
+    ns(ChainBoundary_vec_t) chainBoundariesDef{nullptr};
+
+    // NSS program boundaries of this entry point that may be chained; the
+    // wait action indices refer to this entry point's actions
+    std::vector<ChainBoundary> chainBoundaries;
+
+    // minimum dispatch constant count (highest constant index read + 1)
+    iree_host_size_t constantCount{0};
+
+    // host code library and the host functions already resolved out of it,
+    // by name; only touched under mutex_
+    void* hostCodeLibHandle{nullptr};
+    std::unordered_map<std::string, void*> hostFunctions;
+
+    std::unique_ptr<TestVectorWriter> testVectorWriter;
+
+    std::vector<ReplayEntry> replayList;
+    bool replayListBuilt{false};
+  };
+
   TorqExecutable(iree_hal_torq_native_executable_t* nativeExecutable) 
     : torq_(nullptr), nativeExecutable_(nativeExecutable), actionIndex_(0) {}
 
@@ -33,13 +92,28 @@ public:
   
   ns(ExecutableDef_table_t) executableDef();
 
+  // name of the entry point selected by the current (or first) dispatch
   std::string executableName();  
+
+  // number of entry points, one per HAL export
+  size_t entryPointCount() const { return entryPoints_.size(); }
+
+  // ordinal of the entry point with the given export name
+  iree_status_t lookupEntryPoint(iree_string_view_t name, uint32_t* ordinal) const;
+
+  // checks the caller's bindings and constants against the entry point
+  iree_status_t validateDispatch(uint32_t ordinal, iree_hal_buffer_ref_list_t bindings,
+                                 iree_host_size_t constantCount) const;
+
+  // true if the binding with this id can be attached at this buffer offset
+  bool isZeroCopyBinding(uint32_t ordinal, size_t bindingId,
+                         iree_device_size_t effectiveOffset) const;
 
   // returns true if this executable requires hardware i.e. has XRAM footprint
   bool hasHardware() const { return torq_ != nullptr; }
 
-  // execute the dispatch using the input/output bindings in the specified state
-  iree_status_t executeDispatch(iree_hal_executable_dispatch_state_v0_t* state);
+  // execute a dispatch of an entry point using the input/output bindings in the specified state
+  iree_status_t executeDispatch(uint32_t ordinal, iree_hal_executable_dispatch_state_v0_t* state);
 
   ~TorqExecutable();
 
@@ -50,13 +124,13 @@ private:
   // shared-address-space path.
   TorqHw* torq_{nullptr};
   std::unique_ptr<TorqHw> torqOwned_;
-  std::unique_ptr<TestVectorWriter> testVectorWriter_{nullptr};
+  // test vector writer of the selected entry point (owned by it)
+  TestVectorWriter* testVectorWriter_{nullptr};
   iree_hal_torq_native_executable_t* nativeExecutable_;   
   bool pendingHostCopies_{false}; // true if there are host copies pending and therefore bindings are not up to date yet
   bool attachesBindings_{false}; // true when the bindings reach XRAM through TORQ_IOCTL_ATTACH_BINDING instead of a copy
   int actionIndex_;
   int nextJobId_{0};
-  void *hostCodeLibHandle_{nullptr};
   int nextInvocationId_{0};
   // false for executables that only move data through XRAM and host programs;
   // those never need the NPU network started for a dispatch
@@ -76,10 +150,6 @@ private:
   // (unmapped at destruction).
   std::vector<std::pair<uint32_t, TorqDeviceBuffer>> mappedBuffers_;
 
-  // Host entry points already resolved out of hostCodeLibHandle_, by name.
-  // Only touched from executeDispatch(), which holds mutex_.
-  std::unordered_map<std::string, void*> hostFunctions_;
-
   // Per-argument staging for host program arguments copied out of XRAM, reused
   // across dispatches. The buffers only grow, so a call that fills less than
   // the whole buffer must clear what it leaves behind. Safe because
@@ -98,29 +168,20 @@ private:
   // --torq_rebase=<bytes> every address is uniformly translated by a
   // page-aligned delta.
   //
-  // Per section index, the relocation records touching it. The pointers
-  // address the executable's flatbuffer directly (flatcc table access is a
-  // scalar read at a vtable offset); the program buffer is owned by the
-  // native executable, which owns this object.
-  std::vector<std::vector<ns(Relocation_table_t)>> relocationsBySection_;
+  // Per section index, the relocation records touching it and the entry
+  // point each belongs to. The pointers address the executable's flatbuffer
+  // directly (flatcc table access is a scalar read at a vtable offset); the
+  // program buffer is owned by the native executable, which owns this object.
+  std::vector<std::vector<std::pair<ns(Relocation_table_t), size_t>>> relocationsBySection_;
   bool requiresRelocation_{false};
   uint32_t rebaseDelta_{0};
 
-  // a chainable NSS program boundary: clearing the terminator's last_cmd bit
-  // lets the engine follow the chain-link word into the next program, and
-  // the Wait/Start action pair becomes a no-op
-  struct ChainBoundary {
-    uint32_t waitActionIndex;
-    uint32_t terminatorSection;
-    uint32_t terminatorOffset;
-  };
-  std::vector<ChainBoundary> chainBoundaries_;
   // chaining runs only on the replay path: the legacy walk drives every
   // program boundary from the host and would deadlock on a chained image
   // (the engine interrupts once at the end of the chain, not per program)
   bool chainingActive_{false};
 
-  // parse and index the relocation table; rejects malformed version-3 executables
+  // parse and index the relocation tables; rejects malformed executables
   iree_status_t parseRelocations();
 
   // apply a segment's relocations to a private copy of its data
@@ -129,27 +190,16 @@ private:
   // uniform translation applied at every flatbuffer XRAM address read
   uint32_t rebaseXram(uint32_t address) const { return address + rebaseDelta_; }
 
-  // Record/replay: the action list is walked once and
-  // pre-resolved into replay entries; a dispatch then replays the flat list
-  // instead of re-reading the flatbuffer. Per-inference variance enters only
-  // through binding contents and push constants (read from the dispatch state
-  // at replay time). Version 3 executables always replay; version 2 keeps the
-  // legacy walk, as do the debug modes (test vectors, step-by-step,
-  // clear-memory).
-  struct ReplayEntry {
-    enum class Kind { NssStart, NssWait, HostCopy, HostStart, HostWait, Noop };
-    Kind kind;
-    int actionIndex{0};  // flatbuffer action index, for eventLog/dump parity
-    ns(HostAction_table_t) action{nullptr};  // kept for params access
+  // entry point of the current dispatch; the previous dispatch's is kept to
+  // drop cached input copies when a different entry point runs
+  size_t currentEntryPoint_{0};
+  size_t previousEntryPoint_{0};
+  EntryPoint& entry() { return entryPoints_[currentEntryPoint_]; }
 
-    // NssStart
-    uint32_t lramEntry{0};
+  std::vector<EntryPoint> entryPoints_;
 
-    // HostStart (symbol resolved at record time; args rebased)
-    void* hostFn{nullptr};
-  };
-  std::vector<ReplayEntry> replayList_;
-  bool replayListBuilt_{false};
+  // builds entryPoints_ from the entry point table or the legacy fields
+  iree_status_t parseEntryPoints();
 
   iree_status_t buildReplayList();
   bool replayUsable() const;
@@ -219,6 +269,11 @@ private:
   iree_status_t executeActions(TorqDispatchEventLog* eventLog, const iree_hal_executable_dispatch_state_v0_t* state);
 
   iree_status_t setupDumpDirectories();
+
+  // creates the test vector writer of every entry point, if enabled
+  void createTestVectorWriters();
+
+  iree_status_t resolveHostFunction(const char* functionName, void** hostFunction);
 
   iree_status_t syncBinding(int binding_id, iree_hal_torq_Binding_table_t binding, iree_hal_executable_dispatch_state_v0_t *state, bool from_host);
 

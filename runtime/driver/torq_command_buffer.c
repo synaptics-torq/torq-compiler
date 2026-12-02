@@ -19,7 +19,6 @@
 #include "iree/base/internal/math.h"
 #include "iree/hal/local/executable_library.h"
 #include "iree/hal/local/local_executable.h"
-#include "torq_executable_def_reader.h"
 
 //===----------------------------------------------------------------------===//
 // iree_hal_torq_command_buffer_t
@@ -188,37 +187,16 @@ static void iree_hal_torq_command_buffer_update_processor_id(
 }
 
 static bool iree_hal_torq_command_buffer_is_zero_copy_binding(
-    iree_hal_executable_t* executable, iree_host_size_t binding_id,
+    iree_hal_executable_t* executable, uint32_t ordinal, iree_host_size_t binding_id,
     iree_hal_buffer_t* binding_buffer, iree_device_size_t effective_offset) {
-  const iree_hal_torq_native_executable_t* native_executable =
-      iree_hal_torq_native_executable_cast(executable);
   const torq_hw_device_buffer_t* device_buffer =
       iree_hal_torq_buffer_device_buffer(iree_hal_buffer_allocated_buffer(binding_buffer));
   if (!device_buffer || !torq_hw_device_buffer_is_dmabuf(device_buffer)) {
     return false;
   }
 
-  iree_hal_torq_ExecutableDef_table_t executable_def =
-      iree_hal_torq_ExecutableDef_as_root(native_executable->program);
-  if (!iree_hal_torq_ExecutableDef_bindings_is_present(executable_def)) {
-    return false;
-  }
-
-  iree_hal_torq_Binding_vec_t bindings =
-      iree_hal_torq_ExecutableDef_bindings_get(executable_def);
-  // The executable can omit unused HAL bindings, so IDs are not table indices.
-  for (size_t i = 0; i < iree_hal_torq_Binding_vec_len(bindings); ++i) {
-    iree_hal_torq_Binding_table_t binding =
-        iree_hal_torq_Binding_vec_at(bindings, i);
-    if (iree_hal_torq_Binding_id_get(binding) != binding_id) {
-      continue;
-    }
-    uint32_t xram_addr = iree_hal_torq_Binding_address_get(binding);
-    iree_device_size_t final_offset =
-        effective_offset + iree_hal_torq_Binding_offset_get(binding);
-    return ((xram_addr & 0xFFFu) == 0) && ((final_offset & 0xFFFu) == 0);
-  }
-  return false;
+  return iree_hal_torq_native_executable_is_zero_copy_binding(
+      executable, ordinal, binding_id, effective_offset);
 }
 
 static iree_status_t iree_hal_torq_command_buffer_begin(
@@ -406,6 +384,17 @@ static iree_status_t iree_hal_torq_command_buffer_dispatch(
   iree_status_t status = iree_ok_status();
 
   do {
+
+    // The function value is the ordinal of the entry point.
+    iree_host_size_t entry_point_count =
+        iree_hal_torq_native_executable_cast(executable)->entry_point_count;
+    if (!iree_hal_executable_function_is_index_in_range(function, entry_point_count)) {
+      status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "function %" PRIu64 " out of range [0, %" PRIhsz ")",
+                                function.value, entry_point_count);
+      break;
+    }
+    uint32_t ordinal = (uint32_t)function.value;
     
     // TODO(benvanik): support here; should be easy as we just either pass in the
     // constants or dereference the indirect buffer.
@@ -461,6 +450,13 @@ static iree_status_t iree_hal_torq_command_buffer_dispatch(
     dispatch_state->constant_count = constants.data_length / sizeof(uint32_t);
     dispatch_state->constants = (const uint32_t*)constants.data;
 
+    // Check the bindings against the entry point before mapping any buffer.
+    status = iree_hal_torq_native_executable_validate_dispatch(
+        executable, ordinal, bindings, dispatch_state->constant_count);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+
     // Produce the dense binding list based on the declared bindings used.
     //
     // Note that we are just directly setting the binding data pointers here with
@@ -483,7 +479,7 @@ static iree_status_t iree_hal_torq_command_buffer_dispatch(
         command_buffer->state.dispatch_state.binding_range_storage[i] =
             bindings.values[i].length;
         if (iree_hal_torq_command_buffer_is_zero_copy_binding(
-                executable, i, bindings.values[i].buffer,
+                executable, ordinal, i, bindings.values[i].buffer,
                 command_buffer->state.dispatch_state.binding_offset_storage[i])) {
           command_buffer->state.dispatch_state.binding_flags_storage[i] |=
               IREE_HAL_TORQ_BINDING_FLAG_ZERO_COPY_ELIGIBLE;
@@ -501,7 +497,7 @@ static iree_status_t iree_hal_torq_command_buffer_dispatch(
           buffer_mapping.contents.data_length;
     }
 
-    status = iree_hal_torq_native_executable_run(executable, dispatch_state);
+    status = iree_hal_torq_native_executable_run(executable, ordinal, dispatch_state);
 
   } while (false);
 

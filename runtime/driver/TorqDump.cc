@@ -268,13 +268,9 @@ static iree_status_t dump_to_numpy(
 }
 
 static iree_status_t create_buffers_index(
-    iree_hal_torq_native_executable_t* executable) {
+    const std::string& name, ns(BufferDebugInfo_vec_t) buffers,
+    ns(HostAction_vec_t) actions) {
 
-  auto executable_def = ns(ExecutableDef_as_root(executable->program));
-  auto buffers = ns(ExecutableDef_buffers_debug_info(executable_def));
-  if (!buffers) return iree_ok_status();
-
-  std::string name = ns(ExecutableDef_executable_name(executable_def));
   std::string path = std::string(FLAG_torq_dump_buffers_dir) + "/" + name + "/buffers.csv";
 
   std::ofstream fp(path, std::ios::out);
@@ -283,7 +279,6 @@ static iree_status_t create_buffers_index(
                             "failed to open file %s", path.c_str());
   }
 
-  auto actions = ns(ExecutableDef_actions(executable_def));
   fp << "id;type;shape;strides;address;size;"
         "allocation_action;last_use_action;deallocation_action;"
         "allocation_location;last_use_location;deallocation_location\n";
@@ -339,18 +334,16 @@ void dumpBinding(const std::string& executableName, uint32_t bindingId,
 }
 
 void dumpBuffers(TorqHw* torq, int32_t actionId,
-                 iree_hal_torq_native_executable_t* executable) {
+                 iree_hal_torq_native_executable_t* executable,
+                 const std::string& executable_name,
+                 ns(BufferDebugInfo_vec_t) buffers,
+                 ns(HostAction_vec_t) actions) {
   if (!FLAG_torq_dump_buffers_dir[0]) return;
-
-  auto executable_def  = ns(ExecutableDef_as_root(executable->program));
-  auto executable_name = std::string(ns(ExecutableDef_executable_name(executable_def)));
-  auto buffers         = ns(ExecutableDef_buffers_debug_info(executable_def));
   if (!buffers) return;
 
   const std::string dump_dir = get_buffer_dump_dir(executable_name, actionId);
   if (!io::pathExists(dump_dir)) io::createDirectory(dump_dir);
 
-  auto actions = ns(ExecutableDef_actions(executable_def));
   auto action  = ns(HostAction_vec_at(actions, actionId));
 
   if (ns(HostAction_params_type(action)) == ns(HostActionParams_StartNSSParams)) {
@@ -362,7 +355,7 @@ void dumpBuffers(TorqHw* torq, int32_t actionId,
                ns(StartNSSParams_starts_dma_out(params)));
   }
 
-  if (actionId == 0) create_buffers_index(executable);
+  if (actionId == 0) create_buffers_index(executable_name, buffers, actions);
 
   size_t buffer_count = ns(BufferDebugInfo_vec_len(buffers));
   for (size_t i = 0; i < buffer_count; ++i) {

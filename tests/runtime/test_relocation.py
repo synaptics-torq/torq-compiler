@@ -5,7 +5,7 @@ import pytest
 
 from torq.testing.comparison import compare_test_results
 
-# End-to-end checks of the relocation runtime path (vmfb runtime version 3).
+# End-to-end checks of the relocation runtime path (vmfb runtime version 4).
 #
 # test_relocation: the models are compiled with relocation records and run
 # with every XRAM address uniformly translated by one page (--torq_rebase), so

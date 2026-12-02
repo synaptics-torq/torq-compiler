@@ -38,8 +38,10 @@ enum RelocTarget : uint8 {
 // A single address patch inside a section's data (relocation
 // record). The word at `byte_offset` within the data of section
 // `section_index` must be patched to the final address of `target_index`
-// (a section index or binding vector position) plus `addend`. Only the bits
-// covered by `mask` are replaced.
+// plus `addend`. `target_index` is an index into the image's sections, a
+// position in the bindings or an alloc id from the actions of the entry
+// point the relocation belongs to. Only the bits covered by `mask` are
+// replaced.
 table Relocation {
   section_index: uint32;
   byte_offset: uint32;
@@ -240,26 +242,62 @@ table ChainBoundary {
   terminator_offset: uint32;
 }
 
+// One HAL export of the executable (runtime version 4): what the runtime
+// needs to schedule a dispatch of it. Entry points reference the sections
+// of the image they belong to.
+table EntryPoint {
+  // name of the hal.executable.export in MLIR
+  name: string (required);
+
+  // HAL export ordinal; must equal the position in the entry point table
+  ordinal: uint32;
+
+  // where the entry point expects its bindings to be mapped in XRAM
+  bindings: [Binding] (required);
+
+  // actions to execute on the host, including the scratch allocations
+  actions: [HostAction] (required);
+
+  // debug information about buffers in the entry point (optional)
+  buffers_debug_info: [BufferDebugInfo];
+
+  // host code (an elf file containing the host programs), if any
+  host_code: [uint8];
+
+  // relocation records of the code of this entry point (possibly empty)
+  relocations: [Relocation] (required);
+
+  // NSS program boundaries of this entry point the runtime may chain; the
+  // wait action indices refer to this entry point's actions. Absent means
+  // "no chaining".
+  chain_boundaries: [ChainBoundary];
+}
+
 // A Torq module and runtime configuration description.
 // This information is used to setup the Torq hardware and run the program.
 table ExecutableDef {
   
-  // name of the hal.executable.export in MLIR
+  // name of the executable (runtime version 4) or of its only
+  // hal.executable.export (older versions)
   executable_name: string; 
 
   // segments of the code/data that need to be created into XRAM
   code: [Segment] (required);
 
-  // tracks where the code expects all the bindings to be mapped in XRAM
-  bindings : [Binding] (required);
+  // deprecated: bindings of the only entry point of runtime version 2 and 3
+  // executables; empty in version 4
+  bindings : [Binding];
 
-  // action to execute on the host
-  actions: [HostAction] (required);
+  // deprecated: actions of the only entry point of runtime version 2 and 3
+  // executables; empty in version 4
+  actions: [HostAction];
 
-  // debug information about buffers in the program (optional)
+  // deprecated: buffer debug information of the only entry point of runtime
+  // version 2 and 3 executables; empty in version 4
   buffers_debug_info: [BufferDebugInfo];
 
-  // host code (an elf file containing the host programs)
+  // deprecated: host code of the only entry point of runtime version 2 and 3
+  // executables; empty in version 4
   host_code : [uint8];
 
   // version of runtime behaviour required by this model
@@ -271,19 +309,24 @@ table ExecutableDef {
   // LRAM size of the target hardware in bytes (0 in executables compiled before this field)
   lram_size: uint32 = 0;
 
-  // relocation table: every word inside section data that carries
-  // an absolute address and must be patched at load/record time. Always
-  // present (possibly empty) in runtime_version 3 files; absent in older
-  // files. Words not covered by a relocation keep their baked value. Words
-  // covered by a relocation are poisoned in
-  // the serialized data (0xDEAD0000|offset; 0xDEAD00|offset in 24-bit LRAM
+  // deprecated: relocation table of the only entry point of runtime version
+  // 3 executables; empty in version 4, where each entry point carries its
+  // own. Every word inside section data that carries an absolute address
+  // must be patched at load time. Words not covered by a relocation keep
+  // their baked value. Words covered by a relocation are poisoned in the
+  // serialized data (0xDEAD0000|offset; 0xDEAD00|offset in 24-bit LRAM
   // fields) so a missing patch faults loudly.
   relocations: [Relocation];
 
-  // NSS program boundaries the runtime may chain (only present when the
-  // relocation format is enabled). Absent means "no chaining" and is fully
-  // backward compatible.
+  // deprecated: NSS program boundaries of the only entry point of runtime
+  // version 3 executables that the runtime may chain; empty in version 4,
+  // where each entry point carries its own. Absent means "no chaining".
   chain_boundaries: [ChainBoundary];
+
+  // entry point table of runtime version 4 executables, in export ordinal
+  // order; absent in older versions, whose only entry point is described by
+  // the deprecated fields above
+  entry_points: [EntryPoint];
 
 }
 

@@ -106,6 +106,7 @@ iree_status_t iree_hal_torq_native_executable_create(
   }  
 
   if (iree_status_is_ok(status)) {
+    executable->entry_point_count = torq_executable->entryPointCount();
     *out_executable = (iree_hal_executable_t*)executable;
   } else {
     iree_hal_executable_destroy((iree_hal_executable_t*)executable);
@@ -134,7 +135,7 @@ static void iree_hal_torq_native_executable_destroy(
   IREE_TRACE_ZONE_END(z0);
 }
 
-static void printDispatchInvocationInfo(iree_hal_torq_native_executable_t* executable, iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
+static void printDispatchInvocationInfo(iree_hal_torq_native_executable_t* executable, uint32_t ordinal, iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
 
   iree_hal_torq_ExecutableDef_table_t executable_def =
     iree_hal_torq_ExecutableDef_as_root(executable->program);
@@ -142,7 +143,8 @@ static void printDispatchInvocationInfo(iree_hal_torq_native_executable_t* execu
   std::string executable_name = iree_hal_torq_ExecutableDef_executable_name_get(executable_def);
   
   LOGD << "Dispatch State:";
-  LOGD << "  executable=" << executable;
+  LOGD << "  executable=" << executable_name;
+  LOGD << "  entry point=" << ordinal;
   LOGD << "  workgroup_count x=" << dispatch_state->workgroup_count_x << " y=" << dispatch_state->workgroup_count_y << " z=" << dispatch_state->workgroup_count_z;  
   LOGD << "  binding count=" << std::to_string(dispatch_state->binding_count);
   LOGD << "  constants count=" << dispatch_state->constant_count;
@@ -181,42 +183,47 @@ iree_status_t iree_hal_torq_native_executable_infer_format(
   return iree_ok_status();
 }
 
-iree_status_t iree_hal_torq_native_executable_run(iree_hal_executable_t* base_value, iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
+static synaptics::TorqExecutable* get_torq_executable(iree_hal_executable_t* base_value) {
+  return static_cast<synaptics::TorqExecutable*>(
+      iree_hal_torq_native_executable_cast(base_value)->torq_executable);
+}
+
+iree_status_t iree_hal_torq_native_executable_validate_dispatch(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_hal_buffer_ref_list_t bindings, iree_host_size_t constant_count) {
+  return get_torq_executable(base_value)->validateDispatch(ordinal, bindings, constant_count);
+}
+
+bool iree_hal_torq_native_executable_is_zero_copy_binding(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_host_size_t binding_id, iree_device_size_t effective_offset) {
+  return get_torq_executable(base_value)->isZeroCopyBinding(ordinal, binding_id, effective_offset);
+}
+
+iree_status_t iree_hal_torq_native_executable_run(iree_hal_executable_t* base_value, uint32_t ordinal, iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
 
     iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
 
     if (TorqLogger::enabled(TORQ_LOG_DEBUG)) {
-      printDispatchInvocationInfo(executable, dispatch_state);
+      printDispatchInvocationInfo(executable, ordinal, dispatch_state);
     }
     
-    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
-
-    return torq_executable->executeDispatch(dispatch_state);
+    return get_torq_executable(base_value)->executeDispatch(ordinal, dispatch_state);
     
 }
 
 namespace {
 
 // 3.12: executable functions are looked up by name at runtime (function IDs).
-// Each torq executable holds exactly one function (ordinal 0).
+// The function value is the ordinal of the entry point with that name.
 static iree_status_t iree_hal_torq_native_executable_lookup_function_by_name(
     iree_hal_executable_t* base_executable, iree_string_view_t function_name,
     iree_hal_executable_function_t* out_function) {
-  iree_hal_torq_native_executable_t* executable =
-      iree_hal_torq_native_executable_cast(base_executable);
-  iree_hal_torq_ExecutableDef_table_t executable_def =
-      iree_hal_torq_ExecutableDef_as_root(executable->program);
-  std::string export_name =
-      iree_hal_torq_ExecutableDef_executable_name_get(executable_def);
-  if (iree_string_view_equal(
-          function_name, iree_make_cstring_view(export_name.c_str()))) {
-    *out_function = iree_hal_executable_function_from_index(0);
-    return iree_ok_status();
-  }
-  return iree_make_status(IREE_STATUS_NOT_FOUND,
-                          "no function '%.*s' in torq executable '%s'",
-                          (int)function_name.size, function_name.data,
-                          export_name.c_str());
+  uint32_t ordinal = 0;
+  IREE_RETURN_IF_ERROR(
+      get_torq_executable(base_executable)->lookupEntryPoint(function_name, &ordinal));
+  *out_function = iree_hal_executable_function_from_index(ordinal);
+  return iree_ok_status();
 }
 
 const iree_hal_executable_vtable_t iree_hal_torq_native_executable_vtable = {
