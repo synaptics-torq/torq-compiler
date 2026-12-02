@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "TorqUtils.h"
+#include "TorqCssFaults.h"
 #include "TorqHw.h"
 #ifdef ENABLE_SIMULATOR
 #include "TorqSimulator.h"
@@ -37,6 +38,33 @@
 using namespace std;
 
 namespace synaptics {
+
+namespace {
+
+void logCssFault(uint32_t mcode, uint32_t mtval) {
+    switch (mcode) {
+    case TORQ_CSS_FAULT_CDMA_ERR:
+        LOGE << "CSS fault: CDMA transfer error (status=0x" << std::hex << mtval << std::dec << ")";
+        break;
+    case TORQ_CSS_FAULT_CDMA_ADDR:
+        LOGE << "CSS fault: invalid CDMA address (addr=0x" << std::hex << mtval << std::dec << ")";
+        break;
+    case TORQ_CSS_FAULT_STACK_OVERFLOW:
+        LOGE << "CSS fault: stack overflow detected (canary=0x" << std::hex << mtval << std::dec << ")";
+        break;
+    default:
+        if (mcode >> 31) {
+            LOGE << "CSS fault: RISC-V interrupt (cause=" << (mcode & 0x7fffffffU)
+                 << ", mcause=0x" << std::hex << mcode << ", mtval=0x" << mtval << std::dec << ")";
+        } else {
+            LOGE << "CSS fault: RISC-V exception (cause=" << mcode
+                 << ", mcause=0x" << std::hex << mcode << ", mtval=0x" << mtval << std::dec << ")";
+        }
+        break;
+    }
+}
+
+} // namespace
 
 TorqHw::TorqHw(Type type) : _type(type) {}
 
@@ -169,9 +197,10 @@ bool TorqHw::start(uint32_t lramAddr) {
 
     _start_timer.start();
 
+    writeReg32(RA_(CSS,MBX_IRQ_2), 0);  // clear any stale CSS fault interrupt
     writeReg32(RA_(NSS,CFG), RF_LSH(NSS,CFG_LINK_EN, 1) | RF_BMSK_LSH(NSS,CFG_DESC, lramAddr));  // set NSS CFG descriptor address
     writeReg32(RA_(NSS,CTRL), RF_LSH(NSS,CTRL_IEN_NSS, 1));  // enable NSS interrupt (source)
-    writeReg32(RA_(CSS,IEN_HST), RF_LSH(CSS,IEN_HST_NSS, 1));  // enable NSS interrupt (for host)
+    writeReg32(RA_(CSS,IEN_HST), RF_LSH(CSS,IEN_HST_NSS, 1) | RF_LSH(CSS,IEN_HST_MBX2, 1));  // enable NSS and CSS fault interrupts (for host)
     // Ensure previous memory operations are visible to the device before starting the device
     std::atomic_thread_fence(std::memory_order_seq_cst);
     writeReg32(RA_(NSS,START), RF_LSH(NSS,START_NSS, 1));  // kick off NSS CFG agent
@@ -259,6 +288,27 @@ void TorqHw::stopCssDebugBufferPolling() {
 }
 
 
+bool TorqHw::checkCssFault() {
+    uint32_t cssFaultIrq = 0;
+    if (!readReg32(RA_(CSS,MBX_IRQ_2), cssFaultIrq) || !(cssFaultIrq & 1)) {
+        return false;
+    }
+
+    uint32_t mbx0 = 0;
+    uint32_t mbx1 = 0;
+    bool readOk = readReg32(RA_(CSS,MBX_DAT_0), mbx0) && readReg32(RA_(CSS,MBX_DAT_1), mbx1);
+    if (!writeReg32(RA_(CSS,MBX_IRQ_2), 0)) {
+        LOGE << "Cannot clear CSS fault interrupt";
+    }
+    if (readOk) {
+        logCssFault(mbx0, mbx1);
+    } else {
+        LOGE << "CSS fault interrupt set, but cannot read CSS mailbox registers";
+    }
+    printNssRegs();
+    return true;
+}
+
 bool TorqHw::wait(bool nssCfg, bool slice1Cfg, bool slice2Cfg, bool dmaInCfg, bool dmaOutCfg) {    
 
     _wait_timer.start();
@@ -291,14 +341,6 @@ bool TorqHw::wait(bool nssCfg, bool slice1Cfg, bool slice2Cfg, bool dmaInCfg, bo
             break;
         }
 
-        auto wait_duration = getTimeSinceWait();
-        if (wait_duration > timeout) {
-            LOGE << wait_duration << "(us) Timeout waiting for interrupt";
-            printNssRegs();
-            result = false;
-            break;
-        }
-
         // poll status
         bool status = true;
 
@@ -325,6 +367,19 @@ bool TorqHw::wait(bool nssCfg, bool slice1Cfg, bool slice2Cfg, bool dmaInCfg, bo
         if (status) {
             LOGD << "TorqHw::wait OK, NSS_STATUS: 0x" << std::hex << reg << std::dec;
             printNssRegs();
+            break;
+        }
+
+        if (checkCssFault()) {
+            result = false;
+            break;
+        }
+
+        auto wait_duration = getTimeSinceWait();
+        if (wait_duration > timeout) {
+            LOGE << wait_duration << "(us) Timeout waiting for interrupt";
+            printNssRegs();
+            result = false;
             break;
         }
 

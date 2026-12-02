@@ -11,6 +11,12 @@
 #define NPU_RESET_INTERVAL 10
 #define TORQ_IRQ_TIMEOUT_MS 5000
 
+/* Special CSS mailbox 0 status/fault codes (keep in sync with runtime/torq_hw/inc/TorqCssFaults.h) */
+#define TORQ_CSS_FAULT_CDMA_ERR       0xFFFFFFFCU
+#define TORQ_CSS_FAULT_CDMA_ADDR      0xFFFFFFFDU
+#define TORQ_CSS_FAULT_STACK_OVERFLOW 0xFFFFFFFEU
+#define TORQ_CSS_STATUS_OK            0xFFFFFFFFU
+
 /* CSS debug ring buffer layout in DTCM */
 #define CSS_DEBUG_BUFFER_SIZE       16
 #define CSS_DEBUG_BUFFER_DATA_SIZE  (CSS_DEBUG_BUFFER_SIZE - 8)
@@ -95,17 +101,37 @@ static irqreturn_t torq_synpu_irq_handler(int irq, void *ptr)
 {
     struct torq_module *torq_dev = (struct torq_module *)ptr;
     uint32_t status;
+    uint32_t css_fault_irq;
+    bool nss_done;
+    bool css_fault;
 
     status = readl(torq_dev->reg_map + RA_(NSS,STATUS));
+    css_fault_irq = readl(torq_dev->reg_map + RA_(CSS,MBX_IRQ_2));
+    nss_done = !!(status & (1 << REG_FIELD_POS__SYNPU_NSS_REGS_STATUS_NSS));
+    css_fault = !!(css_fault_irq & 1);
 
-    torq_dev->interrupt_status = status;
+    KLOGD("SYNPU IRQ: status=0x%x css_fault_irq=0x%x", status, css_fault_irq);
 
-    KLOGD("SYNPU IRQ: status=0x%x", status);
+    if (css_fault) {
+        writel(0, torq_dev->reg_map + RA_(CSS,MBX_IRQ_2));
+    }
 
-    writel(1, torq_dev->reg_map + RA_(NSS,STATUS));
+    if (nss_done) {
+        writel(1, torq_dev->reg_map + RA_(NSS,STATUS));
+    }
+
+    if (!nss_done && !css_fault)
+        return IRQ_NONE;
+
+    /* Latch css_fault before releasing job_running so another CPU sees css_fault if it observes job_running == 0 */
+    if (css_fault) {
+        WRITE_ONCE(torq_dev->css_fault, true);
+    }
 
     if (!atomic_xchg(&torq_dev->job_running, 0))
         return IRQ_HANDLED;
+
+    torq_dev->interrupt_status = status;
 
     torq_devfreq_job_complete(torq_dev);
     complete(&torq_dev->job_completion);
@@ -146,6 +172,54 @@ static const char *torq_riscv_mcause_reason(uint32_t cause)
         return "store/AMO page fault";
     default:
         return "unknown or implementation-defined cause";
+    }
+}
+
+static void torq_dump_css_mailbox_status(struct torq_module *torq_dev)
+{
+    uint32_t mbx_dat0;
+    uint32_t mbx_dat1;
+    uint32_t mbx_irq0;
+    uint32_t mbx_irq1;
+    uint32_t mbx_irq2;
+    uint32_t mbx_irq3;
+    bool css_fault;
+
+    css_fault = READ_ONCE(torq_dev->css_fault);
+    mbx_dat0 = readl(torq_dev->reg_map + RA_(CSS, MBX_DAT_0));
+    mbx_dat1 = readl(torq_dev->reg_map + RA_(CSS, MBX_DAT_1));
+    mbx_irq0 = readl(torq_dev->reg_map + RA_(CSS, MBX_IRQ_0)) & 1;
+    mbx_irq1 = readl(torq_dev->reg_map + RA_(CSS, MBX_IRQ_1)) & 1;
+    mbx_irq2 = readl(torq_dev->reg_map + RA_(CSS, MBX_IRQ_2)) & 1;
+    mbx_irq3 = readl(torq_dev->reg_map + RA_(CSS, MBX_IRQ_3)) & 1;
+
+    KLOGE("CSS mailboxes: DAT0=0x%08x DAT1=0x%08x, IRQ=(%u,%u,%u,%u), latched_css_fault=%u",
+          mbx_dat0, mbx_dat1, mbx_irq0, mbx_irq1, mbx_irq2, mbx_irq3,
+          css_fault ? 1 : 0);
+
+    switch (mbx_dat0) {
+    case TORQ_CSS_FAULT_CDMA_ERR:
+        KLOGE("CSS fault: CDMA transfer error (status=0x%08x)", mbx_dat1);
+        break;
+    case TORQ_CSS_FAULT_CDMA_ADDR:
+        KLOGE("CSS fault: invalid CDMA address (addr=0x%08x)", mbx_dat1);
+        break;
+    case TORQ_CSS_FAULT_STACK_OVERFLOW:
+        KLOGE("CSS fault: stack overflow detected (canary=0x%08x)", mbx_dat1);
+        break;
+    case TORQ_CSS_STATUS_OK:
+        break;
+    default:
+        if (css_fault || mbx_irq2) {
+            if (mbx_dat0 >> 31) {
+                KLOGE("CSS fault: RISC-V interrupt (cause=%u, mcause=0x%08x, mtval=0x%08x)",
+                      mbx_dat0 & 0x7fffffff, mbx_dat0, mbx_dat1);
+            } else {
+                KLOGE("CSS fault: RISC-V exception: %s (cause=%u, mcause=0x%08x, mtval=0x%08x)",
+                      torq_riscv_mcause_reason(mbx_dat0), mbx_dat0, mbx_dat0, mbx_dat1);
+            }
+        }
+        break;
     }
 }
 
@@ -197,6 +271,8 @@ static void torq_dump_register_status(struct torq_module *torq_dev)
               cpu_csr[3] & 0x7fffffff, cpu_csr[3] >> 31,
               cpu_csr[1], cpu_csr[2]);
     }
+
+    torq_dump_css_mailbox_status(torq_dev);
 }
 
 static void torq_quiesce_hardware(struct torq_module *torq_dev)
@@ -210,7 +286,11 @@ static void torq_quiesce_hardware(struct torq_module *torq_dev)
     udelay(NPU_RESET_INTERVAL);
     reset_control_deassert(torq_dev->core_rst);
 
-    /* 3. Reconcile devfreq and tracking state if aborted mid-flight */
+    /* 3. Wait for any active IRQ handler to finish before clearing latched fault state */
+    synchronize_irq(torq_dev->job_irq);
+
+    /* 4. Reconcile devfreq and tracking state if aborted mid-flight */
+    WRITE_ONCE(torq_dev->css_fault, false);
     if (atomic_xchg(&torq_dev->job_running, 0)) {
         torq_devfreq_job_complete(torq_dev);
         complete_all(&torq_dev->job_completion);
@@ -637,22 +717,34 @@ static int torq_run_network(struct torq_file_inst *inst, struct torq_run_network
         return -ENODEV;
     }
 
-    if (atomic_read(&torq_dev->job_running)) {
+    if (atomic_read_acquire(&torq_dev->job_running)) {
         KLOGE("Network %d: job already in flight", req->network_id);
         return -EBUSY;
     }
 
+    if (READ_ONCE(torq_dev->css_fault)) {
+        KLOGE("Network %d: resetting hardware after unhandled CSS fault", req->network_id);
+        torq_dump_register_status(torq_dev);
+        torq_quiesce_hardware(torq_dev);
+    }
+
     KLOGD("Running job on network %d with code entry 0x%x", req->network_id, req->code_entry);
+
+    /* Clear any stale CSS fault mailbox interrupt before arming job_running */
+    writel(0, torq_dev->reg_map + RA_(CSS, MBX_IRQ_2));
+    wmb();
 
     reinit_completion(&torq_dev->job_completion);
     torq_dev->interrupt_status = 0;
     atomic_set(&torq_dev->job_running, 1);
+
     writel(RF_LSH(NSS, CFG_LINK_EN, 1) | RF_BMSK_LSH(NSS, CFG_DESC, req->code_entry),
            torq_dev->reg_map + RA_(NSS,CFG));
 
     writel(RF_LSH(NSS, CTRL_IEN_NSS, 1), torq_dev->reg_map + RA_(NSS,CTRL));
 
-    writel(RF_LSH(CSS, IEN_HST_NSS, 1), torq_dev->reg_map + RA_(CSS,IEN_HST));
+    writel(RF_LSH(CSS, IEN_HST_NSS, 1) | RF_LSH(CSS, IEN_HST_MBX2, 1),
+           torq_dev->reg_map + RA_(CSS,IEN_HST));
 
     wmb();
 
@@ -707,6 +799,13 @@ static int torq_wait_network(struct torq_file_inst *inst, struct torq_wait_netwo
         return -ETIMEDOUT;
     }
 
+    if (READ_ONCE(torq_dev->css_fault)) {
+        KLOGE("CSS fault on network %d", req->network_id);
+        torq_dump_register_status(torq_dev);
+        torq_quiesce_hardware(torq_dev);
+        return -EIO;
+    }
+
     /* Read the final status from interrupt handler */
     reg_val = torq_dev->interrupt_status;
     /* Check if the specific wait bits are satisfied */
@@ -731,6 +830,7 @@ static int torq_wait_network(struct torq_file_inst *inst, struct torq_wait_netwo
     if (!job_complete) {
         KLOGE("Interrupt triggered, but all expected bits not set..network: %d, status: 0x%x, wait_bits: 0x%x", 
               req->network_id, reg_val, req->wait_bits);
+        torq_dump_register_status(torq_dev);
         torq_quiesce_hardware(torq_dev);
         return -EIO;
     }

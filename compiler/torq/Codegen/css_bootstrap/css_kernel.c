@@ -1,3 +1,4 @@
+#include "TorqCssFaults.h"
 #include "css_sw/common/css_sw_reg_inc.h"
 #include "iree/hal/local/executable_library.h"
 #include "torq_regs_host_view.h"
@@ -175,9 +176,28 @@ static inline void writeMailbox(int id, uint32_t value) { writeCssReg(mailboxAdd
 
 static inline void raiseIrq1() { writeCssReg(REG_ADDR__TORQ_CSS_REGS_MBX_IRQ_1, 1); }
 
+static inline void raiseIrq2() { writeCssReg(REG_ADDR__TORQ_CSS_REGS_MBX_IRQ_2, 1); }
+
 static inline void writeReg(uint32_t addr, uint32_t value) { *(volatile uint32_t *)addr = value; }
 
 static inline uint32_t readReg(uint32_t addr) { return *(volatile uint32_t *)addr; }
+
+// Report a CSS fault to the host and halt without raising IRQ1. Hardware NSS treats IRQ1 as
+// normal completion without checking mailbox 0, whereas IRQ2 wakes the host driver immediately
+// via IEN_HST_MBX2 so the job fails without waiting for a timeout. The simulator inspects
+// mailbox 0 and mailbox 1 after halt().
+static __attribute__((noinline, noreturn)) void cssFault(uint32_t code, uint32_t detail) {
+    writeMailbox(0, code);
+    writeMailbox(1, detail);
+    // Order mailbox data writes before asserting the host fault interrupt.
+    asm volatile("fence iorw, iorw" ::: "memory");
+    raiseIrq2();
+    // Reset mtvec only right before halt so a nested trap earlier cannot jump to _start (0x0).
+    asm volatile("csrw mtvec, %0" ::"r"(0));
+    halt();
+    while (1) {
+    }
+}
 
 // The CDMA addresses the memories with the host view of the address map. Translate an address
 // that the CSS program uses (DTCM for its stack, LRAM for its arguments, ITCM for its constants)
@@ -197,22 +217,21 @@ static uint32_t cssAddrToCdmaAddr(uint32_t cssAddr, uint32_t size, int allowItcm
     }
 
     print("Invalid address for a CDMA copy\n");
-    writeMailbox(0, 0xFFFFFFFD); // special value to indicate an invalid CDMA address
-    writeMailbox(1, cssAddr);
-    // Do not raise IRQ1 on fault: hardware NSS treats IRQ1 as normal completion without checking
-    // mailbox 0, while the simulator inspects mailbox 0 after halt().
-    halt();
-    return 0;
+    cssFault(TORQ_CSS_FAULT_CDMA_ADDR, cssAddr);
 }
 
 // Start a CDMA transfer of `size` bytes. The register values are the same as the ones NSS uses
-// for its own CDMA transfers (see _css_dma_start in torq-hw/ct/torq_api.c). CSS owns CDMA channel
-// 0 exclusively while running: NSS never issues a CDMA transfer between css_start and css_wait.
+// for its own CDMA transfers (see _css_dma_start in torq-hw/ct/torq_api.c), with INTREN_ERR
+// also enabled so an error wakes WFI. CSS owns CDMA channel 0 exclusively while running: NSS
+// never issues a CDMA transfer between css_start and css_wait.
 static void cdmaStart(uint32_t src, uint32_t dst, uint32_t size) {
     // Order prior memory writes to DTCM/LRAM before the CDMA MMIO register writes.
     asm volatile("fence iorw, iorw" ::: "memory");
     writeReg(RA_(CDMA, NSEC_CTRL), RF_LSH(CDMA, NSEC_CTRL_INTREN_ANYCHINTR, 1));
-    writeReg(RA_(CDMA, DMACH0_CH_INTREN), RF_LSH(CDMA, DMACH0_CH_INTREN_INTREN_DONE, 1));
+    writeReg(
+        RA_(CDMA, DMACH0_CH_INTREN),
+        RF_LSH(CDMA, DMACH0_CH_INTREN_INTREN_DONE, 1) | RF_LSH(CDMA, DMACH0_CH_INTREN_INTREN_ERR, 1)
+    );
     writeReg(
         RA_(CDMA, DMACH0_CH_CTRL), RF_LSH(CDMA, DMACH0_CH_CTRL_TRANSIZE, 0) |
                                        RF_LSH(CDMA, DMACH0_CH_CTRL_XTYPE, 1) |
@@ -241,22 +260,27 @@ static void cdmaStart(uint32_t src, uint32_t dst, uint32_t size) {
     writeReg(RA_(CDMA, DMACH0_CH_CMD), RF_LSH(CDMA, DMACH0_CH_CMD_ENABLECMD, 1));
 }
 
-// Wait for the end of the CDMA transfer, then clear its done status. Halt on a CDMA error so a
-// fault never loops forever or raises IRQ1.
-// TODO: sleep until the CDMA interrupt, do not poll
+// Wait for the end of the CDMA transfer, then clear its done status. Sleep with WFI while the
+// transfer is in flight and IEN_CSS_CDMA is enabled (DMACH0_CH_STATUS stays level-asserted until
+// cleared so there is no lost-wakeup race); fall back to status reads if IEN_CSS_CDMA is 0.
+// Checking status first skips WFI when the transfer is already done, including on the C-model
+// where the first status read runs the transfer synchronously and Mpact treats WFI as exit.
 static void cdmaWait() {
-    uint32_t status;
-    do {
+    uint32_t status = readReg(RA_(CDMA, DMACH0_CH_STATUS));
+    while (!RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_DONE, status) &&
+           !RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, status)) {
+#ifdef CSS_HW_CORALNPU
+        if (RF_FMSK_RSH(CSS, IEN_CSS_CDMA, readCssReg(REG_ADDR__TORQ_CSS_REGS_IEN_CSS))) {
+            asm volatile("wfi" ::: "memory");
+        }
+#endif
         status = readReg(RA_(CDMA, DMACH0_CH_STATUS));
-    } while (!RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_DONE, status) &&
-             !RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, status));
+    }
 
     if (RF_FMSK_RSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, status)) {
         writeReg(RA_(CDMA, DMACH0_CH_STATUS), RF_LSH(CDMA, DMACH0_CH_STATUS_STAT_ERR, 1));
         print("CDMA transfer error\n");
-        writeMailbox(0, 0xFFFFFFFC); // special value to indicate a CDMA error
-        writeMailbox(1, status);
-        halt();
+        cssFault(TORQ_CSS_FAULT_CDMA_ERR, status);
     }
 
     writeReg(RA_(CDMA, DMACH0_CH_STATUS), RF_LSH(CDMA, DMACH0_CH_STATUS_STAT_DONE, 1));
@@ -310,20 +334,11 @@ void trap_handler(void) {
     unsigned int mcause;
     asm volatile("csrr %0, mcause" : "=r"(mcause));
 
-    unsigned int exception_code = mcause & 0xFFF;
-
     unsigned int mtval;
     asm volatile("csrr %0, mtval" : "=r"(mtval));
 
     print("Writing failure to mailbox...\n");
-    writeMailbox(0, mcause);
-    writeMailbox(1, mtval);
-
-    // reset the trap handler
-    asm volatile("csrw mtvec, %0" ::"r"(0));
-
-    // halt cpu without raising IRQ1 so hardware NSS does not treat a trap as normal completion
-    halt();
+    cssFault(mcause, mtval);
 }
 
 static inline void setup_trap_handler() {
@@ -400,14 +415,13 @@ void css_sw_main(void *cpu) {
 
     if (__stack_start != 0xDEADBEEF) {
         print("Stack overflow detected!\n");
-        writeMailbox(0, 0xFFFFFFFE); // special value to indicate stack overflow
+        cssFault(TORQ_CSS_FAULT_STACK_OVERFLOW, __stack_start);
     }
-    else {
-        print("main executed successfully\n");
 
-        print("Writing success to mailbox...\n");
-        writeMailbox(0, 0xFFFFFFFF);
-    }
+    print("main executed successfully\n");
+
+    print("Writing success to mailbox...\n");
+    writeMailbox(0, TORQ_CSS_STATUS_OK);
 
     print("Raising interrupt...\n");
     raiseIrq1();

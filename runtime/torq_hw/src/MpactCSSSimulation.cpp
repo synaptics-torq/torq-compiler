@@ -1,4 +1,5 @@
 #include "MpactCSSSimulation.h"
+#include "TorqCssFaults.h"
 #include <coralnpu_simulator.h>
 
 #define TORQ_BEH_CSS_SW
@@ -93,13 +94,13 @@ static void dump_riscv_fault(uint32_t mcode, uint32_t mtval) {
     case 0xb:
         fprintf(stderr, "Environment call from M-mode.\n");
         break;
-    case 0xFFFFFFFC:
+    case TORQ_CSS_FAULT_CDMA_ERR:
         fprintf(stderr, "CDMA transfer error, status: 0x%08x\n", mtval);
         break;
-    case 0xFFFFFFFD:
+    case TORQ_CSS_FAULT_CDMA_ADDR:
         fprintf(stderr, "Invalid CDMA address: 0x%08x\n", mtval);
         break;
-    case 0xFFFFFFFE:
+    case TORQ_CSS_FAULT_STACK_OVERFLOW:
         fprintf(stderr, "CSS stack overflow detected.\n");
         break;
     default:
@@ -113,7 +114,7 @@ static void process_status_code(void *cpu, CoralNPUSimulator *coral_sim, bool re
 
     uint32_t mcode = css_sw__reg_read(cpu, RA_(CSS, MBX_DAT_0));
 
-    if (mcode != 0xFFFFFFFF) {
+    if (mcode != TORQ_CSS_STATUS_OK) {
         uint32_t mtval = css_sw__reg_read(cpu, RA_(CSS, MBX_DAT_1));
 
         dump_riscv_fault(mcode, mtval);

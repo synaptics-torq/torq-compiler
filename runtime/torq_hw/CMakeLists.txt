@@ -109,6 +109,7 @@ iree_cc_library(
   NAME
     TorqHw
   HDRS
+    inc/TorqCssFaults.h
     inc/TorqHw.h
     inc/TorqDeviceBufferAPI.h
     inc/TorqUtils.h

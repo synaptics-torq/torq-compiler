@@ -169,6 +169,8 @@ class TorqHw {
     virtual bool writeLram32(uint32_t addr, uint32_t data) = 0;
     /// read data from XRAM
     virtual bool readLram32(uint32_t addr, uint32_t &data) const = 0;
+    /// check and clear CSS fault mailbox interrupt, logging decoded fault details
+    bool checkCssFault();
 
     CssDebugBufferCallback _css_debug_buffer_callback{nullptr};
     void *_css_debug_buffer_callback_user_data{nullptr};

@@ -10,7 +10,9 @@ function(add_binary_obj TORQ_RISCV_SOURCE EXTRA_CLANG_OPTIONS)
         OUTPUT ${TORQ_RISCV_OBJ}
         COMMAND "${IREE_CLANG_BINARY}" ${TORQ_CLANG_OPTIONS}
                         -o ${TORQ_RISCV_OBJ} ${CMAKE_CURRENT_SOURCE_DIR}/${TORQ_RISCV_SOURCE}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${TORQ_RISCV_SOURCE} ${IREE_CLANG_TARGET}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${TORQ_RISCV_SOURCE}
+                ${CMAKE_SOURCE_DIR}/runtime/torq_hw/inc/TorqCssFaults.h
+                ${IREE_CLANG_TARGET}
     )
 
     list(APPEND TORQ_RISCV_OBJS ${TORQ_RISCV_OBJ})
@@ -54,7 +56,8 @@ foreach(TORQ_CSS_CONFIG ${TORQ_RISCV_CONFIGS})
     list(APPEND TORQ_RISCV_CONFS_NAMES ${CSS_CONFIG_NAME})
 
     set(C_CODE_OPTIONS ${CSS_CONFIG_CFLAGS}
-                -I${TORQ_HW_DIR}  -I${TORQ_HW_DIR}/reg 
+                -I${TORQ_HW_DIR}  -I${TORQ_HW_DIR}/reg
+                -I${CMAKE_SOURCE_DIR}/runtime/torq_hw/inc
                 -I${CMAKE_SOURCE_DIR}/third_party/iree/runtime/src
                 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -O2
                 -ffunction-sections -fdata-sections)
