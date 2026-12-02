@@ -25,6 +25,21 @@ static constexpr uint64_t kAddressSpaceTop = 0x100000000ull;
 static uint64_t alignUp4k(uint64_t v) { return (v + 0xFFF) & ~uint64_t(0xFFF); }
 
 iree_status_t TorqMemoryMap::reserve(uint32_t base, size_t size, uint32_t* outDelta) {
+  // The window's pages are what mapSectionsIntoAddressSpace maps and fills, and
+  // it rounds each box down to a page boundary. An unaligned baked base would
+  // therefore let the first box's page reach one page into the previous
+  // executable's window -- on the simulator the fill byte would overwrite its
+  // data before it runs. The compiler always starts a layout on a page, so this
+  // is a contract check, not a case to handle.
+  if ((base & 0xFFFu) != 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "baked XRAM base 0x%x is not 4 KB aligned: its mapped pages would overlap the "
+        "previous executable's window",
+        base
+    );
+  }
+
   if (!hw_) {
     // The first reservation anchors the address space at this executable's
     // baked base and creates the shared hardware object. The free ranges
@@ -52,11 +67,14 @@ iree_status_t TorqMemoryMap::reserve(uint32_t base, size_t size, uint32_t* outDe
     if (it->first == it->second) {
       freeRanges_.erase(it);
     }
-    uint64_t delta = addr - base;
-    if (delta > UINT32_MAX) {
-      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "placement delta overflow");
-    }
-    *outDelta = (uint32_t)delta;
+    // The relocation arithmetic is 32-bit and modular (rebaseXram() adds the
+    // delta to a uint32_t, and every patched word is a 32-bit address), so a
+    // later executable whose baked base sits above the free head is a negative
+    // shift that wraps to the right value. Rejecting it as an overflow used to
+    // fail such a load for no reason. The placement still lies inside the
+    // device window: the free ranges start at the first executable's base, which
+    // is where the hardware object's window starts.
+    *outDelta = (uint32_t)(addr - base);
 
     LOGD << "TorqMemoryMap: reserved [" << std::hex << addr << ", " << addr + windowSize
          << ") for baked base " << base << " size " << size << std::dec;
