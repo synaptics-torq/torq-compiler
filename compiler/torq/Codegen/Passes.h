@@ -63,6 +63,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createConvPoolKernelLayoutPa
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createCheckCssStackSizePass();
 
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createFoldBindingCastsIntoGenericPass();
+
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createNarrowFloatSelectPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createSwapSelectsToIfPass();
@@ -80,6 +82,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createMapBindingsPass();
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createLowerArithConstantsPass();
 
 std::unique_ptr<OperationPass<ModuleOp>> createLowerCdmaCopyToCallPass();
+
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createLowerDispatchLoadStoreToCdmaCopyPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPrefetchConstantLoadsPass();
 
@@ -191,6 +195,8 @@ void addTorqComprehensiveBufferizePasses(
 );
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createMarkHostExecutorPass();
+
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createSinkDispatchLoadStoresPass();
 
 /// How DMA is moved to overlap compute: --torq-prefetch-algorithm. The default, auto, is
 /// constant-loads on every chip.

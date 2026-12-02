@@ -165,6 +165,28 @@ def CheckCssStackSize
   ];
 }
 
+def FoldBindingCastsIntoGeneric
+    : InterfacePass<"torq-fold-binding-casts-into-generic", "mlir::FunctionOpInterface"> {
+
+  let summary = "Fold the i1 casts at the bindings of a CPU program into its linalg.generic";
+
+  let description = [{
+    A CPU program reads and writes an i1 tensor through an i8 binding, with a
+    tensor arith.trunci after the load and a tensor arith.extui before the store.
+    The pass generalizes named Linalg ops that connect to these casts and moves
+    the i8/i1 casts into the body of the linalg.generic, so that the operation
+    reads and writes the binding data directly. The operation can then load and
+    store its data in tiles.
+  }];
+
+  let constructor = "mlir::syna::torq::createFoldBindingCastsIntoGenericPass()";
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def NarrowFloatSelect
     : InterfacePass<"torq-narrow-float-select", "mlir::FunctionOpInterface"> {
 
@@ -430,6 +452,19 @@ def LowerCdmaCopyToCall :
         "mlir::memref::MemRefDialect",
         "mlir::arith::ArithDialect",
         "mlir::scf::SCFDialect",
+        "syna::torq_hl::TorqHLDialect"
+    ];
+}
+
+def LowerDispatchLoadStoreToCdmaCopy :
+    InterfacePass<"torq-lower-dispatch-load-store-to-cdma-copy",
+         "mlir::FunctionOpInterface"> {
+
+    let summary = "Lower iree_tensor_ext dispatch load/store ops to torq_hl.cdma_copy";
+    let constructor = "mlir::syna::torq::createLowerDispatchLoadStoreToCdmaCopyPass()";
+
+    let dependentDialects = [
+        "mlir::tensor::TensorDialect",
         "syna::torq_hl::TorqHLDialect"
     ];
 }
@@ -1011,5 +1046,44 @@ def UnrollLoop:
     ];
 }
 
+
+def SinkDispatchLoadStores:
+    InterfacePass<"torq-sink-dispatch-load-stores",
+                  "mlir::FunctionOpInterface"> {
+
+    let summary = "Sink dispatch load/stores into loops";
+
+    let description = [{
+       Sink dispatch load/stores into loops to reduce the size of the memory required to process code.
+
+       E.g.
+
+         Before sinking:
+
+         %3 = iree_tensor_ext.dispatch.tensor.load %0
+         %6 = scf.for iter_args(%acc = %3) {
+              %4 = tensor.extract_slice %acc, offsets ... sizes ...
+              ...
+              %5 = tensor.insert_slice %4 into %acc, offsets ... sizes ...
+              scf.yield %5
+         }
+         iree_tensor_ext.dispatch.tensor.store %6, %0
+
+         After sinking:
+
+         scf.for {
+              %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets ... sizes ...
+              ...
+              iree_tensor_ext.dispatch.tensor.store %3, %0, offsets ... sizes ...
+         }
+    }];
+
+    let constructor =
+        "mlir::syna::torq::createSinkDispatchLoadStoresPass()";
+
+    let dependentDialects = [
+        "::mlir::tensor::TensorDialect"
+    ];
+}
 
 #endif // IREE_CODEGEN_TORQ_PASSES

@@ -34,6 +34,7 @@ set(sources
     EliminateRedundantLramLoadsPass.cpp
     EncodeTensorsPass.cpp
     MergeEmptyTensorPairsPass.cpp
+    FoldBindingCastsIntoGenericPass.cpp
     FoldConvertPass.cpp
     ConvPoolKernelLayoutPass.cpp
     ConvPoolPaddingPasses.cpp
@@ -45,6 +46,7 @@ set(sources
     LowerArithConstantsPass.cpp
     LowerCallProgramToStartWaitPass.cpp
     LowerCdmaCopyToCallPass.cpp
+    LowerDispatchLoadStoreToCdmaCopyPass.cpp
     LowerHostCopiesToNpuPass.cpp
     MapBindingsPass.cpp
     MarkHostExecutorPass.cpp
@@ -68,6 +70,7 @@ set(sources
     ResolveInvocationArgumentsPass.cpp
     ScalarsToTensorsPass.cpp
     SegmentNSSProgramsPass.cpp
+    SinkDispatchLoadStoresPass.cpp
     SplitConstantsPass.cpp
     ScheduleSliceProgramsPass.cpp
     TORQLowerExecutableTargetPass.cpp
