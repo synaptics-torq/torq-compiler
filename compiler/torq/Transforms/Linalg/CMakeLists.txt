@@ -56,6 +56,7 @@ iree_cc_library(
     DecomposeLargeMaxPoolPattern.cpp
     OptimizeSwishActivationPattern.cpp
     AbsorbDecomposedWzpCorrectionPattern.cpp
+    SinkSliceBelowConvTailPattern.cpp
     FuseReluClampWithTruncfPattern.cpp
     CommonStandardizationPatterns.cpp
     DecomposeConvToSpaceToDepthPass.cpp

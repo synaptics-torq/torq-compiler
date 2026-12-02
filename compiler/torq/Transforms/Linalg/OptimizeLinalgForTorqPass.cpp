@@ -272,6 +272,7 @@ class OptimizeLinalgForTorqPass
             // torq_hl.act (clamp in f32, emit bf16) by ClampOpConversion::matchFusedClampTruncf.
             populateFuseReluClampWithTruncfPatterns(ctx, patterns);
             populateAbsorbDecomposedWzpCorrectionPatterns(ctx, patterns);
+            populateSinkSliceBelowConvTailPatterns(ctx, patterns);
 
             // Configure disabled/enabled patterns based on pass options.
             return FrozenRewritePatternSet(std::move(patterns), disabledPatterns, enabledPatterns);

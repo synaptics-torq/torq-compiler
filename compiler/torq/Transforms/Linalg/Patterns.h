@@ -117,6 +117,10 @@ void populateFuseReluClampWithTruncfPatterns(MLIRContext *ctx, RewritePatternSet
 
 void populateAbsorbDecomposedWzpCorrectionPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Move a slice that separates a quantized convolution from its bias add, zero-point correction
+// and rescale below them, so that they are lowered together.
+void populateSinkSliceBelowConvTailPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 // Split the i32 zero-point correction of a matmul of two activations into shifts and broadcast
 // adds that slice kernels support.
 void populateSplitMatmulZeroPointCorrectionPatterns(
