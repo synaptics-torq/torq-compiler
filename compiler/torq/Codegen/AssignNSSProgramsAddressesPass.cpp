@@ -13,6 +13,7 @@
 #include "mlir/Pass/Pass.h"
 #include "torq/Utils/HwInfo.h"
 #include "torq/Utils/MemoryUtils.h"
+#include "torq/Utils/TorqUtils.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "torq-assign-nss-programs-addresses"
@@ -84,18 +85,15 @@ int64_t assignXramCodeAddresses(
     return nextNssProgramAddress;
 }
 
-void AssignNSSProgramsAddressesPass::runOnOperation() {
+// Places the NSS programs of `funcOp` from nssProgramBase and returns the end of their range.
+static FailureOr<int64_t>
+assignNSSProgramsAddresses(func::FuncOp funcOp, int64_t nssProgramBase, int64_t maxAddress) {
 
-    auto nssInvocations = findNSSInvocations(getOperation());
+    auto nssInvocations = findNSSInvocations(funcOp);
 
     if (failed(nssInvocations)) {
-        signalPassFailure();
-        return;
+        return failure();
     }
-
-    // find the base address for the NSS programs that was reserved in the AssignAddressesPass
-    int64_t nssProgramBase =
-        getOperation()->getAttrOfType<IntegerAttr>("torq-nss-program-base").getInt();
 
     // Assign provisional addresses from the upper-bound block sizes so the programs
     // can be compiled. The compiled size of each block is address-independent, so
@@ -104,47 +102,65 @@ void AssignNSSProgramsAddressesPass::runOnOperation() {
 
     for (auto invocationOp : nssInvocations.value()) {
         if (failed(resolveGetBlockReadAddresses(invocationOp))) {
-            signalPassFailure();
-            return;
+            return failure();
         }
     }
 
     for (auto invocationOp : nssInvocations.value()) {
         if (failed(measureBlockSizes(invocationOp))) {
-            signalPassFailure();
-            return;
+            return failure();
         }
     }
 
     // the final assignment, now from the measured sizes
     int64_t nextNssProgramAddress = assignXramCodeAddresses(nssInvocations.value(), nssProgramBase);
 
-    int64_t maxNssProgramAddress = nssProgramBase + clMaxNssProgramsSize;
-
-    if (nextNssProgramAddress > maxNssProgramAddress) {
-
-        getOperation().emitError(
+    if (nextNssProgramAddress > maxAddress) {
+        return funcOp.emitError(
             "Not enough space available for NSS programs (required " +
             std::to_string(nextNssProgramAddress - nssProgramBase) + " bytes, available " +
-            std::to_string(maxNssProgramAddress - nssProgramBase) +
+            std::to_string(maxAddress - nssProgramBase) +
             " bytes) (this can be increased with the --torq-max-nss-programs-size option)"
         );
-
-        signalPassFailure();
-        return;
     }
 
     for (auto invocationOp : nssInvocations.value()) {
         if (failed(updateGetBlockOperations(invocationOp))) {
+            return failure();
+        }
+    }
+
+    return nextNssProgramAddress;
+}
+
+void AssignNSSProgramsAddressesPass::runOnOperation() {
+
+    auto funcOps = getDispatchFunctions(getOperation());
+
+    if (failed(funcOps)) {
+        signalPassFailure();
+        return;
+    }
+
+    // The functions of an executable share the NSS program range reserved in the
+    // AssignAddressesPass: each function's programs follow the previous function's.
+    int64_t nssProgramBase =
+        funcOps->front()->getAttrOfType<IntegerAttr>("torq-nss-program-base").getInt();
+    int64_t maxNssProgramAddress = nssProgramBase + clMaxNssProgramsSize;
+
+    for (auto funcOp : *funcOps) {
+        auto end = assignNSSProgramsAddresses(funcOp, nssProgramBase, maxNssProgramAddress);
+        if (failed(end)) {
             signalPassFailure();
             return;
         }
+        nssProgramBase = *end;
     }
 }
 
 } // namespace
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createAssignNSSProgramsAddressesPass() {
+std::unique_ptr<OperationPass<ModuleOp>> createAssignNSSProgramsAddressesPass() {
     return std::make_unique<AssignNSSProgramsAddressesPass>();
 }
 

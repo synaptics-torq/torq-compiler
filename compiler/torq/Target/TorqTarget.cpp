@@ -120,13 +120,9 @@ class TorqTargetBackend : public IREE::HAL::TargetBackend {
             return variantOp.emitError() << "at least one hal.executable.export op is required";
         }
 
-        if (exportOps.size() > 1) {
-            return variantOp.emitError() << "multiple hal.executable.export ops are not supported";
-        }
-
         ModuleOp innerModuleOp = variantOp.getInnerModule();
         if (!innerModuleOp) {
-            return innerModuleOp.emitError("expected a non-empty inner module");
+            return variantOp.emitError("expected a non-empty inner module");
         }
 
         DenseIntElementsAttr binaryAttr;

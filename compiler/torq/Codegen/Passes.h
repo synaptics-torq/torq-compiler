@@ -90,7 +90,7 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createPrefetchConstantLoadsP
 std::unique_ptr<InterfacePass<FunctionOpInterface>>
 createAssignLramAddressesPass(bool replan = false, int64_t lramSize = 0);
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createAssignDtcmItcmXramAddressesPass();
+std::unique_ptr<OperationPass<ModuleOp>> createAssignDtcmItcmXramAddressesPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createOutlineSliceProgramsPass();
 
@@ -133,7 +133,7 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createOutlineNSSProgramsPass
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createSegmentNSSProgramsPass();
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createOverlapNSSCodeLoadsPass();
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createAssignNSSProgramsAddressesPass();
+std::unique_ptr<OperationPass<ModuleOp>> createAssignNSSProgramsAddressesPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createLinalgSlicingPass(int64_t sliceCount = 0);
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPrefetchInputsPass(int64_t lramSize = 0);

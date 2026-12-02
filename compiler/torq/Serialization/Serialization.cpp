@@ -124,9 +124,22 @@ class Serializer {
   public:
     Serializer(iree_compiler::FlatbufferBuilder &builder);
 
-    LogicalResult serializeFunction(mlir::FunctionOpInterface funcOp);
+    // Serializes the dispatch functions of an executable, one entry point each, in export
+    // ordinal order.
+    LogicalResult serialize(ArrayRef<func::FuncOp> funcOps);
 
   private:
+    // Serializes the sections of `funcOp` that are not module globals.
+    LogicalResult serializeSections(func::FuncOp funcOp);
+
+    // The schedule of one entry point
+    struct EntryPointRefs {
+        flatbuffers_vec_ref_t bindings, actions, buffersDebugInfo, relocations = 0;
+        flatbuffers_vec_ref_t chainBoundaries = 0;
+        flatbuffers_uint8_vec_ref_t hostCode;
+    };
+    FailureOr<EntryPointRefs> serializeEntryPoint(func::FuncOp funcOp);
+
     LogicalResult addSegment(uint32_t xramAddress, mlir::DenseTypedElementsAttr data, bool isCode);
 
     LogicalResult addUninitializedSegment(uint32_t xramAddress, int size);
@@ -143,7 +156,7 @@ class Serializer {
 
     LogicalResult serializeHostInvocation(torq_hl::CreateInvocationOp &op);
 
-    FailureOr<flatbuffers_uint8_vec_ref_t> serializeHostCode(mlir::FunctionOpInterface funcOp);
+    FailureOr<flatbuffers_uint8_vec_ref_t> serializeHostCode(func::FuncOp funcOp);
 
     // Resolve all pending relocations (once every segment/binding/alloc range
     // is known) and append the relocation table entries. Fails loudly when a
@@ -179,15 +192,6 @@ class Serializer {
         uint32_t byteOffset;   // word offset within that segment's data
         uint32_t value;        // baked address the compiler wrote there
     };
-    SmallVector<PendingRelocation> _pendingRelocations;
-    SmallVector<iree_hal_torq_Relocation_ref_t> _relocations;
-    // (binding vector position, xram address, size) for target resolution
-    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _bindingRanges;
-    // (alloc id, xram address, size) for target resolution
-    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _allocRanges;
-    // executable-global NSS descriptor-region LRAM addresses (program entries
-    // plus block-link targets), collected before descriptors are serialized
-    llvm::DenseSet<uint32_t> _lramDescriptorAddrs;
     // per NSS descriptor: blob offsets of its chain terminator (the word
     // carrying last_cmd) and its reserved chain-link word right after it
     struct ChainStubInfo {
@@ -195,17 +199,32 @@ class Serializer {
         uint32_t terminatorOffset = 0;
         uint32_t linkOffset = 0;
     };
-    // MapVector: stub relocations are emitted in iteration order, which must
-    // be deterministic across processes — pointer-keyed DenseMap order is not
-    llvm::MapVector<Operation *, ChainStubInfo> _chainStubs;
-    // program K -> entry slot of the program started right after K's wait,
-    // filled during the action-list walk (program K's chain-link target)
-    llvm::DenseMap<Operation *, uint32_t> _chainLinkTargets;
-    // chainable boundaries found while serializing the action list
-    SmallVector<iree_hal_torq_ChainBoundary_ref_t> _chainBoundaries;
-    // program K -> the invocations it carries as start_program args, i.e. the
-    // programs it loads into its free LRAM slot (filled during the walk)
-    llvm::DenseMap<Operation *, SmallVector<Operation *>> _preloadedPrograms;
+    // the relocations and NSS chaining state of one entry point
+    struct EntryRelocations {
+        SmallVector<PendingRelocation> pending;
+        SmallVector<iree_hal_torq_Relocation_ref_t> resolved;
+        // NSS descriptor-region LRAM addresses of the entry point (program entries
+        // plus block-link targets), collected before descriptors are serialized
+        llvm::DenseSet<uint32_t> lramDescriptorAddrs;
+        // MapVector: stub relocations are emitted in iteration order, which must
+        // be deterministic across processes — pointer-keyed DenseMap order is not
+        llvm::MapVector<Operation *, ChainStubInfo> chainStubs;
+        // program K -> entry slot of the program started right after K's wait,
+        // filled during the action-list walk (program K's chain-link target)
+        llvm::DenseMap<Operation *, uint32_t> chainLinkTargets;
+        // chainable boundaries found while serializing the action list
+        SmallVector<iree_hal_torq_ChainBoundary_ref_t> chainBoundaries;
+        // program K -> the invocations it carries as start_program args, i.e. the
+        // programs it loads into its free LRAM slot (filled during the walk)
+        llvm::DenseMap<Operation *, SmallVector<Operation *>> preloadedPrograms;
+    };
+    // per entry point, and the one being serialized
+    std::vector<EntryRelocations> _entryRelocations;
+    EntryRelocations *_entry = nullptr;
+    // (binding vector position, xram address, size) for target resolution
+    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _bindingRanges;
+    // (alloc id, xram address, size) for target resolution
+    SmallVector<std::tuple<uint32_t, uint32_t, uint32_t>> _allocRanges;
 
     int _nssBlockSize = 0;
     int _nssProgramCount = 0;
@@ -312,17 +331,19 @@ LogicalResult serializeTorqHW(mlir::ModuleOp moduleOp, DenseIntElementsAttr &bin
 
     Serializer serializer(builder);
 
-    auto funcOps = llvm::to_vector(moduleOp.getOps<mlir::FunctionOpInterface>());
+    auto funcOps = getDispatchFunctions(moduleOp);
 
-    if (funcOps.size() == 0) {
-        return moduleOp.emitError("no function found");
+    if (failed(funcOps)) {
+        return failure();
     }
 
-    if (funcOps.size() > 1) {
-        return moduleOp.emitError("Multiple functions not supported");
+    // the fixed-address format has no entry points
+    if (funcOps->size() > 1 && !clEmitRelocations) {
+        return moduleOp.emitError("an executable with several exports cannot be emitted with "
+                                  "--torq-emit-relocations=false");
     }
 
-    if (failed(serializer.serializeFunction(funcOps[0])))
+    if (failed(serializer.serialize(*funcOps)))
         return failure();
 
     binaryAttr = builder.getBufferAttr(moduleOp.getContext());
@@ -694,7 +715,7 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
         }
     }
     // union with the executable-global set collected in serializeFunction
-    descriptorAddrs.insert(_lramDescriptorAddrs.begin(), _lramDescriptorAddrs.end());
+    descriptorAddrs.insert(_entry->lramDescriptorAddrs.begin(), _entry->lramDescriptorAddrs.end());
 
     for (Attribute attr : addrWords) {
         auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
@@ -717,23 +738,23 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
         if (tag == TORQ_AW_DMA_XR_SRC || tag == TORQ_AW_DMA_XW_DST) {
             uint32_t poison = kRelocPoisonBase | (offset & 0xFFFF);
             memcpy(data.data() + offset, &poison, 4);
-            _pendingRelocations.push_back({segmentIndex, offset, value});
+            _entry->pending.push_back({segmentIndex, offset, value});
             continue;
         }
 
         if (tag == TORQ_AW_CHAIN_TERM) {
             // chain terminator: recorded only — the runtime needs the baked
             // word intact to clear last_cmd when it chains the boundary
-            _chainStubs[descriptorOp].sectionIndex = segmentIndex;
-            _chainStubs[descriptorOp].terminatorOffset = offset;
+            _entry->chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _entry->chainStubs[descriptorOp].terminatorOffset = offset;
             continue;
         }
         if (tag == TORQ_AW_CHAIN_LINK) {
             // reserved chain-link word: poison like any LRAM word; the
             // relocation is emitted after the action-list walk fixes the
             // execution order (the jump target is the next program's entry)
-            _chainStubs[descriptorOp].sectionIndex = segmentIndex;
-            _chainStubs[descriptorOp].linkOffset = offset;
+            _entry->chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _entry->chainStubs[descriptorOp].linkOffset = offset;
             uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
             memcpy(data.data() + offset, &poisoned, 4);
             continue;
@@ -745,7 +766,7 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
         if (swappable) {
             // addend carries the baked LRAM address; the runtime maps it
             // to the live slot base in the 24-bit field at patch time
-            _relocations.push_back(iree_hal_torq_Relocation_create(
+            _entry->resolved.push_back(iree_hal_torq_Relocation_create(
                 _builder, segmentIndex, offset, kLramAddrMask,
                 iree_hal_torq_RelocTarget_LramDescriptor, 0, value & kLramAddrMask
             ));
@@ -948,12 +969,12 @@ flatbuffers_vec_ref_t Serializer::createBuffersDebugInfoVector(mlir::FunctionOpI
     );
 }
 
-FailureOr<flatbuffers_uint8_vec_ref_t>
-Serializer::serializeHostCode(mlir::FunctionOpInterface funcOp) {
+FailureOr<flatbuffers_uint8_vec_ref_t> Serializer::serializeHostCode(func::FuncOp funcOp) {
 
     auto hostCodeExecutableOp =
         SymbolTable::lookupNearestSymbolFrom<iree_compiler::IREE::HAL::ExecutableOp>(
-            funcOp.getOperation(), StringAttr::get(funcOp.getContext(), "host_code")
+            funcOp.getOperation(),
+            StringAttr::get(funcOp.getContext(), getCpuProgramPrefix(funcOp) + "host_code")
         );
 
     // no host code in this dispatch
@@ -1135,7 +1156,7 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                             preloaded.push_back(argDescriptor.getOperation());
                         }
                     }
-                    _preloadedPrograms[descriptorOp.getOperation()] = std::move(preloaded);
+                    _entry->preloadedPrograms[descriptorOp.getOperation()] = std::move(preloaded);
                 }
 
                 auto maybeCodeAddress = _addressResolver.getAddress(startOp.getCodeSections()[0]);
@@ -1344,12 +1365,12 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                     startOp &&
                     startOp.getInvocation().getType().getExecutor() == torq_hl::Executor::NSS &&
                     prevNssWaitProgram) {
-                    auto stubIt = _chainStubs.find(prevNssWaitProgram);
+                    auto stubIt = _entry->chainStubs.find(prevNssWaitProgram);
                     auto nextProgram =
                         startOp.getInvocation().getDefiningOp<torq_hl::DescriptorOp>();
                     // no link word means no chain stub: the program's last
                     // block had no room for it, so the boundary stays a stop
-                    if (stubIt != _chainStubs.end() && stubIt->second.linkOffset != 0 &&
+                    if (stubIt != _entry->chainStubs.end() && stubIt->second.linkOffset != 0 &&
                         nextProgram && nextProgram != prevNssWaitProgram) {
                         // Two halves built by different passes meet here: the
                         // preload (from outlining, via the start args) and the
@@ -1363,8 +1384,8 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                         auto prevProgramOp =
                             prevNssWaitProgram.getProgram().getDefiningOp<torq_hl::ProgramOp>();
                         const bool preloadedByPrev = [&] {
-                            auto it = _preloadedPrograms.find(prevNssWaitProgram);
-                            if (it == _preloadedPrograms.end()) {
+                            auto it = _entry->preloadedPrograms.find(prevNssWaitProgram);
+                            if (it == _entry->preloadedPrograms.end()) {
                                 return false;
                             }
                             for (Operation *candidate : it->second) {
@@ -1390,13 +1411,13 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                                 << (entersFreeSlot ? "" : "does not enter its free LRAM slot");
                         }
                         else {
-                            _chainBoundaries.push_back(iree_hal_torq_ChainBoundary_create(
+                            _entry->chainBoundaries.push_back(iree_hal_torq_ChainBoundary_create(
                                 _builder, prevNssWaitActionIdx, stubIt->second.sectionIndex,
                                 stubIt->second.terminatorOffset
                             ));
                             // the waited program's chain link jumps to the
                             // started program's entry slot
-                            _chainLinkTargets[prevNssWaitProgram] = nextEntry;
+                            _entry->chainLinkTargets[prevNssWaitProgram] = nextEntry;
                         }
                     }
                 }
@@ -1414,7 +1435,7 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
 
 LogicalResult Serializer::resolveRelocations() {
 
-    for (auto &pending : _pendingRelocations) {
+    for (auto &pending : _entry->pending) {
 
         uint32_t value = pending.value;
         bool resolved = false;
@@ -1423,7 +1444,7 @@ LogicalResult Serializer::resolveRelocations() {
         // per submission, so they win over any overlapping range.
         for (auto [index, addr, size] : _bindingRanges) {
             if (value >= addr && value < addr + size) {
-                _relocations.push_back(iree_hal_torq_Relocation_create(
+                _entry->resolved.push_back(iree_hal_torq_Relocation_create(
                     _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
                     iree_hal_torq_RelocTarget_Binding, index, value - addr
                 ));
@@ -1438,7 +1459,7 @@ LogicalResult Serializer::resolveRelocations() {
         for (auto [index, range] : llvm::enumerate(_segmentRanges)) {
             auto [addr, size] = range;
             if (value >= addr && value < addr + size) {
-                _relocations.push_back(iree_hal_torq_Relocation_create(
+                _entry->resolved.push_back(iree_hal_torq_Relocation_create(
                     _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
                     iree_hal_torq_RelocTarget_Section, index, value - addr
                 ));
@@ -1452,7 +1473,7 @@ LogicalResult Serializer::resolveRelocations() {
 
         for (auto [id, addr, size] : _allocRanges) {
             if (value >= addr && value < addr + size) {
-                _relocations.push_back(iree_hal_torq_Relocation_create(
+                _entry->resolved.push_back(iree_hal_torq_Relocation_create(
                     _builder, pending.sectionIndex, pending.byteOffset, 0xFFFFFFFF,
                     iree_hal_torq_RelocTarget_Alloc, id, value - addr
                 ));
@@ -1471,17 +1492,17 @@ LogicalResult Serializer::resolveRelocations() {
     // chain-link stubs: the jump target is the entry slot of the program
     // started right after this program's wait (0 when nothing follows — the
     // word is then a never-read terminator tail)
-    for (auto &[descOp, stub] : _chainStubs) {
+    for (auto &[descOp, stub] : _entry->chainStubs) {
         if (stub.linkOffset == 0) {
             // no chain-link word: the program's last block had no room for it
             continue;
         }
         uint32_t target = 0;
-        auto targetIt = _chainLinkTargets.find(descOp);
-        if (targetIt != _chainLinkTargets.end()) {
+        auto targetIt = _entry->chainLinkTargets.find(descOp);
+        if (targetIt != _entry->chainLinkTargets.end()) {
             target = targetIt->second;
         }
-        _relocations.push_back(iree_hal_torq_Relocation_create(
+        _entry->resolved.push_back(iree_hal_torq_Relocation_create(
             _builder, stub.sectionIndex, stub.linkOffset, kLramAddrMask,
             iree_hal_torq_RelocTarget_LramDescriptor, 0, target
         ));
@@ -1490,7 +1511,7 @@ LogicalResult Serializer::resolveRelocations() {
     return success();
 }
 
-LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
+LogicalResult Serializer::serializeSections(func::FuncOp funcOp) {
 
     LLVM_DEBUG({ llvm::dbgs() << "---- serializing programs\n"; });
     // Walk the whole body (not just top-level ops): a program_code is expected at
@@ -1512,16 +1533,15 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         }
     }
 
-    // Collect the executable-global descriptor-region LRAM
-    // addresses (every program's entry plus every block-link target) before
-    // descriptors are serialized — one program's loader DMA can reference
-    // another program's entry slot.
+    // Collect the entry point's descriptor-region LRAM addresses (every program's
+    // entry plus every block-link target) before descriptors are serialized — one
+    // program's loader DMA can reference another program's entry slot.
     if (clEmitRelocations) {
         for (auto op : funcOp.getFunctionBody().getOps<torq_hl::DescriptorOp>()) {
             if (op.getInvocation().getType().getExecutor() != torq_hl::Executor::NSS) {
                 continue;
             }
-            _lramDescriptorAddrs.insert(
+            _entry->lramDescriptorAddrs.insert(
                 static_cast<uint32_t>(op.getExecutorCodeAddress()) & 0x00FFFFFF
             );
             auto attr = op->getAttrOfType<ArrayAttr>("torq_addr_words");
@@ -1531,7 +1551,7 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
             for (Attribute a : attr) {
                 auto word = dyn_cast<torq_hl::AddrWordAttr>(a);
                 if (word && word.getTag() == TORQ_AW_LINK_LADDR) {
-                    _lramDescriptorAddrs.insert(word.getValue() & 0x00FFFFFF);
+                    _entry->lramDescriptorAddrs.insert(word.getValue() & 0x00FFFFFF);
                 }
             }
         }
@@ -1543,13 +1563,10 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         }
     }
 
-    LLVM_DEBUG({ llvm::dbgs() << "---- serializing global sections\n"; });
-    for (auto globalOp :
-         funcOp.getOperation()->getParentOfType<ModuleOp>().getOps<memref::GlobalOp>()) {
-        if (failed(processGlobalOp(globalOp))) {
-            return failure();
-        }
-    }
+    return success();
+}
+
+FailureOr<Serializer::EntryPointRefs> Serializer::serializeEntryPoint(func::FuncOp funcOp) {
 
     auto maybeRuntimeProgram = serializeRuntimeProgram(funcOp);
 
@@ -1559,6 +1576,7 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
 
     LLVM_DEBUG({ llvm::dbgs() << "---- serializing binding data\n"; });
     SmallVector<iree_hal_torq_Binding_ref_t> bindingRefs;
+    _bindingRanges.clear();
     funcOp.walk([&](syna::torq_hl::MapBindingOp mapBindingOp) {
         auto sizeBytes = getEncodedTotalSizeBytes(mapBindingOp.getResult().getType());
 
@@ -1574,6 +1592,7 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
 
     // Scratch allocation ranges, for relocation target resolution
     if (clEmitRelocations) {
+        _allocRanges.clear();
         funcOp.walk([&](memref::AllocOp allocOp) {
             auto maybeAddress = _addressResolver.getAddress(allocOp.getResult());
             if (!maybeAddress) {
@@ -1593,21 +1612,17 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         }
     }
 
-    // creates the top-level object
-    auto codeRef =
-        flatcc_builder_create_offset_vector_direct(_builder, _segments.data(), _segments.size());
-    auto bindingRef = flatcc_builder_create_offset_vector_direct(
+    EntryPointRefs refs;
+    refs.bindings = flatcc_builder_create_offset_vector_direct(
         _builder, bindingRefs.data(), bindingRefs.size()
     );
-    auto dispatchName = getDispatchName(funcOp);
-
-    flatbuffers_vec_ref_t bufferDebugInfo = 0;
+    refs.actions = *maybeRuntimeProgram;
 
     if (clEnableBufferDebugInfo) {
-        bufferDebugInfo = createBuffersDebugInfoVector(funcOp);
+        refs.buffersDebugInfo = createBuffersDebugInfoVector(funcOp);
     }
     else {
-        bufferDebugInfo = iree_hal_torq_BufferDebugInfo_vec_create(_builder, nullptr, 0);
+        refs.buffersDebugInfo = iree_hal_torq_BufferDebugInfo_vec_create(_builder, nullptr, 0);
     }
 
     auto maybeHostCode = serializeHostCode(funcOp);
@@ -1615,38 +1630,82 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
     if (failed(maybeHostCode)) {
         return failure();
     }
+    refs.hostCode = *maybeHostCode;
 
-    auto hwId = TorqHw::get().getHwId();
-    uint32_t lramSize = TorqHw::get().getLramSize();
+    if (clEmitRelocations) {
+        refs.relocations = flatcc_builder_create_offset_vector_direct(
+            _builder, _entry->resolved.data(), _entry->resolved.size()
+        );
+        // NSS program boundaries the runtime may chain (empty: no chaining);
+        // the generated create fails on a null reference, so pass an empty vector
+        refs.chainBoundaries = iree_hal_torq_ChainBoundary_vec_create(_builder, nullptr, 0);
+        if (!_entry->chainBoundaries.empty()) {
+            refs.chainBoundaries = flatcc_builder_create_offset_vector_direct(
+                _builder, _entry->chainBoundaries.data(), _entry->chainBoundaries.size()
+            );
+        }
+    }
+
+    return refs;
+}
+
+LogicalResult Serializer::serialize(ArrayRef<func::FuncOp> funcOps) {
+
+    _entryRelocations.resize(funcOps.size());
+
+    for (auto [funcOp, entry] : llvm::zip_equal(funcOps, _entryRelocations)) {
+        _entry = &entry;
+        if (failed(serializeSections(funcOp))) {
+            return failure();
+        }
+    }
+
+    LLVM_DEBUG({ llvm::dbgs() << "---- serializing global sections\n"; });
+    auto moduleOp = funcOps.front()->getParentOfType<ModuleOp>();
+    for (auto globalOp : moduleOp.getOps<memref::GlobalOp>()) {
+        if (failed(processGlobalOp(globalOp))) {
+            return failure();
+        }
+    }
 
     // version 2: one schedule in the image fields, baked addresses; version 4:
     // an entry point table with relocation records (poisoned placeholders)
     // per entry point
+    SmallVector<EntryPointRefs> entryPoints;
+    SmallVector<iree_hal_torq_EntryPoint_ref_t> entryPointRefs;
+    for (auto [ordinal, funcOp] : llvm::enumerate(SmallVector<func::FuncOp>(funcOps))) {
+        _entry = &_entryRelocations[ordinal];
+        auto refs = serializeEntryPoint(funcOp);
+        if (failed(refs)) {
+            return failure();
+        }
+        entryPoints.push_back(*refs);
+        if (clEmitRelocations) {
+            auto name = funcOps.size() == 1 ? getDispatchName(moduleOp) : funcOp.getName().str();
+            entryPointRefs.push_back(iree_hal_torq_EntryPoint_create(
+                _builder, _builder.createString(name), ordinal, refs->bindings, refs->actions,
+                refs->buffersDebugInfo, refs->hostCode, refs->relocations, refs->chainBoundaries
+            ));
+        }
+    }
+
+    // creates the top-level object
+    auto codeRef =
+        flatcc_builder_create_offset_vector_direct(_builder, _segments.data(), _segments.size());
     flatbuffers_vec_ref_t entryPointsRef = 0;
     if (clEmitRelocations) {
-        auto relocationsRef = flatcc_builder_create_offset_vector_direct(
-            _builder, _relocations.data(), _relocations.size()
+        entryPointsRef = flatcc_builder_create_offset_vector_direct(
+            _builder, entryPointRefs.data(), entryPointRefs.size()
         );
-        // NSS program boundaries the runtime may chain (empty: no chaining);
-        // the generated create fails on a null reference, so pass an empty vector
-        flatbuffers_vec_ref_t chainBoundariesRef =
-            iree_hal_torq_ChainBoundary_vec_create(_builder, nullptr, 0);
-        if (!_chainBoundaries.empty()) {
-            chainBoundariesRef = flatcc_builder_create_offset_vector_direct(
-                _builder, _chainBoundaries.data(), _chainBoundaries.size()
-            );
-        }
-        auto entryPointRef = iree_hal_torq_EntryPoint_create(
-            _builder, _builder.createString(dispatchName), 0, bindingRef, *maybeRuntimeProgram,
-            bufferDebugInfo, *maybeHostCode, relocationsRef, chainBoundariesRef
-        );
-        entryPointsRef = flatcc_builder_create_offset_vector_direct(_builder, &entryPointRef, 1);
     }
     auto executableName = _builder.createString(
         clEmitRelocations
-            ? funcOp->getParentOfType<iree_compiler::IREE::HAL::ExecutableOp>().getSymName()
-            : StringRef(dispatchName)
+            ? moduleOp->getParentOfType<iree_compiler::IREE::HAL::ExecutableOp>().getSymName()
+            : StringRef(getDispatchName(moduleOp))
     );
+
+    auto hwId = TorqHw::get().getHwId();
+    uint32_t lramSize = TorqHw::get().getLramSize();
 
     iree_hal_torq_ExecutableDef_start_as_root(_builder);
     iree_hal_torq_ExecutableDef_executable_name_add(_builder, executableName);
@@ -1658,11 +1717,12 @@ LogicalResult Serializer::serializeFunction(mlir::FunctionOpInterface funcOp) {
         iree_hal_torq_ExecutableDef_entry_points_add(_builder, entryPointsRef);
     }
     else {
+        auto &refs = entryPoints.front();
         iree_hal_torq_ExecutableDef_runtime_version_add(_builder, 2);
-        iree_hal_torq_ExecutableDef_bindings_add(_builder, bindingRef);
-        iree_hal_torq_ExecutableDef_actions_add(_builder, *maybeRuntimeProgram);
-        iree_hal_torq_ExecutableDef_buffers_debug_info_add(_builder, bufferDebugInfo);
-        iree_hal_torq_ExecutableDef_host_code_add(_builder, *maybeHostCode);
+        iree_hal_torq_ExecutableDef_bindings_add(_builder, refs.bindings);
+        iree_hal_torq_ExecutableDef_actions_add(_builder, refs.actions);
+        iree_hal_torq_ExecutableDef_buffers_debug_info_add(_builder, refs.buffersDebugInfo);
+        iree_hal_torq_ExecutableDef_host_code_add(_builder, refs.hostCode);
     }
     iree_hal_torq_ExecutableDef_end_as_root(_builder);
 

@@ -1,4 +1,4 @@
-// RUN: iree-opt %s --torq-hw=SL2610 --pass-pipeline="builtin.module(func.func(torq-assign-dtcm-itcm-xram-addresses))" | FileCheck %s
+// RUN: iree-opt %s --torq-hw=SL2610 --pass-pipeline="builtin.module(torq-assign-dtcm-itcm-xram-addresses)" | FileCheck %s
 
 // Slice invocations whose code is the same (equivalent program bodies, executor, CFG/NDL split
 // and LRAM placement of the code and arguments) share one XRAM code section. Any difference

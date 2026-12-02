@@ -9,7 +9,9 @@
 #include "torq/Utils/HwInfo.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Block.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -50,6 +52,14 @@ template <typename IntegerT> IntegerT doubleToInt(double value) {
     assert(value <= intMax);
     return static_cast<IntegerT>(value);
 }
+
+/// The dispatch functions of `module`, one per export of its executable variant, in export
+/// ordinal order. A module with a single function needs no variant.
+FailureOr<SmallVector<func::FuncOp>> getDispatchFunctions(ModuleOp module);
+
+/// The prefix of the CPU program and host code symbols of `funcOp`: the function name when its
+/// module has several functions, otherwise empty.
+std::string getCpuProgramPrefix(func::FuncOp funcOp);
 
 std::pair<bool, LogicalResult>
 setTargetExecutorIfForced(Operation *op, PatternRewriter &rewriter, std::string opName);

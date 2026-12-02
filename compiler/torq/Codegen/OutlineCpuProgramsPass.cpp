@@ -14,6 +14,7 @@
 #include "torq/Dialect/TorqHL/TorqHLDialect.h"
 #include "torq/Dialect/TorqHL/TorqHLOps.h"
 #include "torq/Utils/MemoryUtils.h"
+#include "torq/Utils/TorqUtils.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -288,16 +289,21 @@ void OutlineCpuProgramsPass::runOnOperation() {
 
     for (auto funcOp : funcOps) {
 
+        // the functions of an executable with several exports name their programs and host code
+        // apart
+        std::string prefix = getCpuProgramPrefix(funcOp);
+
         // create a list of the programs we want to outline
         SmallVector<torq_hl::ProgramOp> cssProgramOps;
         SmallVector<torq_hl::ProgramOp> hostProgramOps;
         funcOp.walk([&](torq_hl::ProgramOp programOp) {
-            if (programOp.getType().getExecutor() == torq_hl::Executor::CSS) {
-                cssProgramOps.push_back(programOp);
+            auto executor = programOp.getType().getExecutor();
+            if (executor != torq_hl::Executor::CSS && executor != torq_hl::Executor::Host) {
+                return;
             }
-            else if (programOp.getType().getExecutor() == torq_hl::Executor::Host) {
-                hostProgramOps.push_back(programOp);
-            }
+            programOp.setName(prefix + programOp.getName().str());
+            (executor == torq_hl::Executor::CSS ? cssProgramOps : hostProgramOps)
+                .push_back(programOp);
         });
 
         // outline each program CSS program in a dedicated executable (each will be compiled to
@@ -314,8 +320,9 @@ void OutlineCpuProgramsPass::runOnOperation() {
         // compiled into a single host shared lib)
         if (hostProgramOps.size() > 0) {
             rewriter.setInsertionPoint(funcOp);
-            auto hostCode =
-                createExecutable(rewriter, funcOp.getLoc(), torq_hl::Executor::Host, "host_code");
+            auto hostCode = createExecutable(
+                rewriter, funcOp.getLoc(), torq_hl::Executor::Host, prefix + "host_code"
+            );
             for (auto programOp : hostProgramOps) {
                 outlineCpuProgramIntoExecutable(
                     rewriter, programOp.getName().str(), programOp, hostCode

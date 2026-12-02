@@ -75,6 +75,10 @@ replaceConstOpsWithGlobals(IRRewriter &rewriter, SmallVector<torq_hl::ConstOp> &
     // and create corresponding memref.global for each of them
     unsigned globalCounter = 0;
 
+    // AssignAddresses gives identical XRAM constants of different functions one address; they
+    // share one global so the data is stored once.
+    llvm::DenseMap<std::tuple<int64_t, Type, Attribute>, memref::GlobalOp> xramGlobals;
+
     for (auto constOp : constOps) {
 
         // Setup an insertion guard to ensure that the rewriter insertion point is reset
@@ -84,6 +88,16 @@ replaceConstOpsWithGlobals(IRRewriter &rewriter, SmallVector<torq_hl::ConstOp> &
         auto value = constOp.getValue();
 
         auto memrefType = cast<MemRefType>(constOp.getOutput().getType());
+
+        auto xramAddress = getXramAddress(constOp.getOperation());
+        auto key = std::make_tuple(xramAddress.value_or(-1), Type(memrefType), value);
+        if (auto shared = xramGlobals.find(key); xramAddress && shared != xramGlobals.end()) {
+            rewriter.setInsertionPoint(constOp);
+            rewriter.replaceOpWithNewOp<memref::GetGlobalOp>(
+                constOp, memrefType, shared->second.getSymName()
+            );
+            continue;
+        }
 
         // Create a unique name for the global
         std::string globalName =
@@ -101,6 +115,8 @@ replaceConstOpsWithGlobals(IRRewriter &rewriter, SmallVector<torq_hl::ConstOp> &
         );
 
         rewriter.modifyOpInPlace(globalOp, [&]() { copyAddressAttributes(constOp, globalOp); });
+        if (xramAddress)
+            xramGlobals[key] = globalOp;
 
         rewriter.setInsertionPoint(constOp);
         rewriter.replaceOpWithNewOp<memref::GetGlobalOp>(constOp, memrefType, globalName);

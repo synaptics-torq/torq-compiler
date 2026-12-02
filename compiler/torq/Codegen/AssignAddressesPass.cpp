@@ -1579,10 +1579,19 @@ static bool haveSameSliceCode(torq_hl::CreateInvocationOp a, torq_hl::CreateInvo
            );
 }
 
-static FailureOr<int64_t>
-assignInitializedXramAddresses(FunctionOpInterface funcOp, int64_t startAddress) {
-    // slice invocations already placed, by hashSliceCode
-    std::unordered_map<size_t, SmallVector<torq_hl::CreateInvocationOp>> sliceCodes;
+// slice invocations already placed, by hashSliceCode
+using SliceCodes = std::unordered_map<size_t, SmallVector<torq_hl::CreateInvocationOp>>;
+
+// XRAM constants already placed, by type and value
+using PlacedConsts = DenseMap<std::pair<Type, Attribute>, int64_t>;
+
+// Constants in `placedConsts` (placed by earlier functions of the executable) are reused; the
+// constants of this function are added to it at the end.
+static FailureOr<int64_t> assignInitializedXramAddresses(
+    FunctionOpInterface funcOp, int64_t startAddress, SliceCodes &sliceCodes,
+    PlacedConsts &placedConsts
+) {
+    PlacedConsts placedHere;
 
     // initialized data pass: pack CreateInvocationOp code sections and ConstOp at
     // 4-byte alignment so the whole region can later be mapped as a single SG
@@ -1642,6 +1651,13 @@ assignInitializedXramAddresses(FunctionOpInterface funcOp, int64_t startAddress)
                 continue;
             }
 
+            auto key = std::make_pair(Type(type), cast<syna::torq_hl::ConstOp>(op).getValue());
+            if (auto placed = placedConsts.find(key); placed != placedConsts.end()) {
+                setXramAddress(&op, placed->second);
+                continue;
+            }
+            placedHere.try_emplace(key, startAddress);
+
             setXramAddress(&op, startAddress);
 
             startAddress = align_ceil(startAddress + getEncodedTotalSizeBytes(type), 4);
@@ -1652,6 +1668,7 @@ assignInitializedXramAddresses(FunctionOpInterface funcOp, int64_t startAddress)
         }
     }
 
+    placedConsts.insert(placedHere.begin(), placedHere.end());
     return startAddress;
 }
 
@@ -1732,20 +1749,36 @@ static LogicalResult assignXramBindingsAndViews(FunctionOpInterface funcOp, int6
     return success();
 }
 
-static LogicalResult allocateXramAddresses(FunctionOpInterface funcOp) {
-    auto initializedEnd = assignInitializedXramAddresses(
-        funcOp, align_ceil(clXramStartAddress, HwInfo::xram_page_size)
-    );
-    if (failed(initializedEnd))
-        return failure();
-    auto scratchEnd = assignAddressesToXramAllocs(funcOp, *initializedEnd);
-    if (failed(scratchEnd))
-        return failure();
-    if (clMaxNssProgramsSize < 0 || *scratchEnd > HwInfo::xram_size - clMaxNssProgramsSize)
-        return funcOp.emitError("XRAM size exceeded while reserving NSS programs");
-    Builder builder(funcOp.getContext());
-    funcOp->setAttr("torq-nss-program-base", builder.getI64IntegerAttr(*scratchEnd));
-    return assignXramBindingsAndViews(funcOp, *scratchEnd + clMaxNssProgramsSize);
+// Lays out the dispatch functions of an executable in one XRAM layout: the initialized
+// data of every function, sharing identical constants and slice code, then one scratch range
+// and one NSS program reservation for all functions, which never run concurrently, then the
+// bindings of each function from one base.
+static LogicalResult allocateXramAddresses(ArrayRef<func::FuncOp> funcOps) {
+    SliceCodes sliceCodes;
+    PlacedConsts placedConsts;
+    int64_t initializedEnd = align_ceil(clXramStartAddress, HwInfo::xram_page_size);
+    for (auto funcOp : funcOps) {
+        auto end = assignInitializedXramAddresses(funcOp, initializedEnd, sliceCodes, placedConsts);
+        if (failed(end))
+            return failure();
+        initializedEnd = *end;
+    }
+    int64_t scratchEnd = initializedEnd;
+    for (auto funcOp : funcOps) {
+        auto end = assignAddressesToXramAllocs(funcOp, initializedEnd);
+        if (failed(end))
+            return failure();
+        scratchEnd = std::max(scratchEnd, *end);
+    }
+    if (clMaxNssProgramsSize < 0 || scratchEnd > HwInfo::xram_size - clMaxNssProgramsSize)
+        return funcOps.front()->emitError("XRAM size exceeded while reserving NSS programs");
+    for (auto funcOp : funcOps) {
+        Builder builder(funcOp.getContext());
+        funcOp->setAttr("torq-nss-program-base", builder.getI64IntegerAttr(scratchEnd));
+        if (failed(assignXramBindingsAndViews(funcOp, scratchEnd + clMaxNssProgramsSize)))
+            return failure();
+    }
+    return success();
 }
 
 // compute the backward slice of operations that the given operation depends on
@@ -1859,25 +1892,29 @@ class AssignDtcmItcmXramAddressesPass
     AssignDtcmItcmXramAddressesPass(const AssignDtcmItcmXramAddressesPass &pass) {}
 
     void runOnOperation() override {
-        auto funcOp = getOperation();
-
-        Pool dtcmPool(HwInfo::dtcm_size - HwInfo::css_reserved_dtcm_size, 0, 4);
-
-        if (failed(allocateAddresses(funcOp, dtcmPool, syna::torq_hl::MemorySpace::Dtcm))) {
-            emitError(funcOp->getLoc()) << "Failed to allocate DTCM addresses";
+        auto funcOps = getDispatchFunctions(getOperation());
+        if (failed(funcOps))
             return signalPassFailure();
+
+        for (auto funcOp : *funcOps) {
+            Pool dtcmPool(HwInfo::dtcm_size - HwInfo::css_reserved_dtcm_size, 0, 4);
+
+            if (failed(allocateAddresses(funcOp, dtcmPool, syna::torq_hl::MemorySpace::Dtcm))) {
+                emitError(funcOp->getLoc()) << "Failed to allocate DTCM addresses";
+                return signalPassFailure();
+            }
+
+            // FIXME: here we all allocations to be at the begining of the pool
+            // so that we end up using only address 0 for the ITCM which is the
+            // only addrees where the compiled dispatches can currently run
+            Pool itcmPool(HwInfo::itcm_size, 0, 4, 8 * 1024);
+
+            if (failed(allocateAddresses(funcOp, itcmPool, syna::torq_hl::MemorySpace::Itcm))) {
+                emitError(funcOp->getLoc()) << "Failed to allocate ITCM addresses";
+                return signalPassFailure();
+            };
         }
-
-        // FIXME: here we all allocations to be at the begining of the pool
-        // so that we end up using only address 0 for the ITCM which is the
-        // only addrees where the compiled dispatches can currently run
-        Pool itcmPool(HwInfo::itcm_size, 0, 4, 8 * 1024);
-
-        if (failed(allocateAddresses(funcOp, itcmPool, syna::torq_hl::MemorySpace::Itcm))) {
-            emitError(funcOp->getLoc()) << "Failed to allocate ITCM addresses";
-            return signalPassFailure();
-        };
-        if (failed(allocateXramAddresses(funcOp))) {
+        if (failed(allocateXramAddresses(*funcOps))) {
             llvm::errs() << "Failed to allocate XRAM addresses\n";
             return signalPassFailure();
         }
@@ -1891,7 +1928,7 @@ createAssignLramAddressesPass(bool replan, int64_t lramSize) {
     return std::make_unique<AssignLramAddressesPass>(AssignLramAddressesOptions{replan, lramSize});
 }
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createAssignDtcmItcmXramAddressesPass() {
+std::unique_ptr<OperationPass<ModuleOp>> createAssignDtcmItcmXramAddressesPass() {
     return std::make_unique<AssignDtcmItcmXramAddressesPass>();
 }
 

@@ -514,8 +514,7 @@ def OverlapNSSCodeLoads :
 }
 
 def AssignNSSProgramsAddresses :
-    InterfacePass<"torq-assign-nss-programs-addresses",
-         "mlir::FunctionOpInterface"> {
+    Pass<"torq-assign-nss-programs-addresses", "mlir::ModuleOp"> {
   let summary = "Measure NSS program sizes and assign their XRAM addresses";
   let description = [{
     Compiles each NSS program once to measure its real block sizes, shrinks the
@@ -523,7 +522,8 @@ def AssignNSSProgramsAddresses :
 
     The measuring compile serializes the lowered torq_hw tasks, so the pass must
     run after ConvertNssProgramToTorqHw and ResolveAddresses. It runs immediately
-    before CompileNSSInvocations.
+    before CompileNSSInvocations. The functions of an executable with several exports
+    pack their programs one after another in the one reserved range.
   }];
   let constructor =
       "mlir::syna::torq::createAssignNSSProgramsAddressesPass()";
@@ -593,8 +593,7 @@ def AssignLramAddresses :
 }
 
 def AssignDtcmItcmXramAddresses :
-    InterfacePass<"torq-assign-dtcm-itcm-xram-addresses",
-         "mlir::FunctionOpInterface"> {
+    Pass<"torq-assign-dtcm-itcm-xram-addresses", "mlir::ModuleOp"> {
   let summary = "Assign addresses to all ops that declare regions in DTCM, ITCM, and XRAM";
   let constructor =
       "mlir::syna::torq::createAssignDtcmItcmXramAddressesPass()";

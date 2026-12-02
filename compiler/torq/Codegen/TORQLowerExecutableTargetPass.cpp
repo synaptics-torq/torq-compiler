@@ -378,13 +378,13 @@ void addNssPostAssignLramAddressesPasses(OpPassManager &pm) {
         // size slice code sections to their compiled programs so the XRAM layout
         // does not reserve the outlining upper bound for every invocation
         funcPm.addPass(createSizeSliceCodeSectionsPass());
-
-        // assign addresses to DTCM, ITCM, and XRAM
-        funcPm.addPass(createAssignDtcmItcmXramAddressesPass());
-
-        // compile slice programs
-        funcPm.addPass(createCompileSliceInvocationsPass());
     }
+
+    // assign addresses to DTCM, ITCM, and XRAM (one XRAM layout for all functions)
+    pm.addPass(createAssignDtcmItcmXramAddressesPass());
+
+    // compile slice programs
+    pm.nest<func::FuncOp>().addPass(createCompileSliceInvocationsPass());
 
     // create globals for all objects used in the function
     pm.addPass(createCreateGlobalsPass());
@@ -423,19 +423,21 @@ void addNssPostAssignLramAddressesPasses(OpPassManager &pm) {
         if (clEnableDmaChannelPairing) {
             funcPm.addPass(createPairDmaChannelsPass());
         }
-
-        // measure the actual NSS program sizes and assign their XRAM addresses
-        funcPm.addPass(createAssignNSSProgramsAddressesPass());
-
-        // after the NSS block sizes are measured, so that each code block load is profiled with
-        // the size it really transfers
-        if (clEnableTorqProfiling) {
-            funcPm.addPass(createProfilingPass());
-        }
-
-        // compile NSS programs
-        funcPm.addPass(createCompileNSSInvocationsPass());
     }
+
+    // measure the actual NSS program sizes and assign their XRAM addresses
+    pm.addPass(createAssignNSSProgramsAddressesPass());
+
+    auto &funcPm = pm.nest<func::FuncOp>();
+
+    // after the NSS block sizes are measured, so that each code block load is profiled with
+    // the size it really transfers
+    if (clEnableTorqProfiling) {
+        funcPm.addPass(createProfilingPass());
+    }
+
+    // compile NSS programs
+    funcPm.addPass(createCompileNSSInvocationsPass());
 }
 
 void addNssPasses(OpPassManager &pm) {
@@ -515,16 +517,6 @@ void addSlicePassesAfterTileAndFuse(OpPassManager &pm, SliceBufferSharing sliceB
         pm, false, /*isRealPipeline=*/true, sliceBufferSharing
     );
     addNssPostAssignLramAddressesPasses(pm);
-}
-
-FailureOr<func::FuncOp> getDispatchFunction(ModuleOp moduleOp) {
-    auto funcOps = moduleOp.getOps<func::FuncOp>();
-
-    if (std::distance(funcOps.begin(), funcOps.end()) != 1) {
-        return moduleOp.emitOpError("expected a single function in the module");
-    }
-
-    return *funcOps.begin();
 }
 
 LogicalResult saveDebugInfo(FunctionOpInterface op, const std::string &outputPath) {
@@ -668,13 +660,16 @@ struct TORQLowerExecutableTargetPass
         LLVM_DEBUG({ llvm::dbgs() << "Lowering dispatch " << getOperation().getSymName() << "\n"; }
         );
 
-        // find the dispatch function we are processing
-        auto maybeDispatchFuncOp = getDispatchFunction(getOperation());
-        if (failed(maybeDispatchFuncOp)) {
+        // find the dispatch functions we are processing, one per export (ADR0010)
+        auto dispatchFuncOps = getDispatchFunctions(getOperation());
+        if (failed(dispatchFuncOps)) {
             return signalPassFailure();
         }
 
-        auto dispatchName = maybeDispatchFuncOp->getName().str();
+        auto executableOp = getOperation()->getParentOfType<IREE::HAL::ExecutableOp>();
+        auto dispatchName = dispatchFuncOps->size() == 1 || !executableOp
+                                ? dispatchFuncOps->front().getName().str()
+                                : executableOp.getSymName().str();
 
         // Create a shared DefaultTimingManager so that --mlir-timing instruments both
         // inner PassManagers in the same timing tree.
@@ -691,7 +686,7 @@ struct TORQLowerExecutableTargetPass
 
         // distribute the work to the workgroups (we have only one at the moment)
         PassManager distributeToWorkgroupsPipeline(
-            getOperation().getContext(), maybeDispatchFuncOp->getOperationName()
+            getOperation().getContext(), func::FuncOp::getOperationName()
         );
         if (clShowPassProgress) {
             distributeToWorkgroupsPipeline.addInstrumentation(
@@ -703,11 +698,12 @@ struct TORQLowerExecutableTargetPass
         distributeToWorkgroupsPipeline.enableTiming(timingScope);
         if (failed(mlir::applyPassManagerCLOptions(distributeToWorkgroupsPipeline)))
             return signalPassFailure();
-        if (failed(distributeToWorkgroupsPipeline.run(*maybeDispatchFuncOp))) {
-            return signalPassFailure();
+        for (auto funcOp : *dispatchFuncOps) {
+            if (failed(distributeToWorkgroupsPipeline.run(funcOp))) {
+                return signalPassFailure();
+            }
+            resolveWorkgroupCountRegion(funcOp);
         }
-
-        resolveWorkgroupCountRegion(*maybeDispatchFuncOp);
 
         auto runPipeline = [&](function_ref<void(OpPassManager &)> addPasses) {
             PassManager pipeline(getOperation().getContext(), getOperation().getOperationName());
@@ -730,9 +726,11 @@ struct TORQLowerExecutableTargetPass
         }
 
         if (!clDebugInfo.empty()) {
-            // look the function up again: runAfterTileAndFuse may have replaced it
-            if (failed(saveDebugInfo(*getDispatchFunction(getOperation()), clDebugInfo))) {
-                return signalPassFailure();
+            // look the functions up again: runAfterTileAndFuse may have replaced them
+            for (auto funcOp : getOperation().getOps<func::FuncOp>()) {
+                if (failed(saveDebugInfo(funcOp, clDebugInfo))) {
+                    return signalPassFailure();
+                }
             }
         }
     }
