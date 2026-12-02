@@ -45,10 +45,10 @@ void CheckCssStackSizePass::runOnOperation() {
         totalAllocs += getEncodedTotalSizeBytes(allocaOp.getResult().getType());
     });
 
-    if (totalAllocs > HwInfo::css_stack_size) {
-        getOperation().emitError()
-            << "CSS program allocations of " << totalAllocs
-            << " bytes exceed maximum CSS stack size of " << HwInfo::css_stack_size;
+    if (totalAllocs > HwInfo::css_stack_data_size) {
+        getOperation().emitError() << "CSS program allocations of " << totalAllocs
+                                   << " bytes exceed the CSS stack space for data of "
+                                   << static_cast<int>(HwInfo::css_stack_data_size) << " bytes";
         return signalPassFailure();
     }
 }

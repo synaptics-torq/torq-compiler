@@ -614,6 +614,9 @@ LogicalResult Serializer::serializeCssInvocation(torq_hl::CreateInvocationOp &cr
             case torq_hl::MemorySpace::Itcm:
                 args.push_back(argValue.getAddress() + HwInfo::css_itcm_base_address);
                 break;
+            case torq_hl::MemorySpace::Lram:
+                args.push_back(argValue.getAddress() + HwInfo::css_lram_base_address);
+                break;
             default:
                 return createInvocationOp.emitError() << "Unsupported memory space in CSS arg";
             }

@@ -207,6 +207,9 @@ The cases of ``tosa_ops`` and ``linalg_ops`` must run on the NPU: they are compi
 ``--torq-disable-host --torq-disable-css``, so a change that moves them to the host fails. Files
 that need the host or the CSS go in ``tosa_ops_host_css/`` (or ``linalg_ops_host_css/``).
 
+Files that must run on the CSS go in ``css_ops/``. ``tests/runtime/test_css_mpact.py`` compiles
+them with ``--torq-disable-slices`` and has a list of the file names: add the new name there.
+
 ### A model and its layers
 
 The model tests turn a model into one test for the full model and one test per layer (or block).

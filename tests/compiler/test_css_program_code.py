@@ -32,15 +32,18 @@ def test_css_program_code_is_shared_across_invocations(request, torq_compiler, t
     (synaptics-torq/torq-compiler-dev#1615).
 
     NSS covers every op of the depthwise-conv1d model, so the activation is pinned to
-    CSS with an executor map to get a CSS program at all. The model is widened from
-    32 to 256 columns so that the activation does not fit in DTCM: DTCM tiling then
-    invokes the CSS program once per tile, and those CSS create_invocation ops must
-    all reference the same program_code value and the same XRAM address. (Linalg
+    CSS with an executor map to get a CSS program at all. A CSS program gets its data
+    in LRAM and tiles it for its stack itself, so one invocation is sufficient for data
+    that fits in LRAM. The model is widened from 32 to 4096 columns so that the input
+    and the output of the activation (1 MB) do not fit in LRAM: tile-and-fuse then
+    invokes the CSS program once per LRAM tile, and those CSS create_invocation ops
+    must all reference the same program_code value and the same XRAM address. A
+    partial tile at the end has a different shape, thus a program of its own. (Linalg
     slicing does not split ops that run on CSS.)
     """
     source = torch_ops_mlir("depthwise-conv1d-bf16-c64-w32.mlir")
-    model = tmp_path / "depthwise-conv1d-bf16-c64-w256.mlir"
-    model.write_text(source.read_text().replace("[1,64,32]", "[1,64,256]"))
+    model = tmp_path / "depthwise-conv1d-bf16-c64-w4096.mlir"
+    model.write_text(source.read_text().replace("[1,64,32]", "[1,64,4096]"))
     phases = tmp_path / "phases"
 
     # Executor-map keys are the op's `line:column` in the model file, so derive the
@@ -70,23 +73,26 @@ def test_css_program_code_is_shared_across_invocations(request, torq_compiler, t
     assert ir, "no compilation phase contained a torq_hl.program_code op"
 
     program_code_lines = [ln for ln in ir.splitlines() if "torq_hl.program_code" in ln]
-    css_invocations = re.findall(r'create_invocation "css', ir)
+    css_invocations = re.findall(r'create_invocation "(css[^"]*)"', ir)
+    css_programs = set(css_invocations)
 
-    # Exactly one program_code per CSS program (this model has a single CSS program)
-    # but multiple CSS invocations -> the code section is shared, not duplicated.
-    assert len(program_code_lines) == 1, (
-        f"expected one program_code, got {len(program_code_lines)}"
+    # Exactly one program_code per CSS program but more CSS invocations than
+    # programs -> the code section is shared, not duplicated.
+    assert len(program_code_lines) == len(css_programs), (
+        f"expected one program_code for each of the {len(css_programs)} CSS programs, "
+        f"got {len(program_code_lines)}"
     )
     assert len(css_invocations) > len(program_code_lines), (
         f"CSS code is not shared: {len(css_invocations)} invocations but "
         f"{len(program_code_lines)} program_code op(s)"
     )
 
-    # The shared code section is placed in XRAM exactly once: the single
+    # Each shared code section is placed in XRAM exactly once: every
     # program_code carries one xram_address.
     xram_assigned = [ln for ln in program_code_lines if "xram_address" in ln]
-    assert len(xram_assigned) == 1, (
-        f"expected exactly one program_code with an xram_address, got {len(xram_assigned)}"
+    assert len(xram_assigned) == len(program_code_lines), (
+        f"expected an xram_address on each of the {len(program_code_lines)} program_code "
+        f"ops, got {len(xram_assigned)}"
     )
 
     # A successful compile additionally proves each CSS create_invocation carries

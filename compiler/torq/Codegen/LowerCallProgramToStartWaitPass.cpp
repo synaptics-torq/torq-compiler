@@ -11,6 +11,7 @@
 #include "torq/Dialect/TorqHL/TorqHLDialect.h"
 #include "torq/Dialect/TorqHL/TorqHLOps.h"
 #include "torq/Utils/EncodingUtils.h"
+#include "torq/Utils/HwInfo.h"
 #include "torq/Utils/MemoryUtils.h"
 
 #include "iree/compiler/Dialect/HAL/IR/HALDialect.h"
@@ -155,6 +156,10 @@ lowerCallProgramOp(RewriterBase &rewriter, torq_hl::CallProgramOp callOp, Value 
         // The code section is shared via torq_hl.program_code; create_invocation
         // only carries the per-invocation args-addresses section.
         int64_t argsNumber = callOp.getInputs().size() + callOp.getInits().size();
+        if (argsNumber > HwInfo::css_max_args) {
+            return callOp.emitError("CSS program has ") << argsNumber << " arguments, maximum is "
+                                                        << static_cast<int>(HwInfo::css_max_args);
+        }
         invocationResultsTypes.push_back(MemRefType::get({argsNumber + 1}, rewriter.getI32Type()));
     }
 
@@ -226,14 +231,17 @@ lowerCallProgramOp(RewriterBase &rewriter, torq_hl::CallProgramOp callOp, Value 
 // of being placed side-by-side. See synaptics-torq/torq-compiler-dev#1615.
 class CallProgramPattern : public OpRewritePattern<torq_hl::CallProgramOp> {
   public:
-    CallProgramPattern(MLIRContext *ctx, llvm::DenseMap<StringAttr, Value> &itcmCodeCache)
-        : OpRewritePattern(ctx), itcmCodeCache(itcmCodeCache) {}
+    CallProgramPattern(
+        MLIRContext *ctx, llvm::DenseMap<StringAttr, Value> &itcmCodeCache, bool &hasError
+    )
+        : OpRewritePattern(ctx), itcmCodeCache(itcmCodeCache), hasError(hasError) {}
 
     LogicalResult
     matchAndRewrite(torq_hl::CallProgramOp callOp, PatternRewriter &rewriter) const override {
 
         auto importOp = callOp.getProgram().getDefiningOp<torq_hl::ImportProgramOp>();
         if (!importOp) {
+            hasError = true;
             return callOp.emitError("call_program operand is not an import_program");
         }
 
@@ -258,6 +266,7 @@ class CallProgramPattern : public OpRewritePattern<torq_hl::CallProgramOp> {
             else {
                 auto maybeProgramCode = createProgramCode(rewriter, importOp);
                 if (failed(maybeProgramCode)) {
+                    hasError = true;
                     return failure();
                 }
                 Value programCode = *maybeProgramCode;
@@ -289,11 +298,16 @@ class CallProgramPattern : public OpRewritePattern<torq_hl::CallProgramOp> {
             }
         }
 
-        return lowerCallProgramOp(rewriter, callOp, sharedItcmCode);
+        if (failed(lowerCallProgramOp(rewriter, callOp, sharedItcmCode))) {
+            hasError = true;
+            return failure();
+        }
+        return success();
     }
 
   private:
     llvm::DenseMap<StringAttr, Value> &itcmCodeCache;
+    bool &hasError;
 };
 
 // Walk `funcOp` and set `kContainsMultipleCallProgramsAttr` on every
@@ -330,10 +344,14 @@ void LowerCallProgramToStartWaitPass::runOnOperation() {
     // Walk the function and mark all for and forall loops that contain more than one call_program.
     markLoopsContainingMultipleCallProgramOps(getOperation());
 
+    bool hasError = false;
     RewritePatternSet patterns(ctx);
-    patterns.add<CallProgramPattern>(ctx, itcmCodeCache);
+    patterns.add<CallProgramPattern>(ctx, itcmCodeCache, hasError);
 
     walkAndApplyPatterns(getOperation(), std::move(patterns));
+    if (hasError) {
+        return signalPassFailure();
+    }
 }
 
 } // namespace

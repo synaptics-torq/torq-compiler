@@ -1909,6 +1909,9 @@ class AssignDtcmItcmXramAddressesPass
             return signalPassFailure();
 
         for (auto funcOp : *funcOps) {
+            // Only the 512-byte argument-table region (HwInfo::css_args_table_size) is left in
+            // DTCM outside the CSS stack; the sum of simultaneously live CSS argument tables must
+            // fit here.
             Pool dtcmPool(HwInfo::dtcm_size - HwInfo::css_reserved_dtcm_size, 0, 4);
 
             if (failed(allocateAddresses(funcOp, dtcmPool, syna::torq_hl::MemorySpace::Dtcm))) {

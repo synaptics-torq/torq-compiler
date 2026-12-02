@@ -489,8 +489,10 @@ static LogicalResult outlineGroup(OutliningGroup &group) {
 
     torq_hl::MemorySpace executorMemorySpace;
 
+    // A CSS program gets its arguments in LRAM. It copies the data of each tile to and from its
+    // stack in DTCM with the CDMA (see LowerDispatchLoadStoreToCdmaCopyPass).
     if (group.executor == torq_hl::Executor::CSS) {
-        executorMemorySpace = torq_hl::MemorySpace::Dtcm;
+        executorMemorySpace = torq_hl::MemorySpace::Lram;
     }
     else if (group.executor == torq_hl::Executor::Host) {
         executorMemorySpace = torq_hl::MemorySpace::Xram;

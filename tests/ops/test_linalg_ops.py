@@ -44,7 +44,8 @@ def case_config(request):
     need_input_type_tc = ["conv1d-matmul-fc-i8-bias-requant.mlir", "fc-i8-no-rowblock.mlir",
                           "rescale-per-channel-sliced-i32-i8.mlir",
                           "rescale-per-channel-sliced-transpose-i32-i8.mlir",
-                          "rescale-per-channel-sliced-shift-only-i32-i8.mlir"]
+                          "rescale-per-channel-sliced-shift-only-i32-i8.mlir",
+                          "rescale-per-channel-double-round-i32-i8.mlir"]
     # Tensor-only files: auto-detection finds no input type, the reshape stays in place and runs
     # as empty dispatches, which time out on aws_fpga (synaptics-torq/torq-compiler-dev#3157).
     # Same options on every runtime, so the jobs on hardware run the C model job's compile.

@@ -413,6 +413,14 @@ static void addCssLoweringPasses(OpPassManager &pipeline) {
 
     {
         FunctionLikeNest functionPassManager(modulePassManager);
+        // Tile the operation so that the data of one tile fits on the CSS stack, then move the
+        // data of each tile between the bindings (LRAM) and the stack (DTCM) with the CDMA. The
+        // i1 casts at the bindings must be in the operation first: a tile cannot go through them.
+        functionPassManager.addPass(createFoldBindingCastsIntoGenericPass);
+        functionPassManager.addPass([]() { return createDtcmTilePass(); });
+        functionPassManager.addPass(createSinkDispatchLoadStoresPass);
+        functionPassManager.addPass(createCanonicalizerPass);
+        functionPassManager.addPass(createLowerDispatchLoadStoreToCdmaCopyPass);
         addCommonTargetExecutablePreprocessingPasses(functionPassManager);
     }
 
@@ -430,6 +438,11 @@ static void addCssLoweringPasses(OpPassManager &pipeline) {
     FunctionLikeNest(modulePassManager).addPass(createLLVMCPULowerExecutableTargetPass);
 
     FunctionLikeNest(modulePassManager).addPass(createEraseHALDescriptorTypeFromMemRefPass);
+
+    // Lower the CDMA copies while the buffers have their element types: the bf16 conversion
+    // below puts a bitcast in front of the operands of the ops that it does not know, and the
+    // layout of a view cannot be read through a bitcast.
+    modulePassManager.addPass(createLowerCdmaCopyToCallPass());
 
     FunctionLikeNest(modulePassManager)
         // LinalgExt -> SCF

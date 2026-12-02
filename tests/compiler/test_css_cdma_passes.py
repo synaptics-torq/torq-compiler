@@ -514,6 +514,35 @@ func.func @main(%n: index) {
 
 
 @pytest.mark.ci
+def test_dtcm_tile_signals_failure_when_untileable_on_css(torq_compiler, tmp_path):
+    """DtcmTilePass without check-only must fail the pass on an untileable large reduction."""
+    ir = """
+#in_map = affine_map<(d0) -> (d0)>
+#out_map = affine_map<(d0) -> ()>
+func.func @main(%in: tensor<40000xi16>, %out: tensor<i16>) -> tensor<i16> {
+  %r = linalg.generic {
+      indexing_maps = [#in_map, #out_map],
+      iterator_types = ["reduction"]}
+      ins(%in : tensor<40000xi16>) outs(%out : tensor<i16>) {
+    ^bb0(%x: i16, %acc: i16):
+      %s = arith.addi %x, %acc : i16
+      linalg.yield %s : i16
+  } -> tensor<i16>
+  return %r : tensor<i16>
+}
+"""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "dtcm-tile-fail",
+        ir,
+        "builtin.module(func.func(torq-dtcm-tile))",
+        expect_ok=False,
+    )
+    assert "unable to tile operation for CSS stack" in proc.stderr, proc.stderr
+
+
+@pytest.mark.ci
 def test_fold_binding_casts_into_generic(torq_compiler, tmp_path):
     """Tensor-level i8/i1 casts at bindings must fold into the body of linalg.generic."""
     ir = """
@@ -975,3 +1004,154 @@ func.func @main(%css_inv: !torq_hl.invocation<css>) {
         expect_ok=False,
     )
     assert "NSS CDMA transfer cannot overlap an active CSS program" in proc.stderr, proc.stderr
+
+
+@pytest.mark.ci
+def test_multi_output_large_generic_compiles_on_css(torq_compiler, tmp_path):
+    """A two-output linalg.generic larger than the CSS stack must compile on CSS without host fallback."""
+    ir = """
+#map = affine_map<(d0, d1) -> (d0, d1)>
+module {
+  func.func @main(%in: tensor<1000x32xi16>) -> (tensor<1000x32xi16>, tensor<1000x32xi16>) {
+    %e0 = tensor.empty() : tensor<1000x32xi16>
+    %e1 = tensor.empty() : tensor<1000x32xi16>
+    %c1 = arith.constant 1 : i16
+    %c2 = arith.constant 2 : i16
+    %r:2 = linalg.generic {
+        indexing_maps = [#map, #map, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%in : tensor<1000x32xi16>)
+        outs(%e0, %e1 : tensor<1000x32xi16>, tensor<1000x32xi16>) {
+      ^bb0(%x: i16, %o0: i16, %o1: i16):
+        %y0 = arith.addi %x, %c1 : i16
+        %y1 = arith.addi %x, %c2 : i16
+        linalg.yield %y0, %y1 : i16, i16
+    } -> (tensor<1000x32xi16>, tensor<1000x32xi16>)
+    return %r#0, %r#1 : tensor<1000x32xi16>, tensor<1000x32xi16>
+  }
+}
+"""
+    model = tmp_path / "multi-out-css.mlir"
+    model.write_text(ir)
+    proc = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(model),
+            "-o",
+            str(tmp_path / "model.vmfb"),
+            "--torq-hw=SL2610",
+            "--torq-target-host-triple=native",
+            "--torq-disable-slices",
+            "--torq-disable-host",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+
+
+@pytest.mark.ci
+def test_large_i1_named_and_multi_output_compile_on_css(torq_compiler, tmp_path):
+    """Large i1 linalg.fill and multi-output i1 linalg.generic must compile on CSS."""
+    ir = """
+#map = affine_map<(d0) -> (d0)>
+module {
+  func.func @fill_i1(%v: i1) -> tensor<40000xi1> {
+    %e = tensor.empty() : tensor<40000xi1>
+    %r = linalg.fill ins(%v : i1) outs(%e : tensor<40000xi1>) -> tensor<40000xi1>
+    return %r : tensor<40000xi1>
+  }
+  func.func @multi_i1(%a: tensor<40000xi1>, %b: tensor<40000xi1>) -> (tensor<40000xi1>, tensor<40000xi1>) {
+    %e0 = tensor.empty() : tensor<40000xi1>
+    %e1 = tensor.empty() : tensor<40000xi1>
+    %r:2 = linalg.generic {
+        indexing_maps = [#map, #map, #map, #map],
+        iterator_types = ["parallel"]}
+        ins(%a, %b : tensor<40000xi1>, tensor<40000xi1>)
+        outs(%e0, %e1 : tensor<40000xi1>, tensor<40000xi1>) {
+      ^bb0(%x: i1, %y: i1, %o0: i1, %o1: i1):
+        %and = arith.andi %x, %y : i1
+        %or = arith.ori %x, %y : i1
+        linalg.yield %and, %or : i1, i1
+    } -> (tensor<40000xi1>, tensor<40000xi1>)
+    return %r#0, %r#1 : tensor<40000xi1>, tensor<40000xi1>
+  }
+}
+"""
+    model = tmp_path / "large-i1-css.mlir"
+    model.write_text(ir)
+    proc = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(model),
+            "-o",
+            str(tmp_path / "model.vmfb"),
+            "--torq-hw=SL2610",
+            "--torq-target-host-triple=native",
+            "--torq-disable-host",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+
+    # Also verify --torq-disable-slices converts input i8->i1 casts to linalg.generic before tiling.
+    transpose_ir = """
+module {
+  func.func @transpose_i1(%a: tensor<200x200xi1>) -> tensor<200x200xi1> {
+    %e = tensor.empty() : tensor<200x200xi1>
+    %r = linalg.transpose ins(%a : tensor<200x200xi1>) outs(%e : tensor<200x200xi1>) permutation = [1, 0]
+    return %r : tensor<200x200xi1>
+  }
+}
+"""
+    t_model = tmp_path / "transpose-i1-css.mlir"
+    t_model.write_text(transpose_ir)
+    t_proc = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(t_model),
+            "-o",
+            str(tmp_path / "transpose.vmfb"),
+            "--torq-hw=SL2610",
+            "--torq-target-host-triple=native",
+            "--torq-disable-slices",
+            "--torq-disable-host",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert t_proc.returncode == 0, f"transpose compile failed:\n{t_proc.stderr}"
+
+
+@pytest.mark.ci
+def test_lower_call_program_signals_failure_on_too_many_css_args(torq_compiler, tmp_path):
+    """LowerCallProgramToStartWaitPass must signal pass failure when CSS args exceed css_max_args."""
+    num_inputs = 128
+    inputs = ", ".join(["%buf"] * num_inputs)
+    input_types = ", ".join(["memref<4xi8, #torq_hl.memory_space<lram>>"] * num_inputs)
+    ir = f"""
+module {{
+  hal.executable private @css_prog {{
+    hal.executable.binary @code <
+      format = "css",
+      data = dense<[1, 2, 3, 4]> : vector<4xi8>
+    >
+  }}
+  func.func @main() {{
+    %buf = memref.alloc() : memref<4xi8, #torq_hl.memory_space<lram>>
+    %prog = "torq_hl.import_program"() <{{name = @css_prog}}> : () -> !torq_hl.program<css>
+    torq_hl.call_program %prog inits() inputs({inputs}) : (!torq_hl.program<css>, {input_types}) -> ()
+    return
+  }}
+}}
+"""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "too-many-css-args",
+        ir,
+        "builtin.module(func.func(torq-lower-css-calls-to-start-wait))",
+        expect_ok=False,
+    )
+    assert "maximum is 127" in proc.stderr, proc.stderr

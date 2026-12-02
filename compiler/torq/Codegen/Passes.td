@@ -758,11 +758,22 @@ def DtcmTile:
     let summary = "Tile operations to fit in DTCM";
 
     let description = [{
-        Tile operations to fit DTCM constraints
+        Tile the operations of a CSS program so that the data of one tile fits on the
+        CSS stack, which is in DTCM.
+
+        With check-only the pass does not tile. It only moves to the host the CSS
+        operations that have no tile that fits. The dispatch function uses this mode
+        before it outlines the CSS programs.
     }];
 
     let constructor =
         "mlir::syna::torq::createDtcmTilePass()";
+
+    let options = [
+        Option<"checkOnly", "check-only", "bool",
+               /*default=*/"false",
+               "Do not tile: only move to the host the operations that cannot be tiled to fit">
+    ];
 
     let dependentDialects = [
         "::mlir::linalg::LinalgDialect"
@@ -1086,7 +1097,6 @@ def UnrollLoop:
         // "::mlir::scf::SCFDialect"
     ];
 }
-
 
 def SinkDispatchLoadStores:
     InterfacePass<"torq-sink-dispatch-load-stores",

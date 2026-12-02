@@ -10,9 +10,11 @@ import tensorflow as tf
 
 @versioned_hashable_object_fixture
 def comparison_config_for_keras_full_models():
-    # int8 rounding differences add up through the layers of a full model: the largest is 10
-    # (resnet50), see MODELS
-    return {'int_tol': 10, 'int_thld': 10}
+    # int8 rounding differences add up through the layers of a full model: the largest is 11
+    # (resnet50 on sr200-v1, #3171), see MODELS. Part of it is the NPU rescale rounding once where
+    # the CSS rounds twice, so moving channels between the two changes the result:
+    # https://github.com/synaptics-torq/torq-compiler-dev/issues/3270
+    return {'int_tol': 11, 'int_thld': 11}
 
 def get_model_cases(model_name, input_shape, include_top=False, full_model=False):
     cases = []
@@ -48,7 +50,7 @@ def get_model_cases(model_name, input_shape, include_top=False, full_model=False
 # Largest difference with TFLite on main df31c0e7, the same on sl2610-v1 and sr200-v1, with no
 # value outside the tolerance (see comparison_config_for_keras_full_models).
 MODELS = [
-    ("resnet50", (224, 224, 3), True),           # 10
+    ("resnet50", (224, 224, 3), True),           # 11 on sr200-v1 (#3171, #3270), 10 on sl2610-v1
     ("vgg16", (224, 224, 3), True),              # 5
     ("xception", (299, 299, 3), True),           # 8
     ("inceptionv3", (299, 299, 3), True),        # 5 (sl2610-v1 only, see the xfails file)

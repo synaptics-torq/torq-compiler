@@ -29,6 +29,13 @@ def get_test_cases():
             "static_mlir_model_file": MODELS_DIR / "linalg_ops" / (name + ".mlir")
         }))
 
+    # operations that the CSS program tiles to fit its stack
+    for name in ["matmul-dtcm-tile", "matmul-dtcm-tile-partial", "matmul-lram-tile"]:
+        test_cases.append(Case("css_" + name, {
+            "mlir_model_file": "static_mlir_model_file",
+            "static_mlir_model_file": MODELS_DIR / "css_ops" / (name + ".mlir")
+        }))
+
     test_cases.append(Case("keras_conv_act_model", {
         "keras_model": "conv_act_model",
         "mlir_model_file": "tflite_mlir_model_file",

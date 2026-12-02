@@ -142,7 +142,9 @@ RULES = (
                     r"|expected floating point type"),
          "The message names the dtype or op the input-stage conversion cannot lower."),
     Rule("fallback-failed", "Torq codegen",
-         re.compile(r"CSS program allocations .* exceed|failed to compile |linking command failed"),
+         re.compile(r"CSS program allocations .* exceed"
+                    r"|unable to (tile operation|find memory requirements for op) for CSS stack"
+                    r"|failed to compile |linking command failed"),
          "A CSS/Host fallback is enabled but cannot build the op; the LLVM error follows."),
     Rule("legalization", "Torq codegen",
          re.compile(r"failed to legalize operation '[a-z0-9_.]+'"),
@@ -372,7 +374,7 @@ PROBE_MAP = {
 
 # What a passing probe tells you.
 PROBE_CONCLUSIONS = {
-    "--torq-disable-slices": "the bug is in the NSS path: matcher, kernel, tiling, or memory",
+    "--torq-disable-slices": "the bug is in the slice path: matcher, kernel, or slice memory (TileAndFuse still runs when CSS is enabled)",
     "--torq-disable-slicing": "the bug is in torq-linalg-slicing",
     "--torq-disable-dispatch-fusion": "the failure is in dispatch fusion, not the op's own conversion",
     "--torq-tile-and-fuse-producers-fuse-mode=only-patterns": "the bug is in the fusion group, not the op",

@@ -162,7 +162,9 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createReplaceForLoopsWithMid
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createTorqHLTileLargeInputsPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createSwapConvertExtractSlicePass();
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createDtcmTilePass();
+// With checkOnly the pass does not tile: it only sends to the host the CSS operations that cannot
+// be tiled to fit the CSS stack. The dispatch function uses this mode, the CSS program tiles.
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createDtcmTilePass(bool checkOnly = false);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createResolveInvocationArgumentsPass();
 

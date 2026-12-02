@@ -257,8 +257,9 @@ void addCpuPasses(OpPassManager &pm, int budgetPercent = 100) {
         // mark any new operations that were created after the last time this pass was run
         funcPm.addPass(createMarkHostExecutorPass());
 
-        // tile the linalg ops or tilingInterface op before lowering to css tasks
-        funcPm.addPass(createDtcmTilePass());
+        // send to the host the operations that a CSS program cannot tile to fit its stack (the
+        // CSS program does the tiling, see addCssLoweringPasses)
+        funcPm.addPass(createDtcmTilePass(/*checkOnly=*/true));
         funcPm.addPass(createCanonicalizerPass());
     }
 
@@ -445,9 +446,8 @@ void addNssPasses(OpPassManager &pm) {
     addNssPostAssignLramAddressesPasses(pm);
 }
 
-void addSlicePassesUpToTileAndFuse(OpPassManager &pm) {
-    auto &funcPm = pm.nest<func::FuncOp>();
-
+// Bring the linalg operations to the form that the slice kernels need.
+void addSlicePreparationPasses(OpPassManager &funcPm) {
     // Decompose out-of-limits named convs that are already in NCHW/NCW form
     // (this catches every conv1d, which has no NHWC variant) before
     // OptimizeLinalgForTorq runs: the in-range conv1d sub-convs it produces
@@ -487,11 +487,21 @@ void addSlicePassesUpToTileAndFuse(OpPassManager &pm) {
     if (clEnableTransposeOptimization) {
         funcPm.addPass(createOptimizeTransposeLayoutPass());
     }
+}
 
-    // Convert tensor-level elementwise arith ops (e.g. addi, subi, andi) into
-    // explicit linalg.generic form. This makes all elementwise math uniform
-    // in Linalg, so later passes like createLinalgTilePass and pattern matching can
-    // handle them consistently.
+// TileAndFuse makes the operations fit in LRAM. It runs for the slices and for the CSS programs:
+// both keep their data in LRAM. With the slices disabled, the passes that prepare the operations
+// for the slice kernels do not run.
+void addPassesUpToTileAndFuse(OpPassManager &pm) {
+    auto &funcPm = pm.nest<func::FuncOp>();
+
+    if (!clDisableSlices) {
+        addSlicePreparationPasses(funcPm);
+    }
+
+    // Convert tensor-level elementwise arith ops (e.g. addi, trunci, extui) into
+    // explicit linalg.generic form so TileAndFuse and DtcmTilePass handle them for
+    // both slices and CSS programs (including with --torq-disable-slices).
     funcPm.addPass(mlir::createConvertElementwiseToLinalgPass());
 
     // After the NHWC->NCHW conversion, which expects unbroadcast elementwise operands.
@@ -502,15 +512,17 @@ void addSlicePassesUpToTileAndFuse(OpPassManager &pm) {
         funcPm.addPass(createCanonicalizerPass());
     }
 
-    // After the last canonicalizer before tile-and-fuse: it would fold the two transposes
-    // back into one
-    funcPm.addPass(createSplitSmallChannelTransposePass());
-    funcPm.addPass(createMarkPatternsForTileAndFusePass());
-    funcPm.addPass(createReductionTilingPass(/*longReductionsOnly=*/true));
+    if (!clDisableSlices) {
+        // After the last canonicalizer before tile-and-fuse: it would fold the two transposes
+        // back into one
+        funcPm.addPass(createSplitSmallChannelTransposePass());
+        funcPm.addPass(createMarkPatternsForTileAndFusePass());
+        funcPm.addPass(createReductionTilingPass(/*longReductionsOnly=*/true));
+    }
     funcPm.addPass(createTileAndFusePass(TorqHw::get().getSliceCount()));
 }
 
-void addSlicePassesAfterTileAndFuse(OpPassManager &pm, SliceBufferSharing sliceBufferSharing) {
+void addPassesAfterTileAndFuse(OpPassManager &pm, SliceBufferSharing sliceBufferSharing) {
     // NB: do not add passes after Tile and Fuse here, place them in
     // addPassesPostTileAndFuseUpToAssignLramAddresses, so T&F can use them too.
     addPassesPostTileAndFuseUpToAssignLramAddresses(
@@ -546,7 +558,8 @@ LogicalResult saveDebugInfo(FunctionOpInterface op, const std::string &outputPat
     return success();
 }
 
-bool usesTileAndFuse() { return !clFromPreBufferizedIR && !clDisableSlices; }
+// Only host programs need no LRAM, thus no TileAndFuse.
+bool usesTileAndFuse() { return !clFromPreBufferizedIR && (!clDisableSlices || !clDisableCSS); }
 
 // The whole pipeline, or with tile-and-fuse only up to and including TileAndFuse (see
 // runAfterTileAndFuse).
@@ -554,7 +567,7 @@ void addAllPasses(OpPassManager &pipeline) {
     pipeline.addPass(createAnalyzeTensorSizesPass());
 
     if (usesTileAndFuse()) {
-        addSlicePassesUpToTileAndFuse(pipeline);
+        addPassesUpToTileAndFuse(pipeline);
         return;
     }
 
@@ -587,7 +600,7 @@ struct TORQLowerExecutableTargetPass
 
         auto runWith = [&](SliceBufferSharing sharing) {
             return runPipeline([sharing](OpPassManager &pm) {
-                addSlicePassesAfterTileAndFuse(pm, sharing);
+                addPassesAfterTileAndFuse(pm, sharing);
             });
         };
 
@@ -754,9 +767,11 @@ void addPassesPostTileAndFuseUpToAssignLramAddresses(
     }
     funcPm.addPass(createPeelTileLoopsPass());
 
-    addPostTileAndFuseLoweringPasses(
-        funcPm, optimizeForTileAndFuse, sliceBufferSharing, budgetPercent
-    );
+    if (!clDisableSlices) {
+        addPostTileAndFuseLoweringPasses(
+            funcPm, optimizeForTileAndFuse, sliceBufferSharing, budgetPercent
+        );
+    }
 
     if (!clDisableCSS || !clDisableHost) {
         addCpuPasses(pipeline, budgetPercent);

@@ -1,1 +1,4 @@
 test_mlir_files[resize-upsample-nchw-2x4-bf16.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3141
+test_mlir_files[rescale-per-channel-double-round-i32-i8.mlir-aws_fpga-sr200-v1] synaptics-torq/torq-compiler-dev#3270
+test_mlir_files[rescale-per-channel-double-round-i32-i8.mlir-sim-sl2610-v1] synaptics-torq/torq-compiler-dev#3270
+test_mlir_files[rescale-per-channel-double-round-i32-i8.mlir-sim-sr200-v1] synaptics-torq/torq-compiler-dev#3270

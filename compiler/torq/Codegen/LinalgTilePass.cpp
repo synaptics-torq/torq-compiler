@@ -181,6 +181,37 @@ getTileMemoryRequirements(linalg::LinalgOp op, const SmallVector<int64_t> &tile)
     return totalSize;
 }
 
+// The memory for the data of all the loop nests that tiling `op` with `tile` and peeling creates:
+// the nest of the full tiles, and one nest of partial tiles for each dim that the tile size does
+// not divide. A CSS program keeps the buffers of all its loop nests on the stack at the same time.
+// Note: this assumes at most one dim has a remainder, which holds because findValidParallelTile
+// halves one dim down to 1 before moving to the next. A multi-dim tile search with remainders on
+// k dims would create 2^k peeled nests instead of 1 + k.
+static FailureOr<int>
+getPeeledTilesMemoryRequirements(linalg::LinalgOp op, const SmallVector<int64_t> &tile) {
+    auto totalSize = getTileMemoryRequirements(op, tile);
+    if (failed(totalSize)) {
+        return failure();
+    }
+
+    auto loopRanges = op.getStaticLoopRanges();
+
+    for (size_t dim = 0; dim < tile.size(); dim++) {
+        if (tile[dim] == 0 || loopRanges[dim] % tile[dim] == 0) {
+            continue;
+        }
+        SmallVector<int64_t> partialTile(tile);
+        partialTile[dim] = loopRanges[dim] % tile[dim];
+        auto partialSize = getTileMemoryRequirements(op, partialTile);
+        if (failed(partialSize)) {
+            return failure();
+        }
+        *totalSize += *partialSize;
+    }
+
+    return totalSize;
+}
+
 // find a tiling vector that used to tile srcOp ensure less than maxSize memory is required
 // to store the data, this function will always tile at least once
 // the tile found is not guaranteed to be the largest one (i.e. the optimal one)
@@ -263,7 +294,7 @@ static FailureOr<SmallVector<int64_t>> findValidParallelTile(linalg::LinalgOp sr
             return failure();
         }
 
-        auto maybeMemReq = getTileMemoryRequirements(srcOp, tileVector);
+        auto maybeMemReq = getPeeledTilesMemoryRequirements(srcOp, tileVector);
 
         if (failed(maybeMemReq)) {
             LLVM_DEBUG({ llvm::dbgs() << "Failed to compute memory requirements\n"; });
@@ -429,7 +460,6 @@ class CheckSortOpMemory : public OpRewritePattern<mlir::iree_compiler::IREE::Lin
         }
 
         int totalSize = 0;
-        int unusedAllocaSize = 0;
         for (auto result : sortOp.getResults()) {
             auto rankedType = dyn_cast<RankedTensorType>(result.getType());
             if (!rankedType || !rankedType.hasStaticShape()) {
@@ -442,41 +472,24 @@ class CheckSortOpMemory : public OpRewritePattern<mlir::iree_compiler::IREE::Lin
                 });
                 return success();
             }
-            int64_t resultSize =
+            totalSize +=
                 rankedType.getNumElements() * div_ceil(rankedType.getElementTypeBitWidth(), 8);
-            totalSize += resultSize;
-            if (result.use_empty()) {
-                unusedAllocaSize += resultSize;
-            }
         }
 
         LLVM_DEBUG({
             llvm::dbgs() << "CheckSortOpMemory: sort op total size=" << totalSize
-                         << " unusedAllocaSize=" << unusedAllocaSize << " maxSize=" << maxSize
-                         << " cssStackSize=" << HwInfo::css_stack_size << "\n";
+                         << " maxSize=" << maxSize << "\n";
         });
 
-        // Unused outputs of DPS sort ops create memref.allocas on the CSS stack.
-        // If any unused output exceeds the CSS stack size, the op cannot run on CSS.
-        if (unusedAllocaSize > HwInfo::css_stack_size) {
-            LLVM_DEBUG({
-                llvm::dbgs(
-                ) << "CheckSortOpMemory: unused outputs exceed CSS stack, falling back to Host\n";
-            });
-            rewriter.modifyOpInPlace(sortOp, [&]() {
-                setTargetExecutorAttr(sortOp, torq_hl::Executor::Host);
-            });
-            return success();
-        }
-
-        // Also check total DTCM budget
+        // All the outputs of the sort op are buffers on the CSS stack: the used ones are copied
+        // from and to LRAM, the unused ones are memref.allocas.
         if (totalSize <= maxSize) {
             return rewriter.notifyMatchFailure(sortOp, "Sort op fits in CSS memory");
         }
 
-        // Exceeds CSS DTCM budget: fall back to Host
+        // Exceeds the CSS stack: fall back to Host
         LLVM_DEBUG({
-            llvm::dbgs() << "CheckSortOpMemory: exceeds CSS DTCM memory, falling back to Host\n";
+            llvm::dbgs() << "CheckSortOpMemory: exceeds CSS stack, falling back to Host\n";
         });
         rewriter.modifyOpInPlace(sortOp, [&]() {
             setTargetExecutorAttr(sortOp, torq_hl::Executor::Host);
@@ -492,11 +505,11 @@ class CheckSortOpMemory : public OpRewritePattern<mlir::iree_compiler::IREE::Lin
 class TileLinalgOpOperation : public OpInterfaceRewritePattern<linalg::LinalgOp> {
   public:
     TileLinalgOpOperation(
-        MLIRContext *context, int maxTileSize,
-        std::optional<torq_hl::Executor> targetExecutor = std::nullopt
+        MLIRContext *context, int maxTileSize, std::optional<torq_hl::Executor> targetExecutor,
+        bool checkOnly, bool &failedToTile
     )
         : OpInterfaceRewritePattern<linalg::LinalgOp>(context), maxTileSize(maxTileSize),
-          targetExecutor(targetExecutor) {}
+          targetExecutor(targetExecutor), checkOnly(checkOnly), failedToTile(failedToTile) {}
 
     LogicalResult
     matchAndRewrite(linalg::LinalgOp srcOp, PatternRewriter &rewriter) const override {
@@ -514,53 +527,57 @@ class TileLinalgOpOperation : public OpInterfaceRewritePattern<linalg::LinalgOp>
             }
         }
 
-        // If this is an LRAM run we shouldn't need to tile anything again here.
-        if (targetExecutor.has_value() && *targetExecutor == torq_hl::Executor::Slice)
-            return rewriter.notifyMatchFailure(srcOp, "No need to tile this operation");
-
         auto maybeDataSize = getMemoryRequirements(srcOp);
 
+        // since we cannot know the memory requirements we can't run this on the NPU
         if (failed(maybeDataSize)) {
-
-            if (clDisableHost) {
-                return srcOp->emitError()
-                       << "unable to find memory requirements for op and cannot fall back to host";
-            }
-
-            // since we cannot know the memory requirements we can't run this on the NPU
-            rewriter.modifyOpInPlace(srcOp, [&]() {
-                setTargetExecutorAttr(srcOp, torq_hl::Executor::Host);
-            });
-
-            return success();
+            return moveToHost(srcOp, rewriter, "unable to find memory requirements for op");
         }
 
         if (*maybeDataSize <= maxTileSize) {
             return rewriter.notifyMatchFailure(srcOp, "No need to tile this operation");
         }
 
-        // tile the operation to fit it in maxTileSize
-        auto status = parallelTileAndPeel(srcOp, rewriter, maxTileSize, targetExecutor);
-
-        if (failed(status)) {
-
-            if (clDisableHost) {
-                return srcOp->emitError()
-                       << "unable to tile operation and cannot fall back to host";
+        // The CSS program tiles the operation: the dispatch function only makes sure that a
+        // tile that fits in maxTileSize exists.
+        if (checkOnly) {
+            if (succeeded(findValidParallelTile(srcOp, maxTileSize))) {
+                return rewriter.notifyMatchFailure(srcOp, "The CSS program tiles this operation");
             }
-
-            // since we cannot tile this we can't run it on the NPU
-            rewriter.modifyOpInPlace(srcOp, [&]() {
-                setTargetExecutorAttr(srcOp, torq_hl::Executor::Host);
-            });
         }
+        else if (succeeded(parallelTileAndPeel(srcOp, rewriter, maxTileSize, targetExecutor))) {
+            return success();
+        }
+
+        // since we cannot tile this we can't run it on the NPU
+        return moveToHost(srcOp, rewriter, "unable to tile operation");
+    }
+
+  private:
+    // Give an operation that cannot run on CSS to the host. Only the dispatch function can do
+    // this: the operation of a CSS program has no other executor.
+    LogicalResult
+    moveToHost(linalg::LinalgOp srcOp, PatternRewriter &rewriter, StringRef reason) const {
+        if (!checkOnly) {
+            failedToTile = true;
+            return srcOp->emitError() << reason << " for CSS stack";
+        }
+        if (clDisableHost) {
+            failedToTile = true;
+            return srcOp->emitError() << reason << " and cannot fall back to host";
+        }
+
+        rewriter.modifyOpInPlace(srcOp, [&]() {
+            setTargetExecutorAttr(srcOp, torq_hl::Executor::Host);
+        });
 
         return success();
     }
 
-  private:
     int maxTileSize;
     std::optional<torq_hl::Executor> targetExecutor;
+    bool checkOnly;
+    bool &failedToTile;
 };
 
 template <typename OpTy> struct TensorOpConversion : public OpRewritePattern<OpTy> {
@@ -597,13 +614,20 @@ class DtcmTilePass : public impl::DtcmTileBase<DtcmTilePass> {
 
         RewritePatternSet tilePatterns(ctx);
 
-        const uint32_t cssMem = HwInfo::dtcm_size - HwInfo::css_reserved_dtcm_size - 32;
-        tilePatterns.add<TileLinalgOpOperation>(ctx, cssMem, torq_hl::Executor::CSS);
-        tilePatterns.add<CheckSortOpMemory>(ctx, cssMem, torq_hl::Executor::CSS);
+        // the data of one tile is in buffers on the CSS stack
+        const uint32_t cssMem = HwInfo::css_stack_data_size;
+        bool failedToTile = false;
+        tilePatterns.add<TileLinalgOpOperation>(
+            ctx, cssMem, torq_hl::Executor::CSS, checkOnly, failedToTile
+        );
+        if (checkOnly) {
+            tilePatterns.add<CheckSortOpMemory>(ctx, cssMem, torq_hl::Executor::CSS);
+        }
 
         GreedyRewriteConfig config;
         config.setStrictness(GreedyRewriteStrictness::ExistingOps);
-        if (failed(applyPatternsGreedily(getOperation(), std::move(tilePatterns), config))) {
+        if (failed(applyPatternsGreedily(getOperation(), std::move(tilePatterns), config)) ||
+            failedToTile) {
             return signalPassFailure();
         }
 
@@ -613,8 +637,8 @@ class DtcmTilePass : public impl::DtcmTileBase<DtcmTilePass> {
 
 } // namespace
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createDtcmTilePass() {
-    return std::make_unique<DtcmTilePass>();
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createDtcmTilePass(bool checkOnly) {
+    return std::make_unique<DtcmTilePass>(DtcmTileOptions{checkOnly});
 }
 
 } // namespace mlir::syna::torq

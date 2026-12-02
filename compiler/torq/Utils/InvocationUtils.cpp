@@ -522,6 +522,8 @@ getExecutorBaseAddress(torq_hl::Executor executor, torq_hl::MemorySpace memorySp
             return HwInfo::css_dtcm_base_address;
         case torq_hl::MemorySpace::Itcm:
             return HwInfo::css_itcm_base_address;
+        case torq_hl::MemorySpace::Lram:
+            return HwInfo::css_lram_base_address;
         default:
             return std::nullopt;
         }

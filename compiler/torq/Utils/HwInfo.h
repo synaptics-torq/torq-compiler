@@ -52,14 +52,27 @@ struct HwInfo {
         css_itcm_base_address =
             0x00000000, // REG_ADDR__TORQ_CV_ITCM in torq-hw/reg/torq_regs_css_view.h
         css_dtcm_base_address =
-            0x00010000,       // REG_ADDR__TORQ_CV_DTCM in torq-hw/reg/torq_regs_css_view.h,
-        css_stack_size = 512, // size of the CSS stack in bytes
+            0x00010000, // REG_ADDR__TORQ_CV_DTCM in torq-hw/reg/torq_regs_css_view.h,
+        css_lram_base_address =
+            0x20000000, // REG_ADDR__TORQ_CV_LRAM in torq-hw/reg/torq_regs_css_view.h
 #ifdef CSS_ENABLE_PRINT_DEBUG_BUFFER
         css_debug_buffer_size =
             16, // size of the CSS debug buffer in bytes (must be multiple of 16)
 #else
         css_debug_buffer_size = 0,
 #endif
+        // NSS writes the table of the argument addresses of a CSS program at the start of the
+        // DTCM: one word for the count and one word for each argument.
+        css_max_args = 127,
+        css_args_table_size = 4 * (css_max_args + 1),
+        // The CSS stack takes the rest of the DTCM. A CSS program moves its data between its
+        // arguments in LRAM and buffers on its stack with the CDMA.
+        css_stack_size = dtcm_size - css_debug_buffer_size - css_args_table_size,
+        // The part of the stack that is kept for the call frames of the kernel, of the program
+        // and of the library functions, and for the alignment padding of the data buffers. The
+        // data buffers of the program can use the remainder.
+        css_stack_frames_size = 2048,
+        css_stack_data_size = css_stack_size - css_stack_frames_size,
         css_reserved_dtcm_size =
             css_stack_size + css_debug_buffer_size, // size of the DTCM reserved for CSS in bytes
         nss_max_program_size = 0x280,               // maximum size of a NSS program in bytes

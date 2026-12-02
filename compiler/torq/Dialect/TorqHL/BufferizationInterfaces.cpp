@@ -8,6 +8,7 @@
 
 #include "torq/Dialect/TorqHL/TorqHLDialect.h"
 #include "torq/Dialect/TorqHL/TorqHLOps.h"
+#include "torq/Utils/EncodingUtils.h"
 #include "torq/Utils/MemoryUtils.h"
 
 #include "iree/compiler/Dialect/HAL/IR/HALTypes.h"
@@ -292,6 +293,124 @@ struct ImportProgramOpBufferizableOpInterface
     }
 };
 
+// True when the program of `callOp` can read its argument `index` (the inits are first, then the
+// inputs). Without a matching-size access list on the program, every argument counts as read.
+static bool programReadsArg(torq_hl::CallProgramOp callOp, unsigned index) {
+    auto importOp = callOp.getProgram().getDefiningOp<torq_hl::ImportProgramOp>();
+    ArrayAttr accesses = importOp ? importOp.getArgAccessesAttr() : ArrayAttr();
+    size_t numArgs = callOp.getInits().size() + callOp.getInputs().size();
+    if (!accesses || accesses.size() != numArgs) {
+        return true;
+    }
+    auto access = cast<torq_hl::ArgAccessBitfieldAttr>(accesses[index]).getValue();
+    return bitEnumContainsAny(access, torq_hl::ArgAccessBitfield::Read);
+}
+
+// Copy `from` to `to` with the copy function of the bufferization, if there is one.
+static LogicalResult copyBuffer(
+    RewriterBase &rewriter, Location loc, Value from, Value to, const BufferizationOptions &options
+) {
+    if (options.memCpyFn) {
+        return options.memCpyFn(rewriter, loc, from, to);
+    }
+    memref::CopyOp::create(rewriter, loc, from, to);
+    return success();
+}
+
+// Allocate a dense buffer with the shape, the element type and the memory space of `buffer`. Copy
+// `buffer` to it if `copyData` is set.
+static FailureOr<Value> createDenseCopy(
+    RewriterBase &rewriter, Location loc, Value buffer, bool copyData,
+    const BufferizationOptions &options
+) {
+    auto type = cast<MemRefType>(buffer.getType());
+    auto denseType = MemRefType::get(
+        type.getShape(), type.getElementType(), MemRefLayoutAttrInterface{},
+        createDenseEncoding(type, getEncodingMemorySpace(type))
+    );
+    FailureOr<Value> dense =
+        options.allocationFn
+            ? options.allocationFn(rewriter, loc, denseType, {}, options.bufferAlignment)
+            : FailureOr<Value>(memref::AllocOp::create(rewriter, loc, denseType).getResult());
+    if (failed(dense) || (copyData && failed(copyBuffer(rewriter, loc, buffer, *dense, options)))) {
+        return failure();
+    }
+    return dense;
+}
+
+// The buffer that a CSS program gets for the argument buffer `buffer`: the buffer itself when its
+// data is one dense block, else a dense copy (see createDenseCopy).
+static FailureOr<Value> createCssArgBuffer(
+    RewriterBase &rewriter, Location loc, Value buffer, bool copyData,
+    const BufferizationOptions &options
+) {
+    auto type = cast<MemRefType>(buffer.getType());
+    if (!type.hasStaticShape()) {
+        return emitError(loc, "CSS program arguments must have static shapes");
+    }
+    if (isContiguousRowMajor(type) && hasDenseEncoding(type)) {
+        return buffer;
+    }
+    return createDenseCopy(rewriter, loc, buffer, copyData, options);
+}
+
+// Bufferize the call of a CSS program. The program gets only the address of each argument, and
+// it uses the data as one dense block. Thus an argument buffer with gaps between its elements (a
+// strided view) is replaced with a dense buffer: the data is copied to it before the call if the
+// program reads the argument, and copied back after the call if the argument is an init.
+static LogicalResult bufferizeCssCall(
+    torq_hl::CallProgramOp callOp, RewriterBase &rewriter, const BufferizationOptions &options,
+    BufferizationState &state
+) {
+    if (!bufferization::hasTensorSemantics(callOp)) {
+        return callOp.emitError("op has not tensor semantics");
+    }
+
+    Location loc = callOp.getLoc();
+    SmallVector<Value> operands{callOp.getProgram()};
+    SmallVector<Value> resultBuffers;
+    SmallVector<std::pair<Value, Value>> copiesBack;
+
+    for (auto [index, arg] : llvm::enumerate(callOp->getOperands().drop_front())) {
+        bool isTensor = isa<TensorType>(arg.getType());
+        FailureOr<Value> buffer =
+            isTensor ? getBuffer(rewriter, arg, options, state) : FailureOr<Value>(arg);
+        if (failed(buffer)) {
+            return callOp.emitError("unable to bufferize argument");
+        }
+
+        FailureOr<Value> argBuffer =
+            createCssArgBuffer(rewriter, loc, *buffer, programReadsArg(callOp, index), options);
+        if (failed(argBuffer)) {
+            return failure();
+        }
+        operands.push_back(*argBuffer);
+
+        // the inits are the first arguments
+        if (index >= callOp.getInits().size()) {
+            continue;
+        }
+        if (isTensor) {
+            resultBuffers.push_back(*buffer);
+        }
+        if (*argBuffer != *buffer) {
+            copiesBack.push_back({*argBuffer, *buffer});
+        }
+    }
+
+    torq_hl::CallProgramOp::create(rewriter, loc, TypeRange{}, operands, callOp->getAttrs());
+
+    for (auto [from, to] : copiesBack) {
+        if (failed(copyBuffer(rewriter, loc, from, to, options))) {
+            return failure();
+        }
+    }
+
+    bufferization::replaceOpWithBufferizedValues(rewriter, callOp, resultBuffers);
+
+    return success();
+}
+
 struct CallProgramOpBufferizableOpInterface
     : public bufferization::DstBufferizableOpInterfaceExternalModel<
           CallProgramOpBufferizableOpInterface, torq_hl::CallProgramOp> {
@@ -300,7 +419,14 @@ struct CallProgramOpBufferizableOpInterface
         Operation *op, RewriterBase &rewriter, const BufferizationOptions &options,
         BufferizationState &state
     ) const {
-        return bufferizeOp<torq_hl::CallProgramOp>(op, rewriter, options, state);
+        auto callOp = cast<torq_hl::CallProgramOp>(op);
+
+        // the runtime copies the strided arguments of a host program to and from dense buffers
+        if (callOp.getProgram().getType().getExecutor() != torq_hl::Executor::CSS) {
+            return bufferizeOp<torq_hl::CallProgramOp>(op, rewriter, options, state);
+        }
+
+        return bufferizeCssCall(callOp, rewriter, options, state);
     }
 };
 
