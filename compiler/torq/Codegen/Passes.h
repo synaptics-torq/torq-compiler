@@ -73,6 +73,10 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createCoalesceElementwiseCha
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createFuseTransposeIntoGroupPass();
 
 std::unique_ptr<OperationPass<ModuleOp>> createTORQLowerExecutableTargetPass();
+std::unique_ptr<OperationPass<iree_compiler::IREE::HAL::ExecutableVariantOp>>
+createAnnotateBatchSizesPass();
+std::unique_ptr<OperationPass<iree_compiler::IREE::HAL::ExecutableVariantOp>>
+createFinalizeBatchSizesPass();
 
 std::unique_ptr<OperationPass<func::FuncOp>>
 createExecutorAssignmentPass(StringRef executorMapPath = "");

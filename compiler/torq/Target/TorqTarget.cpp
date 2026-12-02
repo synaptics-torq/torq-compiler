@@ -15,6 +15,7 @@
 #include "torq/Utils/MemoryUtils.h"
 #include "torq_executable_def_builder.h"
 
+#include "iree/compiler/Codegen/Common/Passes.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
 #include "iree/compiler/Dialect/HAL/Target/TargetRegistry.h"
 #include "iree/compiler/PluginAPI/Client.h"
@@ -25,6 +26,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -36,6 +38,8 @@
 #define DEBUG_TYPE "iree-torq-target"
 
 namespace mlir::syna::torq {
+
+extern llvm::cl::list<int64_t> clBatchSizes;
 
 class TorqTargetDevice : public iree_compiler::IREE::HAL::TargetDevice {
   public:
@@ -98,7 +102,19 @@ class TorqTargetBackend : public IREE::HAL::TargetBackend {
 
     void buildConfigurationPassPipeline(
         IREE::HAL::ExecutableTargetAttr targetAttr, OpPassManager &passManager
-    ) override {}
+    ) override {
+        // One static export per --torq-batch-sizes size (ADR0011).
+        if (clBatchSizes.empty()) {
+            return;
+        }
+        passManager.addPass(createAnnotateBatchSizesPass());
+        passManager.addPass(iree_compiler::createSpecializeExportsPass());
+        OpPassManager &modulePassManager = passManager.nest<ModuleOp>();
+        modulePassManager.addPass(mlir::createCanonicalizerPass());
+        modulePassManager.addPass(mlir::createCSEPass());
+        passManager.addPass(createFinalizeBatchSizesPass());
+        passManager.nest<ModuleOp>().addPass(mlir::createCanonicalizerPass());
+    }
 
     void buildTranslationPassPipeline(
         IREE::HAL::ExecutableTargetAttr targetAttr, OpPassManager &passManager

@@ -16,6 +16,8 @@ iree_cc_library(
     MLIRAsmParser
     MLIRIR
     MLIRSupport
+    MLIRTransforms
+    iree::compiler::Codegen::Common
     iree::compiler::Dialect::HAL::Target
     iree::target::torq::Codegen
     iree::base::internal::flatcc::building

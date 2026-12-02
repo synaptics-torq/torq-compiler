@@ -71,6 +71,7 @@ set(sources
     ScalarsToTensorsPass.cpp
     SegmentNSSProgramsPass.cpp
     SinkDispatchLoadStoresPass.cpp
+    SpecializeBatchSizesPass.cpp
     SplitConstantsPass.cpp
     ScheduleSliceProgramsPass.cpp
     TORQLowerExecutableTargetPass.cpp
@@ -106,11 +107,13 @@ iree_cc_library(
     ::PassesIncGen
     MLIRSupport
     iree::compiler::Codegen::Common::TransformDialectInterpreterPass
+    iree::compiler::Dialect::TensorExt::IR
     iree::compiler::Codegen::Dialect::Codegen::IR::IREECodegenDialect
     iree::compiler::Dialect::HAL::IR
     iree::compiler::Dialect::HAL::IR::HALDialect
     iree::compiler::Dialect::LinalgExt::IR
     iree::compiler::Dialect::LinalgExt::Transforms
+    iree::compiler::Dialect::Util::IR
     iree::compiler::Dialect::Util::Transforms
     iree::compiler::Utils
     iree::compiler::plugins::target::LLVMCPU::LLVMIRPasses

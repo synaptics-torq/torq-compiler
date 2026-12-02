@@ -13,6 +13,27 @@ include "mlir/Pass/PassBase.td"
 // TORQ passes (keep alphabetical)
 //===---------------------------------------------------------------------===//
 
+def AnnotateBatchSizes
+    : Pass<"torq-annotate-batch-sizes", "mlir::iree_compiler::IREE::HAL::ExecutableVariantOp"> {
+
+  let summary = "Annotate dispatches with one specialization range per --torq-batch-sizes size";
+
+  let description = [{
+    For each dispatch with a dynamic input size (the batched dim), marks a root
+    op whose dynamic iteration dims are all the batched dim with
+    `iree_codegen.specialization_ranges`, one range list per size, for
+    `iree-codegen-specialize-exports` (ADR0011). Fails on a dispatch whose
+    inputs have more than one dynamic size.
+  }];
+
+  let constructor = "mlir::syna::torq::createAnnotateBatchSizesPass()";
+
+  let dependentDialects = [
+    "mlir::iree_compiler::IREE::Codegen::IREECodegenDialect",
+    "mlir::iree_compiler::IREE::Util::UtilDialect"
+  ];
+}
+
 def AnalyzeTensorSizes
     : Pass<"torq-analyze-tensor-sizes", "ModuleOp"> {
 
@@ -242,6 +263,27 @@ def MapBindings
     let dependentDialects = ["iree_compiler::IREE::HAL::HALDialect",
                              "syna::torq_hl::TorqHLDialect",
                              "mlir::memref::MemRefDialect"];
+}
+
+def FinalizeBatchSizes
+    : Pass<"torq-finalize-batch-sizes", "mlir::iree_compiler::IREE::HAL::ExecutableVariantOp"> {
+
+  let summary = "Make specialized exports static and fail calls with unsupported sizes";
+
+  let description = [{
+    Runs after `iree-codegen-specialize-exports` and canonicalization. Gives
+    the bindings of every specialized export static types, taking output sizes
+    from the stored values, and fails if a size is not derived from the
+    batched dim. The dynamic fallback export gets an empty body and a workload
+    count region that fails the call in host code (ADR0011).
+  }];
+
+  let constructor = "mlir::syna::torq::createFinalizeBatchSizesPass()";
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::iree_compiler::IREE::Util::UtilDialect"
+  ];
 }
 
 def LowerArithConstants

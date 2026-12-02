@@ -11,7 +11,9 @@
 #include "torq/Dialect/TorqHL/TorqHLDialect.h"
 #include "torq/Dialect/TorqHW/TorqHWDialect.h"
 
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
 #include "iree/compiler/Dialect/HAL/IR/HALDialect.h"
+#include "iree/compiler/Dialect/Util/IR/UtilDialect.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -31,6 +33,7 @@ namespace mlir::syna::torq {
 #define GEN_PASS_DEF_ADDDEALLOCATION
 #define GEN_PASS_DEF_ALIGNSTRIDE2CONVPOOLPADDING
 #define GEN_PASS_DEF_ANALYZETENSORSIZES
+#define GEN_PASS_DEF_ANNOTATEBATCHSIZES
 #define GEN_PASS_DEF_ANNOTATEDMAANDSLICECYCLES
 #define GEN_PASS_DEF_ASSIGNDTCMITCMXRAMADDRESSES
 #define GEN_PASS_DEF_ASSIGNLRAMADDRESSES
@@ -52,6 +55,7 @@ namespace mlir::syna::torq {
 #define GEN_PASS_DEF_COMPILETIMECONSTOUTLINE
 #define GEN_PASS_DEF_COMPILETIMECONSTSTUBS
 #define GEN_PASS_DEF_CREATEGLOBALS
+#define GEN_PASS_DEF_FINALIZEBATCHSIZES
 #define GEN_PASS_DEF_DTCMTILE
 #define GEN_PASS_DEF_TORQHLTILELARGEINPUTS
 #define GEN_PASS_DEF_SWAPCONVERTEXTRACTSLICE
