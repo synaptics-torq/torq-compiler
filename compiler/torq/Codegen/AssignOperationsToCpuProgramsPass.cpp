@@ -17,12 +17,15 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -266,6 +269,284 @@ static void fuseScalarConstantsInGroups(SmallVector<OutliningGroup> &groups) {
                 }
             }
         });
+    }
+}
+
+// Return the source tensor when `op` is a non-slice view op in noOutlineOps, or a null Value.
+static Value getNonSliceViewSource(Operation *op) {
+    if (auto collapseOp = dyn_cast_or_null<tensor::CollapseShapeOp>(op)) {
+        return collapseOp.getSrc();
+    }
+    if (auto expandOp = dyn_cast_or_null<tensor::ExpandShapeOp>(op)) {
+        return expandOp.getSrc();
+    }
+    if (auto reshapeOp = dyn_cast_or_null<tensor::ReshapeOp>(op)) {
+        return reshapeOp.getSource();
+    }
+    if (auto bitcastOp = dyn_cast_or_null<torq_hl::BitcastOp>(op)) {
+        return bitcastOp.getSource();
+    }
+    return {};
+}
+
+// True when `value` (walking through tensor views and torq_hl.convert) originates from a constant
+// or an LRAM tensor.
+static bool isConstantOrLramOrigin(Value value) {
+    while (true) {
+        if (auto shaped = dyn_cast<ShapedType>(value.getType());
+            shaped && getEncodingMemorySpace(shaped) == torq_hl::MemorySpace::Lram) {
+            return true;
+        }
+        Operation *defOp = value.getDefiningOp();
+        if (isa_and_nonnull<arith::ConstantOp, torq_hl::ConstOp>(defOp)) {
+            return true;
+        }
+        if (auto convertOp = dyn_cast_or_null<torq_hl::ConvertOp>(defOp)) {
+            value = convertOp.getInput();
+            continue;
+        }
+        if (auto sliceOp = dyn_cast_or_null<tensor::ExtractSliceOp>(defOp)) {
+            value = sliceOp.getSource();
+            continue;
+        }
+        if (Value viewSrc = getNonSliceViewSource(defOp)) {
+            value = viewSrc;
+            continue;
+        }
+        return false;
+    }
+}
+
+// True when `value` is consumed exclusively by `consumer` within the same block and can be reused
+// in-place as a CSS init without triggering extra LRAM copies. Rejects constants and every view
+// whose origin is a constant or an LRAM tensor (even single-use LRAM views, which may be strided
+// or alias a parent buffer). Walks through torq_hl.convert and non-slice views (collapse_shape,
+// expand_shape, reshape, torq_hl.bitcast) with full one-use/same-block checks so a shared
+// unoutlined CSS producer is not reused. Allows a single-use tensor.extract_slice of a
+// non-constant XRAM source because outlineGroup copies each tile slice into a fresh, exclusive
+// LRAM buffer.
+static bool isExclusiveCssInput(Value value, Operation *consumer) {
+    while (true) {
+        if (!value.hasOneUse() || value.getParentBlock() != consumer->getBlock()) {
+            return false;
+        }
+        Operation *defOp = value.getDefiningOp();
+        if (isa_and_nonnull<arith::ConstantOp, torq_hl::ConstOp>(defOp)) {
+            return false;
+        }
+        if (auto sliceOp = dyn_cast_or_null<tensor::ExtractSliceOp>(defOp)) {
+            return !isConstantOrLramOrigin(sliceOp.getSource());
+        }
+        if (Value viewSrc = getNonSliceViewSource(defOp)) {
+            if (isConstantOrLramOrigin(viewSrc)) {
+                return false;
+            }
+            consumer = defOp;
+            value = viewSrc;
+            continue;
+        }
+        auto convertOp = dyn_cast_or_null<torq_hl::ConvertOp>(defOp);
+        if (!convertOp) {
+            return true;
+        }
+        consumer = convertOp;
+        value = convertOp.getInput();
+    }
+}
+
+// Find a DPS input index of `op` that can safely serve as the in-place init for output `outIdx`.
+// Returns std::nullopt when no exclusive, same-type, same-map input exists.
+static std::optional<unsigned> findReusableElementwiseInput(
+    linalg::GenericOp op, unsigned outIdx, const llvm::SmallBitVector &claimedInputs
+) {
+    OpOperand *initOperand = op.getDpsInitOperand(outIdx);
+    if (op.payloadUsesValueFromOperand(initOperand)) {
+        return std::nullopt;
+    }
+
+    auto outType = dyn_cast<RankedTensorType>(initOperand->get().getType());
+    if (!outType || !outType.hasStaticShape()) {
+        return std::nullopt;
+    }
+
+    // Do not replace an init that already lives in LRAM unless it is an empty tensor.
+    if (!initOperand->get().getDefiningOp<tensor::EmptyOp>() &&
+        getEncodingMemorySpace(outType) == torq_hl::MemorySpace::Lram) {
+        return std::nullopt;
+    }
+
+    AffineMap outMap = op.getMatchingIndexingMap(initOperand);
+    if (!outMap.isPermutation()) {
+        return std::nullopt;
+    }
+
+    for (unsigned inIdx = 0, e = op.getNumDpsInputs(); inIdx < e; ++inIdx) {
+        if (claimedInputs.test(inIdx)) {
+            continue;
+        }
+        OpOperand *inOperand = op.getDpsInputOperand(inIdx);
+        if (!op.payloadUsesValueFromOperand(inOperand)) {
+            continue;
+        }
+        Value inputVal = inOperand->get();
+        if (inputVal.getType() != outType || op.getMatchingIndexingMap(inOperand) != outMap) {
+            continue;
+        }
+        if (!isExclusiveCssInput(inputVal, op)) {
+            continue;
+        }
+        return inIdx;
+    }
+
+    return std::nullopt;
+}
+
+// Build the inputs, inits, indexing maps, and deduplicated replaced inits for an in-place
+// linalg.generic copy.
+static void buildInPlaceGenericOperands(
+    linalg::GenericOp op, ArrayRef<std::optional<unsigned>> outToIn,
+    const llvm::SmallBitVector &claimedInputs, SmallVectorImpl<Value> &newInputs,
+    SmallVectorImpl<Value> &newInits, SmallVectorImpl<AffineMap> &newMaps,
+    llvm::SmallSetVector<Value, 4> &replacedInits
+) {
+    unsigned numInputs = op.getNumDpsInputs();
+    unsigned numInits = op.getNumDpsInits();
+    SmallVector<AffineMap> oldMaps = op.getIndexingMapsArray();
+
+    for (unsigned inIdx = 0; inIdx < numInputs; ++inIdx) {
+        if (claimedInputs.test(inIdx)) {
+            continue;
+        }
+        newInputs.push_back(op.getDpsInputOperand(inIdx)->get());
+        newMaps.push_back(oldMaps[inIdx]);
+    }
+
+    for (unsigned outIdx = 0; outIdx < numInits; ++outIdx) {
+        if (outToIn[outIdx]) {
+            replacedInits.insert(op.getDpsInitOperand(outIdx)->get());
+            newInits.push_back(op.getDpsInputOperand(*outToIn[outIdx])->get());
+        }
+        else {
+            newInits.push_back(op.getDpsInitOperand(outIdx)->get());
+        }
+        newMaps.push_back(oldMaps[numInputs + outIdx]);
+    }
+}
+
+// Clone the body of `oldOp` into `newOp`, remapping each claimed input arg to its init arg.
+static void cloneBodyWithInPlaceInits(
+    IRRewriter &rewriter, linalg::GenericOp oldOp, linalg::GenericOp newOp,
+    ArrayRef<std::optional<unsigned>> outToIn, const llvm::SmallBitVector &claimedInputs
+) {
+    unsigned numInputs = oldOp.getNumDpsInputs();
+    unsigned numInits = oldOp.getNumDpsInits();
+    Block &oldBody = oldOp.getRegion().front();
+    Block *newBody = rewriter.createBlock(&newOp.getRegion());
+    IRMapping bodyMap;
+
+    for (unsigned inIdx = 0; inIdx < numInputs; ++inIdx) {
+        if (claimedInputs.test(inIdx)) {
+            continue;
+        }
+        BlockArgument oldArg = oldBody.getArgument(inIdx);
+        bodyMap.map(oldArg, newBody->addArgument(oldArg.getType(), oldArg.getLoc()));
+    }
+
+    for (unsigned outIdx = 0; outIdx < numInits; ++outIdx) {
+        BlockArgument oldOutArg = oldBody.getArgument(numInputs + outIdx);
+        BlockArgument newOutArg = newBody->addArgument(oldOutArg.getType(), oldOutArg.getLoc());
+        bodyMap.map(oldOutArg, newOutArg);
+        if (outToIn[outIdx]) {
+            bodyMap.map(oldBody.getArgument(*outToIn[outIdx]), newOutArg);
+        }
+    }
+
+    rewriter.setInsertionPointToEnd(newBody);
+    for (Operation &bodyOp : oldBody) {
+        rewriter.clone(bodyOp, bodyMap);
+    }
+}
+
+// Erase dead tensor.empty or tensor.extract_slice ops whose values were replaced as inits.
+static void eraseDeadReplacedInits(IRRewriter &rewriter, ArrayRef<Value> replacedInits) {
+    for (Value oldInit : replacedInits) {
+        if (!oldInit.use_empty()) {
+            continue;
+        }
+        if (Operation *defOp = oldInit.getDefiningOp();
+            defOp && isa<tensor::EmptyOp, tensor::ExtractSliceOp>(defOp)) {
+            rewriter.eraseOp(defOp);
+        }
+    }
+}
+
+// Rewrite `op` so each output in `outToIn` reuses that DPS input as its init operand in-place.
+static linalg::GenericOp rewriteElementwiseOpInPlace(
+    linalg::GenericOp op, ArrayRef<std::optional<unsigned>> outToIn,
+    const llvm::SmallBitVector &claimedInputs
+) {
+    IRRewriter rewriter(op);
+
+    SmallVector<Value> newInputs;
+    SmallVector<Value> newInits;
+    SmallVector<AffineMap> newMaps;
+    llvm::SmallSetVector<Value, 4> replacedInits;
+    buildInPlaceGenericOperands(
+        op, outToIn, claimedInputs, newInputs, newInits, newMaps, replacedInits
+    );
+
+    auto newOp = linalg::GenericOp::create(
+        rewriter, op.getLoc(), op.getResultTypes(), newInputs, newInits, newMaps,
+        op.getIteratorTypesArray()
+    );
+    if (auto doc = op.getDocAttr()) {
+        newOp.setDocAttr(doc);
+    }
+    if (auto libCall = op.getLibraryCallAttr()) {
+        newOp.setLibraryCallAttr(libCall);
+    }
+    newOp->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+
+    cloneBodyWithInPlaceInits(rewriter, op, newOp, outToIn, claimedInputs);
+
+    rewriter.replaceOp(op, newOp.getResults());
+    eraseDeadReplacedInits(rewriter, replacedInits.getArrayRef());
+    return newOp;
+}
+
+// For single-op elementwise CSS groups, fold an exclusive same-type input into the unused init so
+// outlineProgram maps that input to the call_program init and both LRAM and DTCM reuse one buffer.
+static void reuseElementwiseInputsAsInits(SmallVector<OutliningGroup> &groups) {
+    for (auto &group : groups) {
+        if (group.executor != torq_hl::Executor::CSS) {
+            continue;
+        }
+        auto genericOp = dyn_cast<linalg::GenericOp>(group.root);
+        if (!genericOp || genericOp.getNumParallelLoops() != genericOp.getNumLoops()) {
+            continue;
+        }
+
+        unsigned numInputs = genericOp.getNumDpsInputs();
+        unsigned numInits = genericOp.getNumDpsInits();
+        llvm::SmallBitVector claimedInputs(numInputs, false);
+        SmallVector<std::optional<unsigned>> outToIn(numInits, std::nullopt);
+
+        for (unsigned outIdx = 0; outIdx < numInits; ++outIdx) {
+            auto maybeIn = findReusableElementwiseInput(genericOp, outIdx, claimedInputs);
+            if (maybeIn) {
+                claimedInputs.set(*maybeIn);
+                outToIn[outIdx] = *maybeIn;
+            }
+        }
+
+        if (!claimedInputs.any()) {
+            continue;
+        }
+
+        assert(group.toOutline.size() == 1 && group.toOutline[0] == genericOp);
+        linalg::GenericOp newOp = rewriteElementwiseOpInPlace(genericOp, outToIn, claimedInputs);
+        group.root = newOp;
+        group.toOutline[0] = newOp;
     }
 }
 
@@ -550,8 +831,9 @@ static LogicalResult outlineGroup(OutliningGroup &group) {
     SmallVector<Value> executorInits;
     SmallVector<Type> executorOutputTypes;
 
-    // create init tensors in executor memory space where the outputs of the program will be stored
-    // (we know that by construction these are not read)
+    // Create init tensors in executor memory space for the program outputs. An output remapped
+    // from an input reuses that input's buffer (read-modify-write); otherwise it gets an empty
+    // tensor.
     for (auto output : maybeOutlineResult->outputs) {
 
         // TODO: handle non-tensor inputs
@@ -675,6 +957,10 @@ void AssignOperationsToCpuProgramsPass::runOnOperation() {
         if (failed(maybeGroups)) {
             return signalPassFailure();
         }
+
+        // For elementwise CSS ops, reuse an exclusive same-type input as the init before fusing
+        // constants or empty tensors so the CSS program updates the LRAM buffer in-place.
+        reuseElementwiseInputsAsInits(*maybeGroups);
 
         // we add to each program all the scalar constant parameters so that we dont
         // need to passe them as arguments

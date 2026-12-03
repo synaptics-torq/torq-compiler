@@ -1155,3 +1155,389 @@ module {{
         expect_ok=False,
     )
     assert "maximum is 127" in proc.stderr, proc.stderr
+
+
+@pytest.mark.ci
+def test_css_elementwise_reuses_exclusive_input_as_init(torq_compiler, tmp_path):
+    """AssignOperationsToCpuPrograms reuses an exclusive elementwise input as init on CSS."""
+    ir = """
+#map = affine_map<(d0, d1) -> (d0, d1)>
+#map_b = affine_map<(d0, d1) -> (d0)>
+#map_t = affine_map<(d0, d1) -> (d1, d0)>
+#map_1d = affine_map<(d0) -> (d0)>
+module {
+  // Exclusive input %x with matching map -> reused as init (1 init, 1 input).
+  func.func @inplace_exclusive(%x: tensor<8x16xi32>, %b: tensor<8xi32>) -> tensor<8x16xi32> {
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r : tensor<8x16xi32>
+  }
+
+  // Input %x has another use -> must stay out-of-place (1 init, 2 inputs).
+  func.func @outofplace_multi_use(%x: tensor<8x16xi32>, %b: tensor<8xi32>)
+      -> (tensor<8x16xi32>, tensor<8x16xi32>) {
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r, %x : tensor<8x16xi32>, tensor<8x16xi32>
+  }
+
+  // Transpose indexing map differs from output map -> must stay out-of-place.
+  func.func @outofplace_transpose(%x: tensor<8x8xi32>) -> tensor<8x8xi32> {
+    %e = tensor.empty() : tensor<8x8xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map_t, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x : tensor<8x8xi32>)
+        outs(%e : tensor<8x8xi32>) {
+      ^bb0(%in0: i32, %out0: i32):
+        linalg.yield %in0 : i32
+    } -> tensor<8x8xi32>
+    return %r : tensor<8x8xi32>
+  }
+
+  // Constant input -> must stay out-of-place.
+  func.func @outofplace_constant(%b: tensor<8xi32>) -> tensor<8x16xi32> {
+    %c = arith.constant dense<1> : tensor<8x16xi32>
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%c, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r : tensor<8x16xi32>
+  }
+
+  // Multi-use LRAM producer behind torq_hl.convert -> must stay out-of-place.
+  func.func @outofplace_shared_convert(
+      %x_lram: tensor<8x16xi32, #torq_hl<enc mem_space = lram>>,
+      %b: tensor<8xi32>)
+      -> (tensor<8x16xi32>, tensor<8x16xi32, #torq_hl<enc mem_space = lram>>) {
+    %e_x = tensor.empty() : tensor<8x16xi32>
+    %x = torq_hl.convert out(%e_x : tensor<8x16xi32>)
+        in(%x_lram : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>)
+        {encoding = #torq_hl<enc mem_space = xram>} -> tensor<8x16xi32>
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r, %x_lram : tensor<8x16xi32>, tensor<8x16xi32, #torq_hl<enc mem_space = lram>>
+  }
+
+  // Loop-invariant input from outer block -> must stay out-of-place.
+  func.func @outofplace_loop_invariant(%x: tensor<8x16xi32>, %b: tensor<8xi32>) -> tensor<8x16xi32> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %init = tensor.empty() : tensor<8x16xi32>
+    %res = scf.for %iv = %c0 to %c2 step %c1 iter_args(%acc = %init) -> tensor<8x16xi32> {
+      %e = tensor.empty() : tensor<8x16xi32>
+      %r = linalg.generic {
+          indexing_maps = [#map, #map_b, #map],
+          iterator_types = ["parallel", "parallel"]}
+          ins(%x, %b : tensor<8x16xi32>, tensor<8xi32>)
+          outs(%e : tensor<8x16xi32>) {
+        ^bb0(%in0: i32, %in1: i32, %out0: i32):
+          %s = arith.addi %in0, %in1 : i32
+          linalg.yield %s : i32
+      } -> tensor<8x16xi32>
+      scf.yield %r : tensor<8x16xi32>
+    }
+    return %res : tensor<8x16xi32>
+  }
+
+  // Non-empty LRAM init -> must stay out-of-place.
+  func.func @outofplace_lram_init(
+      %x: tensor<8x16xi32, #torq_hl<enc mem_space = lram>>,
+      %b: tensor<8xi32>,
+      %init: tensor<8x16xi32, #torq_hl<enc mem_space = lram>>)
+      -> tensor<8x16xi32, #torq_hl<enc mem_space = lram>> {
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x, %b : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>, tensor<8xi32>)
+        outs(%init : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32, #torq_hl<enc mem_space = lram>>
+    return %r : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>
+  }
+
+  // View of an LRAM tensor -> must stay out-of-place.
+  func.func @outofplace_lram_view(
+      %x_lram: tensor<16x16xi32, #torq_hl<enc mem_space = lram>>,
+      %b: tensor<8xi32>) -> tensor<8x16xi32> {
+    %slice = tensor.extract_slice %x_lram[0, 0] [8, 16] [1, 1]
+        : tensor<16x16xi32, #torq_hl<enc mem_space = lram>>
+        to tensor<8x16xi32, #torq_hl<enc mem_space = lram>>
+    %e_x = tensor.empty() : tensor<8x16xi32>
+    %x = torq_hl.convert out(%e_x : tensor<8x16xi32>)
+        in(%slice : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>)
+        {encoding = #torq_hl<enc mem_space = xram>} -> tensor<8x16xi32>
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r : tensor<8x16xi32>
+  }
+
+  // Slice of a constant -> must stay out-of-place.
+  func.func @outofplace_slice_of_constant(%b: tensor<8xi32>) -> tensor<8x16xi32> {
+    %c = arith.constant dense<1> : tensor<16x16xi32>
+    %slice = tensor.extract_slice %c[0, 0] [8, 16] [1, 1] : tensor<16x16xi32> to tensor<8x16xi32>
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r = linalg.generic {
+        indexing_maps = [#map, #map_b, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%slice, %b : tensor<8x16xi32>, tensor<8xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32):
+        %s = arith.addi %in0, %in1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r : tensor<8x16xi32>
+  }
+
+  // View (collapse_shape) of a single-use torq_hl.convert from LRAM -> must stay out-of-place.
+  func.func @outofplace_collapse_of_lram_convert(
+      %x_lram: tensor<8x16xi32, #torq_hl<enc mem_space = lram>>) -> tensor<128xi32> {
+    %e_x = tensor.empty() : tensor<8x16xi32>
+    %x = torq_hl.convert out(%e_x : tensor<8x16xi32>)
+        in(%x_lram : tensor<8x16xi32, #torq_hl<enc mem_space = lram>>)
+        {encoding = #torq_hl<enc mem_space = xram>} -> tensor<8x16xi32>
+    %flat = tensor.collapse_shape %x [[0, 1]] : tensor<8x16xi32> into tensor<128xi32>
+    %e = tensor.empty() : tensor<128xi32>
+    %c1 = arith.constant 1 : i32
+    %r = linalg.generic {
+        indexing_maps = [#map_1d, #map_1d],
+        iterator_types = ["parallel"]}
+        ins(%flat : tensor<128xi32>)
+        outs(%e : tensor<128xi32>) {
+      ^bb0(%in0: i32, %out0: i32):
+        %s = arith.addi %in0, %c1 : i32
+        linalg.yield %s : i32
+    } -> tensor<128xi32>
+    return %r : tensor<128xi32>
+  }
+
+  // Per-iteration extract_slice of an outer-block XRAM tensor -> reused in-place (1 init, 1 input).
+  func.func @inplace_slice_of_xram_in_loop(%x: tensor<16x16xi32>, %b: tensor<8xi32>)
+      -> tensor<16x16xi32> {
+    %c0 = arith.constant 0 : index
+    %c8 = arith.constant 8 : index
+    %c16 = arith.constant 16 : index
+    %init = tensor.empty() : tensor<16x16xi32>
+    %res = scf.for %iv = %c0 to %c16 step %c8 iter_args(%acc = %init) -> tensor<16x16xi32> {
+      %slice = tensor.extract_slice %x[%iv, 0] [8, 16] [1, 1]
+          : tensor<16x16xi32> to tensor<8x16xi32>
+      %e = tensor.empty() : tensor<8x16xi32>
+      %r = linalg.generic {
+          indexing_maps = [#map, #map_b, #map],
+          iterator_types = ["parallel", "parallel"]}
+          ins(%slice, %b : tensor<8x16xi32>, tensor<8xi32>)
+          outs(%e : tensor<8x16xi32>) {
+        ^bb0(%in0: i32, %in1: i32, %out0: i32):
+          %s = arith.addi %in0, %in1 : i32
+          linalg.yield %s : i32
+      } -> tensor<8x16xi32>
+      %updated = tensor.insert_slice %r into %acc[%iv, 0] [8, 16] [1, 1]
+          : tensor<8x16xi32> into tensor<16x16xi32>
+      scf.yield %updated : tensor<16x16xi32>
+    }
+    return %res : tensor<16x16xi32>
+  }
+
+  // Two outputs sharing one tensor.empty (e.g. after CSE) -> both reuse inputs safely (2 inits, 0 inputs).
+  func.func @inplace_shared_empty(%a: tensor<8x16xi32>, %b: tensor<8x16xi32>)
+      -> (tensor<8x16xi32>, tensor<8x16xi32>) {
+    %e = tensor.empty() : tensor<8x16xi32>
+    %r:2 = linalg.generic {
+        indexing_maps = [#map, #map, #map, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%a, %b : tensor<8x16xi32>, tensor<8x16xi32>)
+        outs(%e, %e : tensor<8x16xi32>, tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %in1: i32, %out0: i32, %out1: i32):
+        %s = arith.addi %in0, %in1 : i32
+        %d = arith.subi %in0, %in1 : i32
+        linalg.yield %s, %d : i32, i32
+    } -> (tensor<8x16xi32>, tensor<8x16xi32>)
+    return %r#0, %r#1 : tensor<8x16xi32>, tensor<8x16xi32>
+  }
+
+  // Non-slice view (collapse_shape) of a multi-use tensor -> must stay out-of-place (1 init, 1 input).
+  func.func @outofplace_collapse_multi_use(%x: tensor<8x16xi32>)
+      -> (tensor<128xi32>, tensor<8x16xi32>) {
+    %flat = tensor.collapse_shape %x [[0, 1]] : tensor<8x16xi32> into tensor<128xi32>
+    %e = tensor.empty() : tensor<128xi32>
+    %c1 = arith.constant 1 : i32
+    %r = linalg.generic {
+        indexing_maps = [#map_1d, #map_1d],
+        iterator_types = ["parallel"]}
+        ins(%flat : tensor<128xi32>)
+        outs(%e : tensor<128xi32>) {
+      ^bb0(%in0: i32, %out0: i32):
+        %s = arith.addi %in0, %c1 : i32
+        linalg.yield %s : i32
+    } -> tensor<128xi32>
+    return %r, %x : tensor<128xi32>, tensor<8x16xi32>
+  }
+
+  // Input unused by the generic body -> must not be reused as init (1 init, 1 input).
+  func.func @outofplace_unused_input(%x: tensor<8x16xi32>) -> tensor<8x16xi32> {
+    %e = tensor.empty() : tensor<8x16xi32>
+    %c1 = arith.constant 1 : i32
+    %r = linalg.generic {
+        indexing_maps = [#map, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%x : tensor<8x16xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %out0: i32):
+        linalg.yield %c1 : i32
+    } -> tensor<8x16xi32>
+    return %r : tensor<8x16xi32>
+  }
+
+  // torq_hl.bitcast of a multi-use tensor -> must stay out-of-place (1 init, 1 input).
+  func.func @outofplace_bitcast_multi_use(%x: tensor<8x16xf32>)
+      -> (tensor<8x16xi32>, tensor<8x16xf32>) {
+    %bc = "torq_hl.bitcast"(%x) : (tensor<8x16xf32>) -> tensor<8x16xi32>
+    %e = tensor.empty() : tensor<8x16xi32>
+    %c1 = arith.constant 1 : i32
+    %r = linalg.generic {
+        indexing_maps = [#map, #map],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%bc : tensor<8x16xi32>)
+        outs(%e : tensor<8x16xi32>) {
+      ^bb0(%in0: i32, %out0: i32):
+        %s = arith.addi %in0, %c1 : i32
+        linalg.yield %s : i32
+    } -> tensor<8x16xi32>
+    return %r, %x : tensor<8x16xi32>, tensor<8x16xf32>
+  }
+}
+"""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "css-inplace-elementwise",
+        ir,
+        "builtin.module(torq-assign-operations-to-cpu-programs)",
+    )
+    out = proc.stdout
+
+    def get_func(name):
+        m = re.search(rf"func\.func @{name}\b.*?\n  \}}", out, re.S)
+        assert m, f"Missing function @{name} in:\n{out}"
+        return m.group(0)
+
+    def count_call_inputs(func_ir):
+        matches = re.findall(
+            r"torq_hl\.call_program %[^\n]+inits\(([^)]*)\)\s+inputs\(([^)]*)\)", func_ir
+        )
+        assert len(matches) == 1, f"Expected 1 call_program in:\n{func_ir}"
+        inits = [s.strip() for s in matches[0][0].split(",") if s.strip()]
+        inputs = [s.strip() for s in matches[0][1].split(",") if s.strip()]
+        return len(inits), len(inputs)
+
+    assert count_call_inputs(get_func("inplace_exclusive")) == (1, 1)
+    assert count_call_inputs(get_func("outofplace_multi_use")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_transpose")) == (1, 1)
+    assert count_call_inputs(get_func("outofplace_constant")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_shared_convert")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_loop_invariant")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_lram_init")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_lram_view")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_slice_of_constant")) == (1, 2)
+    assert count_call_inputs(get_func("outofplace_collapse_of_lram_convert")) == (1, 1)
+    assert count_call_inputs(get_func("inplace_slice_of_xram_in_loop")) == (1, 1)
+    assert count_call_inputs(get_func("inplace_shared_empty")) == (2, 0)
+    assert count_call_inputs(get_func("outofplace_collapse_multi_use")) == (1, 1)
+    assert count_call_inputs(get_func("outofplace_unused_input")) == (1, 1)
+    assert count_call_inputs(get_func("outofplace_bitcast_multi_use")) == (1, 1)
+
+
+@pytest.mark.ci
+def test_css_inplace_elementwise_fits_single_lram_tile_on_sr200(torq_compiler, tmp_path):
+    """A 10x55x55xi32 (121 KB) elementwise CSS op fits in one SR200 LRAM tile via in-place reuse."""
+    ir = """
+module {
+  func.func @bias_add(%x: tensor<10x55x55xi32>, %b: tensor<10xi32>) -> tensor<10x55x55xi32> {
+    %e = tensor.empty() : tensor<10x55x55xi32>
+    %r = linalg.generic {
+      indexing_maps = [
+        affine_map<(d0, d1, d2) -> (d0, d1, d2)>,
+        affine_map<(d0, d1, d2) -> (d0)>,
+        affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+      ],
+      iterator_types = ["parallel", "parallel", "parallel"]
+    } ins(%x, %b : tensor<10x55x55xi32>, tensor<10xi32>) outs(%e : tensor<10x55x55xi32>) {
+    ^bb0(%in0: i32, %in1: i32, %out0: i32):
+      %s = arith.addi %in0, %in1 : i32
+      linalg.yield %s : i32
+    } -> tensor<10x55x55xi32>
+    return %r : tensor<10x55x55xi32>
+  }
+}
+"""
+    model = tmp_path / "inplace-sr200.mlir"
+    model.write_text(ir)
+    phases = tmp_path / "phases"
+    proc = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(model),
+            "-o",
+            str(tmp_path / "model.vmfb"),
+            "--torq-hw=SR200",
+            "--torq-target-host-triple=native",
+            "--torq-disable-slices",
+            "--torq-disable-host",
+            f"--dump-compilation-phases-to={phases}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+    target_files = list(phases.glob("*executable-targets.mlir"))
+    assert len(target_files) == 1, f"Expected 1 executable-targets dump in {phases}"
+    target_ir = target_files[0].read_text()
+    # One 10x55x55xi32 LRAM argument (in-place) instead of splitting into 5x55x55xi32 tiles.
+    invocations = re.findall(r'torq_hl\.create_invocation "css_linalg\.generic_\d+"[^\n]+', target_ir)
+    inplace_invs = [
+        inv for inv in invocations if "memref<10x55x55xi32, #torq_hl<enc mem_space = lram>>" in inv
+    ]
+    assert len(inplace_invs) == 1, f"Expected 1 full-tile CSS invocation, got:\n{inplace_invs}"
+    # Only 2 buffer args (in-place 10x55x55xi32 + bias), not 3.
+    assert inplace_invs[0].count("#torq_hl.buffer<") == 2, inplace_invs[0]

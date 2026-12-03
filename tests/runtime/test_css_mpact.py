@@ -30,7 +30,12 @@ def get_test_cases():
         }))
 
     # operations that the CSS program tiles to fit its stack
-    for name in ["matmul-dtcm-tile", "matmul-dtcm-tile-partial", "matmul-lram-tile"]:
+    for name in [
+        "matmul-dtcm-tile",
+        "matmul-dtcm-tile-partial",
+        "matmul-lram-tile",
+        "elementwise-inplace-dtcm-tile",
+    ]:
         test_cases.append(Case("css_" + name, {
             "mlir_model_file": "static_mlir_model_file",
             "static_mlir_model_file": MODELS_DIR / "css_ops" / (name + ".mlir")
