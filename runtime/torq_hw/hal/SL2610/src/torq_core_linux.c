@@ -297,19 +297,21 @@ static void torq_quiesce_hardware(struct torq_module *torq_dev)
     }
 }
 
-static int torq_detach_network_domain(struct torq_module *torq_dev, struct torq_network *net)
+/*
+ * Take the NPU back from the resident network, if any: quiesce the hardware and move the device
+ * from the network's IOMMU domain back to the default one. Called with device_lock held.
+ */
+static int torq_evict_network(struct torq_module *torq_dev)
 {
+    struct torq_network *net = torq_dev->resident_network;
     int ret;
 
-    /* Verify this network is the one currently attached */
-    if (torq_dev->active_network != net) {
-        KLOGE("Network %d not currently active (active: %d)", net->network_id,
-              torq_dev->active_network ? torq_dev->active_network->network_id : 0);
-        return -EPERM;
+    if (!net) {
+        return 0;
     }
 
     if (atomic_read(&torq_dev->job_running)) {
-        KLOGE("Stopping network %d while job in flight, forcing hardware reset", net->network_id);
+        KLOGE("Evicting network %d while job in flight, forcing hardware reset", net->network_id);
     }
     torq_quiesce_hardware(torq_dev);
 
@@ -321,6 +323,7 @@ static int torq_detach_network_domain(struct torq_module *torq_dev, struct torq_
         /* Continue cleanup */
     }
 
+    torq_dev->resident_network = NULL;
     torq_dev->active_network = NULL;
     mutex_lock(&torq_dev->css_debug_lock);
     torq_dev->active_inst = NULL;
@@ -334,6 +337,11 @@ static void torq_cleanup_network_resources(struct torq_module *torq_dev, struct 
 {
     struct torq_binding_entry *binding, *binding_tmp;
     struct torq_lram_segment *segment, *tmp;
+
+    /* Stop the NPU and detach the network's domain before unmapping anything the NPU can reach */
+    if (torq_dev->resident_network == net) {
+        torq_evict_network(torq_dev);
+    }
 
     list_for_each_entry_safe(binding, binding_tmp, &net->binding_list, list) {
         list_del(&binding->list);
@@ -354,10 +362,6 @@ static void torq_cleanup_network_resources(struct torq_module *torq_dev, struct 
         list_del(&segment->list);
         kfree(segment->data);
         kfree(segment);
-    }
-
-    if (torq_dev->active_network == net) {
-        torq_detach_network_domain(torq_dev, net);
     }
 
     if (net->domain) {
@@ -461,7 +465,7 @@ static void torq_commit_lram_to_hw(void __iomem *lram_base, uint32_t addr,
 static void torq_commit_network_lram(struct torq_module *torq_dev, struct torq_network *net)
 {
     struct torq_lram_segment *segment;
-    int segment_count = 0;
+    int segment_count __maybe_unused = 0; /* only read by the logs */
 
     if (!list_empty(&net->lram_segments)) {
         KLOGD("Loading LRAM segments to hardware for network %d", net->network_id);
@@ -526,6 +530,8 @@ static int torq_get_hw_info(struct torq_file_inst *inst, struct torq_get_hw_info
     return 0;
 }
 
+static int torq_load_network(struct torq_module *torq_dev, struct torq_network *net);
+
 static int torq_create_network(struct torq_file_inst *inst, struct torq_create_network_req *req)
 {
     struct torq_module *torq_dev = inst->torq_device;
@@ -584,14 +590,29 @@ static int torq_create_network(struct torq_file_inst *inst, struct torq_create_n
     INIT_LIST_HEAD(&net->lram_segments);
     INIT_LIST_HEAD(&net->binding_list);
 
+    /* Attach the XRAM dmabuf to the device: its scatter list is mapped into the network's domain */
+    KLOGD("(%d) mapping network xram space to device dma domain", inst->pid);
+    net->attachment = dma_buf_attach(dmabuf, torq_dev->iommu_device);
+    if (IS_ERR(net->attachment)) {
+        ret = PTR_ERR(net->attachment);
+        KLOGE("Failed to attach DMA buffer: %d", ret);
+        goto err_free;
+    }
+    net->sgt = dma_buf_map_attachment(net->attachment, DMA_BIDIRECTIONAL);
+    if (IS_ERR(net->sgt)) {
+        ret = PTR_ERR(net->sgt);
+        KLOGE("Failed to map DMA buffer attachment: %d", ret);
+        dma_buf_detach(dmabuf, net->attachment);
+        goto err_free;
+    }
+
     /* store instance in xarry and use allocated id to refer network*/
     ret = xa_alloc(&inst->networks_xa, &network_id, net, XA_LIMIT(1, UINT_MAX), GFP_KERNEL);
     if (ret) {
         KLOGE("Failed to allocate network ID in XArray: %d", ret);
-        iommu_domain_free(domain);
-        dma_buf_put(dmabuf);
-        kfree(net);
-        return ret;
+        dma_buf_unmap_attachment(net->attachment, net->sgt, DMA_BIDIRECTIONAL);
+        dma_buf_detach(dmabuf, net->attachment);
+        goto err_free;
     }
 
     net->network_id = network_id;
@@ -602,6 +623,68 @@ static int torq_create_network(struct torq_file_inst *inst, struct torq_create_n
     /* raise the NPU frequency while the model loads rather than in its first job */
     torq_devfreq_network_create(torq_dev);
 
+    /*
+     * Load the network now, while the model loads, if no other network is resident, so that its
+     * first start finds it resident. Otherwise, or if this fails, its first start loads it.
+     */
+    mutex_lock(&torq_dev->device_lock);
+    if (!torq_dev->resident_network && torq_load_network(torq_dev, net) < 0) {
+        KLOGI("Network %d not loaded at creation, it loads at its first start", net->network_id);
+    }
+    mutex_unlock(&torq_dev->device_lock);
+
+    return 0;
+
+err_free:
+    iommu_domain_free(domain);
+    dma_buf_put(dmabuf);
+    kfree(net);
+    return ret;
+}
+
+/*
+ * Give the NPU to a network: attach its IOMMU domain to the device (mapping its XRAM there the
+ * first time), load its LRAM and reset the NPU. Called with device_lock held and no network
+ * resident.
+ */
+static int torq_load_network(struct torq_module *torq_dev, struct torq_network *net)
+{
+    int ret;
+
+    KLOGI("attach iova domain of network %d to device", net->network_id);
+    /* Attach network's domain to hardware device */
+    ret = iommu_attach_device(net->domain, torq_dev->iommu_device);
+    if (ret < 0) {
+        KLOGE("Failed to attach network domain to device: %d", ret);
+        return ret;
+    }
+
+    /* The domain is set up at its first attach, so it can only be mapped after it */
+    if (!net->iova_mapped) {
+        /* Map DMA buffer to the network's IOMMU domain */
+        KLOGD("Mapping DMA buffer of network %d to its domain at 0x%x", net->network_id, net->xram_start);
+        ret = iommu_map_sg(net->domain, net->xram_start, net->sgt->sgl,
+                           net->sgt->orig_nents, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+        if (ret < 0) {
+            KLOGE("Failed to map SG table to network IOMMU domain: %d", ret);
+            iommu_detach_device(net->domain, torq_dev->iommu_device);
+            iommu_attach_device(torq_dev->default_domain, torq_dev->iommu_device);
+            return ret;
+        }
+        net->iova_mapped = true;
+    }
+
+    torq_dev->resident_network = net;
+
+    /* write the network specific LRAM space, LRAM updates for network expected to be serialized */
+    net->lram_cached = true;
+    torq_commit_network_lram(torq_dev, net);
+
+    /* reset the module before running a new network, so that its runs start from the same state */
+    reset_control_assert(torq_dev->core_rst);
+    udelay(NPU_RESET_INTERVAL);
+    reset_control_deassert(torq_dev->core_rst);
+
     return 0;
 }
 
@@ -609,8 +692,6 @@ static int torq_start_network(struct torq_file_inst *inst, struct torq_start_net
 {
     struct torq_module *torq_dev = inst->torq_device;
     struct torq_network *net;
-    struct dma_buf_attachment *attachment;
-    struct sg_table *sgt;
     int ret;
 
     if (!inst || !req) {
@@ -632,65 +713,30 @@ static int torq_start_network(struct torq_file_inst *inst, struct torq_start_net
         return -EBUSY; /* application can retry on EBUSY return */
     }
 
-    if (!net->attachment) {
-        KLOGD("mapping network (%d:%d) xram space to device dma domain", inst->pid, req->network_id);
-        attachment = dma_buf_attach(net->dmabuf, torq_dev->iommu_device);
-        if (IS_ERR(attachment)) {
-            KLOGE("Failed to attach DMA buffer: %ld", PTR_ERR(attachment));
-            return PTR_ERR(attachment);
-        }
-
-        /* Map DMA buffer to get sgt which is later mapped to new domain */
-        sgt = dma_buf_map_attachment(attachment, DMA_BIDIRECTIONAL);
-        if (IS_ERR(sgt)) {
-            KLOGE("Failed to map DMA buffer attachment: %ld", PTR_ERR(sgt));
-            dma_buf_detach(net->dmabuf, attachment);
-            return PTR_ERR(sgt);
-        }
-
-        net->attachment = attachment;
-        net->sgt = sgt;
-    }
-
-    KLOGI("attach iova domain from network %d:%d to device", inst->pid, req->network_id);
-    /* Attach network's domain to hardware device */
-    ret = iommu_attach_device(net->domain, torq_dev->iommu_device);
-    if (ret < 0) {
-        KLOGE("Failed to attach network domain to device: %d", ret);
-        return ret;
-    }
-
-    if (!net->iova_mapped) {
-        /* Map DMA buffer to the network's IOMMU domain */
-        KLOGD("Mapping DMA buffer to network's domain at 0x%x", net->network_id, net->xram_start);
-        ret = iommu_map_sg(net->domain, net->xram_start, net->sgt->sgl,
-                           net->sgt->orig_nents, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+    /*
+     * A network that is still resident from its previous start keeps its domain, LRAM and NPU
+     * state: a job only needs its NSS tasks not to be overwritten while they run, and the reset
+     * is only for reproducibility between networks.
+     */
+    if (torq_dev->resident_network != net) {
+        /*
+         * The eviction only fails to move the device back to the default domain, which it logs;
+         * the load below attaches the new network's domain in its place, so it goes on anyway.
+         */
+        torq_evict_network(torq_dev);
+        ret = torq_load_network(torq_dev, net);
         if (ret < 0) {
-            KLOGE("Failed to map SG table to network IOMMU domain: %d", ret);
-            iommu_detach_device(net->domain, torq_dev->iommu_device);
-            iommu_attach_device(torq_dev->default_domain, torq_dev->iommu_device);
             return ret;
         }
-        net->iova_mapped = true;
     }
 
-    /* Mark network as attached and set as active */
     torq_dev->active_network = net;
-
-    /* write the network specific LRAM space, LRAM updates for network expected to be serialized */
-    net->lram_cached = true;
-    torq_commit_network_lram(torq_dev, net);
 
     mutex_lock(&torq_dev->css_debug_lock);
     torq_dev->active_inst = inst;
     writel(0, torq_dev->reg_map + CSS_DEBUG_BUFFER_WRITE_ADDR);
     writel(0, torq_dev->reg_map + CSS_DEBUG_BUFFER_READ_ADDR);
     mutex_unlock(&torq_dev->css_debug_lock);
-
-    /* reset the module before starting new network */
-    reset_control_assert(torq_dev->core_rst);
-    udelay(NPU_RESET_INTERVAL);
-    reset_control_deassert(torq_dev->core_rst);
 
     return 0;
 }
@@ -842,11 +888,14 @@ static int torq_wait_network(struct torq_file_inst *inst, struct torq_wait_netwo
     return 0;
 }
 
+/*
+ * End the use of the NPU by a network. The network stays resident (domain attached, LRAM loaded)
+ * until another network starts or it is destroyed, so that starting it again costs nothing.
+ */
 static int torq_stop_network(struct torq_file_inst *inst, struct torq_stop_network_req *req)
 {
     struct torq_module *torq_dev = inst->torq_device;
     struct torq_network *net;
-    int ret;
 
     if (!inst || !req) {
         KLOGE("Invalid parameters: inst=%p, req=%p", inst, req);
@@ -861,8 +910,27 @@ static int torq_stop_network(struct torq_file_inst *inst, struct torq_stop_netwo
         return -ENOENT;
     }
 
-    ret = torq_detach_network_domain(torq_dev, net);
-    return ret;
+    if (torq_dev->active_network != net) {
+        KLOGE("Network %d not currently active (active: %d)", net->network_id,
+              torq_dev->active_network ? torq_dev->active_network->network_id : 0);
+        return -EPERM;
+    }
+
+    if (atomic_read(&torq_dev->job_running)) {
+        KLOGE("Stopping network %d while job in flight, forcing hardware reset", net->network_id);
+        torq_quiesce_hardware(torq_dev);
+    } else {
+        /* Disable NPU interrupt generation until the next job */
+        writel(0, torq_dev->reg_map + RA_(NSS,CTRL));
+        writel(0, torq_dev->reg_map + RA_(CSS,IEN_HST));
+    }
+
+    torq_dev->active_network = NULL;
+    mutex_lock(&torq_dev->css_debug_lock);
+    torq_dev->active_inst = NULL;
+    mutex_unlock(&torq_dev->css_debug_lock);
+
+    return 0;
 }
 
 static int torq_destroy_network(struct torq_file_inst *inst, struct torq_destroy_network_req *req)
@@ -941,11 +1009,11 @@ static int torq_write_lram(struct torq_file_inst *inst, struct torq_write_lram_r
     }
 
     /* commit to HW if the network is already loaded */
-    if (torq_dev->active_network == net) {
-        mutex_lock(&torq_dev->device_lock);
+    mutex_lock(&torq_dev->device_lock);
+    if (torq_dev->resident_network == net) {
         torq_commit_lram_to_hw(torq_dev->reg_map, req->addr, lram_data, req->size);
-        mutex_unlock(&torq_dev->device_lock);
     }
+    mutex_unlock(&torq_dev->device_lock);
 
     kfree(lram_data);
     return ret;
@@ -1394,8 +1462,10 @@ static long torq_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             if (copy_to_user((void __user *)arg, &data, _IOC_SIZE(cmd))) {
                 struct torq_network *net = xa_erase(&inst->networks_xa, data.create_network_request.network_id);
                 if (net) {
-                    iommu_domain_free(net->domain);
-                    dma_buf_put(net->dmabuf);
+                    /* the network may already be set up and resident */
+                    mutex_lock(&inst->torq_device->device_lock);
+                    torq_cleanup_network_resources(inst->torq_device, net);
+                    mutex_unlock(&inst->torq_device->device_lock);
                     kfree(net);
                 }
                 KLOGE("error copying network details back to user");
@@ -1576,10 +1646,9 @@ static int torq_release(struct inode *inode, struct file *file)
     unsigned long index;
     xa_for_each(&inst->networks_xa, index, net) {
         if (torq_dev->active_network == net) {
-            /* Force stop active networks */
             KLOGI("instance closed without releasing job resources.. force close");
-            torq_detach_network_domain(inst->torq_device, net);
         }
+        /* evicts the network first if it is resident, stopping a job still in flight */
         torq_cleanup_network_resources(inst->torq_device, net);
         xa_erase(&inst->networks_xa, net->network_id);
         kfree(net);

@@ -97,8 +97,15 @@ struct torq_module {
     struct miscdevice misc_dev;
     bool misc_registered;
 
-    struct torq_network *active_network; /* Currently attached network */
-    struct torq_file_inst *active_inst;  /* File instance owning the attached network */
+    /*
+     * Network that owns the NPU: its IOMMU domain is attached and its LRAM loaded. A network is
+     * loaded when it is created if no other network is resident, or else at its first start. It
+     * stays resident after STOP_NETWORK, so that starting it again costs nothing; it is evicted
+     * when another network starts, or when it is destroyed.
+     */
+    struct torq_network *resident_network;
+    struct torq_network *active_network; /* Network between START_NETWORK and STOP_NETWORK */
+    struct torq_file_inst *active_inst;  /* File instance owning the active network */
 
     int job_irq;
     struct completion job_completion;
