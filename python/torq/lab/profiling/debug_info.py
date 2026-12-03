@@ -1,3 +1,4 @@
+import ctypes
 import logging
 import os
 from typing import (
@@ -28,6 +29,32 @@ logger = logging.getLogger("torq.lab.debug_info")
 for _dialect in ("torq_hl", "torq_hw"):
     _module_name = f"iree.compiler.dialects.{_dialect}"
     sys.modules.setdefault(_module_name, types.ModuleType(_module_name))
+
+_capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+_capsule_pointer.restype = ctypes.c_void_p
+_capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_capsule_name = ctypes.pythonapi.PyCapsule_GetName
+_capsule_name.restype = ctypes.c_char_p
+_capsule_name.argtypes = [ctypes.py_object]
+
+
+def _ir_key(ir_object):
+    """
+    Dict key for an MLIR operation or location: the address of its C++ object.
+
+    The MLIR Python objects are bad dict keys. An operation hashes by its structure, so all ops
+    with no operands and no attributes (such as torq_hw.dma_in_wait) get one hash value, and
+    each dict access compares the key with all of them. Two Python objects of one location are
+    equal but have different hash values, so a dict never finds the location again.
+    The C++ address is the same for all Python objects of one IR object, and is different for
+    different IR objects. Objects that are not MLIR objects (such as HalOperation) are their
+    own key.
+    """
+    capsule = getattr(ir_object, "_CAPIPtr", None)
+    if capsule is None:
+        return ir_object
+    return _capsule_pointer(capsule, _capsule_name(capsule))
+
 
 def cycles_to_ns(cycles: int, frequency_mhz: int):
     """Convert cycles to nanoseconds given a clock frequency in MHz."""
@@ -375,6 +402,33 @@ class WorkUnitDebugInfo(ABC):
         self.start_operation = start_operation
         self.end_operation = end_operation
 
+    # The trace code asks for the times of each work unit many times. The setters keep the dict
+    # keys (see _ir_key) of the operations that hold the times, so that a query does not make
+    # them again.
+
+    @property
+    def start_operation(self) -> Operation:
+        return self._start_operation
+
+    @start_operation.setter
+    def start_operation(self, operation: Operation):
+        self._start_operation = operation
+        self._start_key = _ir_key(operation)
+        self._start_time_key = _ir_key(self._timed_operation(operation))
+
+    @property
+    def end_operation(self) -> Operation:
+        return self._end_operation
+
+    @end_operation.setter
+    def end_operation(self, operation: Operation):
+        self._end_operation = operation
+        self._end_time_key = _ir_key(self._timed_operation(operation))
+
+    def _timed_operation(self, operation: Optional[Operation]) -> Optional[Operation]:
+        """The operation that holds the start or end time of this work unit for operation."""
+        return operation
+
     @property
     def executor_instance_id(self) -> int:
         return 0
@@ -419,11 +473,11 @@ class WorkUnitDebugInfo(ABC):
 
     @property
     def start_time_ns(self) -> Optional[int]:
-        return self.dispatch.get_operation_start_time_ns(self.start_operation)
+        return self.dispatch.get_operation_start_time_ns(self._start_time_key)
 
     @property
     def end_time_ns(self) -> Optional[int]:
-        return self.dispatch.get_operation_end_time_ns(self.end_operation)
+        return self.dispatch.get_operation_end_time_ns(self._end_time_key)
 
     @property
     def total_time_ns(self) -> Optional[int]:
@@ -437,7 +491,7 @@ class WorkUnitDebugInfo(ABC):
         acknowledged by the caller to free the executor.
         """
         start_time = self.start_time_ns
-        async_duration = self.dispatch.get_operation_async_duration_ns(self.start_operation)
+        async_duration = self.dispatch.get_operation_async_duration_ns(self._start_key)
 
         if start_time is not None and async_duration is not None:
             return start_time + async_duration
@@ -605,13 +659,8 @@ class NssManagedWorkUnitDebugInfo(WorkUnitDebugInfo):
     and end operations (e.g. host programs and host copies)
     """
 
-    @property
-    def start_time_ns(self) -> Optional[int]:
-        return self.dispatch.get_operation_start_time_ns(self.start_operation.parent)
-
-    @property
-    def end_time_ns(self) -> Optional[int]:
-        return self.dispatch.get_operation_end_time_ns(self.end_operation.parent)
+    def _timed_operation(self, operation: Optional[Operation]) -> Optional[Operation]:
+        return operation.parent if operation is not None else None
 
 
 class CssProgramWorkUnitDebugInfo(NssManagedWorkUnitDebugInfo):
@@ -855,22 +904,24 @@ class BaseDispatchDebugInfo(ABC):
 
     # --- operation-level time queries ---
 
+    # Each query takes an operation or its _ir_key: _ir_key gives a key back with no change
+
     def get_operation_start_time_ns(self, operation) -> Optional[int]:
-        time_info = self.operation_times_ns.get(operation)
+        time_info = self.operation_times_ns.get(_ir_key(operation))
         return time_info.start_time_ns if time_info is not None else None
 
     def get_operation_end_time_ns(self, operation) -> Optional[int]:
-        time_info = self.operation_times_ns.get(operation)
+        time_info = self.operation_times_ns.get(_ir_key(operation))
         return time_info.end_time_ns if time_info is not None else None
 
     def get_operation_async_duration_ns(self, operation) -> Optional[int]:
-        time_info = self.operation_times_ns.get(operation)
+        time_info = self.operation_times_ns.get(_ir_key(operation))
         return time_info.async_duration_ns if time_info is not None else None
 
     # --- compile-time estimate queries ---
 
     def get_compile_time_info(self, operation) -> Optional['TimeDebugInfo']:
-        return self.compile_operation_times_ns.get(operation)
+        return self.compile_operation_times_ns.get(_ir_key(operation))
 
     # --- aggregate time from workunits ---
 
@@ -1141,9 +1192,7 @@ class DispatchDebugInfo(BaseDispatchDebugInfo):
 
             original_location = workunit.location
 
-            all_locations = loc_utils.extract_all_file_locations(str(original_location))
-
-            for file_location in all_locations:
+            for file_location in self.debug_info.file_locations(original_location):
 
                 debug_info = original_locations_debug_info.get(file_location)
 
@@ -1186,7 +1235,10 @@ class DispatchDebugInfo(BaseDispatchDebugInfo):
                 continue
 
             action = self.actions.get(action_id)
-            self.operation_times_ns[action.operation] = TimeDebugInfo(start_time_ns=profile_data.start_time_ns, end_time_ns=profile_data.end_time_ns)
+            self.operation_times_ns[_ir_key(action.operation)] = TimeDebugInfo(
+                start_time_ns=profile_data.start_time_ns,
+                end_time_ns=profile_data.end_time_ns,
+            )
 
 
     @staticmethod
@@ -1208,7 +1260,7 @@ class DispatchDebugInfo(BaseDispatchDebugInfo):
     def _update_time_ns(self, operation: Operation, frequency_mhz: int):
         if operation is None:
             return
-        self.operation_times_ns[operation] = self._read_time_debug_info(operation, frequency_mhz)
+        self.operation_times_ns[_ir_key(operation)] = self._read_time_debug_info(operation, frequency_mhz)
 
 
     def infer_runtime_profile_from_cycles(self, frequency_mhz: int):
@@ -1230,9 +1282,10 @@ class DispatchDebugInfo(BaseDispatchDebugInfo):
                     operations.append(workunit.end_operation.parent)
 
             for operation in operations:
-                if operation is None or operation in self.compile_operation_times_ns:
+                key = _ir_key(operation)
+                if operation is None or key in self.compile_operation_times_ns:
                     continue
-                self.compile_operation_times_ns[operation] = self._read_time_debug_info(operation, frequency_mhz)
+                self.compile_operation_times_ns[key] = self._read_time_debug_info(operation, frequency_mhz)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1356,7 +1409,7 @@ class HalDispatchDebugInfo(BaseDispatchDebugInfo):
                 location=dispatch_name.strip("_") if event_name == "HAL_CALL" else event_name
             )
 
-            self.operation_times_ns[operation] = TimeDebugInfo(
+            self.operation_times_ns[_ir_key(operation)] = TimeDebugInfo(
                 start_time_ns=start_time_ns,
                 end_time_ns=end_time_ns,
             )
@@ -1414,6 +1467,10 @@ class DebugInfo:
         self.path = debug_info_path
         self._dispatches = {}
         self._cached_input_files = {}
+        # Many work units share one location: these caches are keyed by _ir_key(location)
+        self._file_locations: Dict = {}
+        self._pretty_locations: Dict = {}
+        self._original_operators: Dict = {}
 
     def source_file(self, file: str) -> str:
         """
@@ -1456,7 +1513,20 @@ class DebugInfo:
         mlirb_files = [f for f in os.listdir(self.path) if f.endswith(".mlirb")]
         return sorted([f[:-6] for f in mlirb_files])
 
-    def pretty_print_location(self, loc: Location):
+    def file_locations(self, loc: Location) -> List[loc_utils.FileLineColLocation]:
+        """All the file locations in a location."""
+        key = _ir_key(loc)
+        if key not in self._file_locations:
+            self._file_locations[key] = loc_utils.extract_all_file_locations(str(loc))
+        return self._file_locations[key]
+
+    def pretty_print_location(self, loc: Location) -> str:
+        key = _ir_key(loc)
+        if key not in self._pretty_locations:
+            self._pretty_locations[key] = self._make_pretty_location(loc)
+        return self._pretty_locations[key]
+
+    def _make_pretty_location(self, loc: Location) -> str:
         loc_str = str(loc)
         ploc = loc_utils.parse_location(loc_str)
 
@@ -1509,12 +1579,16 @@ class DebugInfo:
         return None
 
     def get_original_operators(self, location: Location) -> List[str]:
+        key = _ir_key(location)
+        if key not in self._original_operators:
+            self._original_operators[key] = self._find_original_operators(location)
+        return list(self._original_operators[key])
 
-        file_locations = loc_utils.extract_all_file_locations(str(location))
+    def _find_original_operators(self, location: Location) -> List[str]:
 
         operators = []
 
-        for file_location in file_locations:
+        for file_location in self.file_locations(location):
 
             lines = self._cached_input_files.get(file_location.file)
 

@@ -267,3 +267,102 @@ def test_profiles_outside_the_work_dir_stay(tmp_path):
     pipe = ModelPipeline(config)
     pipe._ensure_work_dir()
     assert pipe.profiles_dir == elsewhere.resolve()
+
+
+# -- interval subtraction and IR object keys -------------------------------
+
+
+def _naive_subtract_intervals(base, subtract):
+    from torq.lab.profiling.perfetto import merge_intervals
+
+    if not base:
+        return []
+    if not subtract:
+        return list(base)
+    subtract = merge_intervals(subtract)
+    result = []
+    for base_start, base_end in base:
+        current = base_start
+        for sub_start, sub_end in subtract:
+            if sub_end <= current or sub_start >= base_end:
+                continue
+            if sub_start > current:
+                result.append((current, min(sub_start, base_end)))
+            current = max(current, sub_end)
+            if current >= base_end:
+                break
+        if current < base_end:
+            result.append((current, base_end))
+    return result
+
+
+@pytest.mark.parametrize(
+    "base,subtract",
+    [
+        ([], [(1, 2)]),
+        ([(0, 10)], []),
+        ([(0, 10)], [(2, 4), (6, 8)]),
+        ([(0, 5), (5, 10)], [(2, 8)]),
+        ([(0, 6), (4, 10)], [(3, 7)]),
+        ([(2, 4)], [(0, 10)]),
+        ([(5, 5), (10, 12)], [(0, 6), (11, 15)]),
+        ([(10, 20), (0, 5)], [(12, 15), (2, 4), (3, 5)]),
+    ],
+)
+def test_subtract_intervals_matches_reference(base, subtract):
+    pytest.importorskip("google.protobuf")
+    from torq.lab.profiling.perfetto import subtract_intervals
+
+    assert subtract_intervals(base, subtract) == _naive_subtract_intervals(base, subtract)
+
+
+def test_subtract_intervals_matches_reference_on_random_intervals():
+    pytest.importorskip("google.protobuf")
+    import random
+    from torq.lab.profiling.perfetto import subtract_intervals
+
+    rng = random.Random(0)
+
+    def random_intervals():
+        starts = [rng.randrange(100) for _ in range(rng.randrange(8))]
+        return [(start, start + rng.randrange(15)) for start in starts]
+
+    for _ in range(2000):
+        base, subtract = random_intervals(), random_intervals()
+        assert subtract_intervals(base, subtract) == _naive_subtract_intervals(base, subtract)
+
+
+def test_subtract_intervals_scales_linearly():
+    pytest.importorskip("google.protobuf")
+    from torq.lab.profiling.perfetto import subtract_intervals
+
+    count = 20000
+    base = [(i * 10, i * 10 + 8) for i in range(count)]
+    subtract = [(i * 10 + 2, i * 10 + 6) for i in range(count)]
+    got = subtract_intervals(base, subtract)
+    assert len(got) == count * 2
+    assert got[0] == (0, 2)
+    assert got[1] == (6, 8)
+    assert got[-1] == ((count - 1) * 10 + 6, (count - 1) * 10 + 8)
+
+
+def test_ir_key_identifies_operations_and_locations():
+    ir = pytest.importorskip("iree.compiler.ir")
+    from torq.lab.profiling.debug_info import HalOperation, _ir_key
+
+    # Identical ops with one source location: the MLIR Python objects give them one hash value,
+    # but each op must get its own key in operation_times_ns.
+    ops_mlir = "\n".join('    "test.wait"() : () -> () loc(#loc)' for _ in range(200))
+    mlir = f'#loc = loc("m.mlir":1:1)\nfunc.func @f() {{\n{ops_mlir}\n    return\n  }}\n'
+    with ir.Context() as ctx:
+        ctx.allow_unregistered_dialects = True
+        module = ir.Module.parse(mlir)
+        ops = list(module.body.operations[0].regions[0].blocks[0].operations)
+        assert len({_ir_key(op) for op in ops}) == len(ops)
+        assert _ir_key(ops[0]) == _ir_key(ops[0].operation)
+        assert _ir_key(ops[0]) == _ir_key(ops[0].operation.opview)
+        # The ops share one location: all its Python objects must give one key
+        assert len({_ir_key(op.location) for op in ops[:-1]}) == 1
+
+    hal_op = HalOperation(name="HAL_CALL", location="dispatch_0")
+    assert _ir_key(hal_op) is hal_op

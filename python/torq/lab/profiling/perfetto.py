@@ -267,31 +267,27 @@ def subtract_intervals(base, subtract):
     if not subtract:
         return list(base)
     
+    # The merged intervals are sorted and do not touch, so their ends are sorted too
     subtract = merge_intervals(subtract)
+    subtract_ends = [sub_end for _, sub_end in subtract]
     result = []
-    
+
     for base_start, base_end in base:
         current_start = base_start
-        
-        for sub_start, sub_end in subtract:
-            # Skip if subtract interval doesn't overlap
-            if sub_end <= current_start or sub_start >= base_end:
-                continue
-            
-            # Add portion before subtract interval
+
+        # Only the intervals from the first one that ends after base_start can overlap
+        index = bisect.bisect_right(subtract_ends, base_start)
+        while index < len(subtract) and subtract[index][0] < base_end:
+            sub_start, sub_end = subtract[index]
             if sub_start > current_start:
-                result.append((current_start, min(sub_start, base_end)))
-            
-            # Move current start past subtract interval
-            current_start = max(current_start, sub_end)
-            
-            if current_start >= base_end:
-                break
-        
+                result.append((current_start, sub_start))
+            current_start = sub_end
+            index += 1
+
         # Add remaining portion if any
         if current_start < base_end:
             result.append((current_start, base_end))
-    
+
     return result
 
 
