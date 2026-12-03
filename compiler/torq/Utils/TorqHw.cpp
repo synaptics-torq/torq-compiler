@@ -106,6 +106,10 @@ struct TorqHwParser : public llvm::cl::parser<TorqHw> {
         if (parts[2].getAsInteger(10, slice_count)) {
             return O.error(ArgName, " Slice count must be a valid number\n");
         }
+        // the NSS task has state for two slices (TORQ_SLICES in torq_api.h)
+        if (slice_count < 1 || slice_count > 2) {
+            return O.error(ArgName, " Slice count must be 1 or 2\n");
+        }
 
         std::string cpu_config = parts[3].str();
         std::string nss_config = parts[4].str();

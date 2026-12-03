@@ -72,17 +72,23 @@ for any order with exactly these rules, and that is how the input order is price
 
 ## 3. Where the pass runs and what it sees
 
-The pass runs only with `--torq-prefetch-algorithm=stream-schedule`. The default,
-`auto`, is `constant-loads` (`torq-prefetch-constant-loads`) on every chip, so a
-compile without the flag does not change. Only one prefetch algorithm runs in a
-compile.
+The pass runs with `--torq-prefetch-algorithm=stream-schedule` and with the default,
+`auto`, which is `stream-schedule` on every chip. Use
+`--torq-prefetch-algorithm=constant-loads` for the earlier default
+(`torq-prefetch-constant-loads`). With `stream-schedule`, `torq-prefetch-constant-loads`
+does not run in the pipeline. When this pass keeps the input order and the constant-load
+moves make that order faster (section 8), the pass applies the moves itself. It runs
+`torq-prefetch-constant-loads` on a clone and gives the order of the clone to the function.
+The pass also applies the moves to a function that it does not schedule (fewer than two
+programs, or no cycle annotations).
 
 ```
 TileAndFuse -> ... -> bufferization -> slice programs outlined
   -> ConvertSliceProgramToTorqHw
   -> AnnotateDmaAndSliceCycles        (durations)
   -> PrefetchInputs   <== here (--torq-prefetch-algorithm=stream-schedule)
-  -> AddDeallocation -> AssignLramAddresses
+  -> AddDeallocation
+  -> AssignLramAddresses
 ```
 
 It runs **before** LRAM addresses are assigned. The buffers are still
@@ -129,8 +135,8 @@ The graph also records, for the LRAM model:
   user, and for a program that is the program's **wait**.
 - `startBuffers_`: the buffers each program touches. They are used to mark a load as
   "urgent" (section 5).
-- `firstConsumer_`: the first program that reads a load's buffer. It is used for the
-  "reserve" (section 5).
+- `firstConsumer_`: the next program after a load that reads the load's buffer. It is
+  used for the "reserve" (section 5).
 
 ## 5. Step 2: the scheduling loop (`listSchedule`)
 
@@ -147,7 +153,7 @@ plays out the hardware of section 2 on a simulated clock.
 | `sliceProg[s]`, `sliceEnd[s]` | program running on slice `s` (or none), and when it ends |
 | `live` | LRAM bytes currently alive |
 | `space` | an `LramAddressSpace` of `cap` bytes: real offsets, two-ended first fit |
-| ready sets | `readyStarts`, `readyDmas` (loads and stores), `readyWaits`, `readyBarriers`, each oldest first |
+| ready sets | `readyStarts`, `readyWaits`, `readyBarriers`, each oldest first; `readyDmas` (loads and stores), the one needed first first (rule 3) |
 
 `LramAddressSpace` mirrors the real allocator's policy. Buffers under 8 KB go
 bottom-up and larger ones top-down, so small buffers do not fragment the space the
@@ -165,11 +171,11 @@ flowchart TD
     C1 -- found --> C2[start it on the first free slice\nsliceEnd = t + compute; t += 1]
     C1 -- none, and no slice running --> C3[force the oldest ready start]
     C1 -- none, a slice running --> D
-    C -- no --> D{oldest ready load/store\nthat fits?}
+    C -- no --> D{ready load/store that fits,\nneeded first?}
     D -- found, and it can start\nbefore the first running\nprogram ends --> D1[emit it\nt = max t,dmaFree + dur]
     D -- otherwise --> E{a program running?}
     E -- yes --> E1[emit the wait of the slice\nthat ends first\nt = max t, sliceEnd; slice free]
-    E -- no --> F[emit the oldest ready load/store,\nor the oldest ready action]
+    E -- no --> F[emit the ready load/store needed first,\nor the oldest ready action]
 ```
 
 In words:
@@ -177,10 +183,14 @@ In words:
 1. **Barrier** ready: emit it at once.
 2. **A slice is free**: take the oldest ready `start` (looking at no more than 32)
    whose new buffers all get an address under `cap`. Put it on the **first free
-   slice**. If none fits and no slice is busy, start the oldest one anyway, so the
-   schedule cannot deadlock.
-3. **The DMA engine**: take the oldest ready load or store (no more than 32 again)
-   that fits:
+   slice** of the target (SL2610 has two slices, SR200 has one). If none fits and no
+   slice is busy, start the oldest one anyway, so the schedule cannot deadlock.
+3. **The DMA engine**: of the 32 ready loads and stores that are **needed first**,
+   take the first one that fits. A load is needed when the next program that uses
+   its buffer starts (a buffer can have more than one load). A store is needed at its own position in the input order. Thus
+   the weights of the next program load before the weights of a later program, also
+   when the input order has them the other way, and also when more than 32 loads are
+   ready. A transfer fits by these rules:
    - a **store** always fits, because it frees memory;
    - a **load** for one of the next `urgentStarts` (4) programs may use all of `cap`;
    - any other load (a *prefetch* for a program further ahead) may only fill LRAM up
@@ -194,8 +204,9 @@ In words:
    transfer while a slice goes idle.
 4. **Otherwise wait**: emit the `wait` of the slice that ends first. Its buffers are
    released, and the slice is free.
-5. **Nothing applies**: emit the oldest ready load or store, or the oldest ready
-   action, so it always makes progress.
+5. **Nothing applies**: emit the ready load or store that is needed first or, when
+   no transfer is ready, the oldest ready action, so it always makes progress. On SR200, large weight loads
+   often go out here, because they do not fit under `prefetchCap`.
 
 Emitting an action also emits, just before it, every pure op it needs that is not
 out yet: its allocs, views and invocation. That is where its buffers are **born**
@@ -268,7 +279,8 @@ has five parts:
   predecessor, and the orange box is the node picked in this step.
 - **A. Ready queues:** every ready node sits in the FIFO queue of the resource that
   runs it: starts go to a slice, loads and stores to the DMA engine, and waits block
-  the stream. Each queue is oldest first, by input order. Under the queues: which node
+  the stream. The start and wait queues are oldest first, by input order. The DMA
+  queue is in the order of need (rule 3). Under the queues: which node
   leaves (the one emitted), and which nodes join because the emitted node was their
   last missing predecessor.
 - **B. Decision:** the five rules of section 5, checked top to bottom. The first rule
@@ -356,52 +368,74 @@ Without these limits the scheduler would greedily load weights for programs far
 ahead and fill LRAM. The near programs would then not fit, and the allocator would
 have to insert swaps (spill and reload DMA), which costs more than the overlap gains.
 
-## 8. Step 3: choosing a schedule (`runOnOperation`)
+## 8. Step 3: choosing a schedule (`runOnOperation`, `chooseSchedule`)
 
 `listSchedule` only *predicts*. The pass then asks the **real allocator** (on a
 clone) what the order costs:
 
 ```mermaid
 flowchart TD
-    G[build StreamGraph\nprice the input order: inputPredicted] --> P0
-    subgraph P0 [pass 0: no swaps allowed]
+    G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is] --> L
+    subgraph L [chooseSchedule: one run over the caps]
       direction TB
       a1[for cap in 100%, 85%, 70% of usable LRAM] --> a2[listSchedule]
-      a2 --> a3{predicted < inputPredicted?}
+      a2 --> a3{predicted < input bar?\nmax of the prediction and\nthe real cost of the input order}
       a3 -- no --> a1
-      a3 -- yes --> a4{real allocator places it\nwith no swaps?\norderPlacesInLram}
-      a4 -- no --> a1
+      a3 -- yes --> a4{same schedule as\nan earlier cap?}
+      a4 -- yes --> a1
+      a4 -- no --> a5[real allocator on a clone:\nmeasureRealAllocation\nmakespan, swaps or no swaps]
+      a5 --> a6{faster than the input order\nafter allocation, as it is and\nwith the constant-load moves?}
+      a6 -- no --> a1
+      a6 -- yes, with swaps --> b1[keep the fastest: bestSwapped]
+      b1 --> a1
     end
-    a4 -- yes --> DONE[commit order + slice ids]
-    P0 -- no cap placed --> P1
-    subgraph P1 [pass 1: swaps allowed]
-      direction TB
-      b1[same three caps] --> b2[listSchedule]
-      b2 --> b3[real allocator WITH swaps\nsimulateStream -> makespan]
-      b3 --> b4[keep the fastest: bestList]
-    end
-    P1 --> LO{bestList faster than the input order,\nalso priced after allocation?}
-    LO -- yes --> K[commit bestList]
-    LO -- no --> IN[keep the input order]
+    a6 -- yes, no swaps --> DONE[commit order + slice ids]
+    L -- no cap placed and won --> LO{bestSwapped?}
+    LO -- yes --> K[commit bestSwapped]
+    LO -- no --> IN[keep the input order,\nwith the constant-load moves if they are faster]
 ```
 
-- **Pass 0** wants a schedule the allocator places without a single swap. A smaller
-  `cap` leaves the allocator slack the model cannot see: alignment, fragmentation,
-  NSS program slots. On most functions the first cap places, and the pass stops there.
-- **Pass 1** runs only when no cap placed. It asks whether a schedule still beats the
-  input order when the allocator's swaps are included. Each candidate is priced
-  *after* allocation, its swaps included, and the fastest is kept. This occurs mostly
-  when the **input order itself** needs more LRAM than exists, so the allocator swaps
-  whatever the order. A schedule with a few swaps can also beat an input order that
-  places without swaps, when its overlap gains more than the swaps cost.
-- A schedule must beat the input order. The prediction cannot see swaps, so it is the
-  bar only when the input order places without them. When the input order needs swaps,
-  the bar is its real cost after allocation.
+- The pass takes the first schedule that the allocator places without a single swap and
+  that is faster than the input order after allocation. A smaller `cap` leaves the
+  allocator slack the model cannot see: alignment, fragmentation, NSS program slots. On
+  most functions the first cap places, and the pass stops there.
+- `measureRealAllocation` runs the allocation tail of the real pipeline on a clone. It
+  gives the makespan after allocation, and it tells if the allocator added swaps: a swap
+  adds DMA loads or stores, so it compares the count of top-level loads and stores before
+  and after the allocation.
+- A placed schedule must also be faster than the input order with the constant-load
+  moves. The prediction of the input order has no constant-load moves, so it is too easy
+  to beat: xception block13_sepconv2 on SL2610 takes 1982.8 us with that bar alone, and
+  1686.0 us (the time of `constant-loads`) with this check. A placed schedule that does
+  not beat it is dropped.
+- A schedule that needs swaps does not stop the run. The pass keeps the fastest one that
+  beats the input order, and applies it only when no cap places without swaps and wins.
+  This occurs mostly when the **input order itself** needs more LRAM than exists, so the
+  allocator swaps whatever the order. A schedule with a few swaps can also beat an input
+  order that places without swaps, when its overlap gains more than the swaps cost.
+- When two caps give the same schedule (same order and same slices), the pass prices it
+  only once.
+- A schedule must beat the input order. Before the pass prices a schedule after
+  allocation, its prediction must be lower than the higher of two prices of the input
+  order: the prediction, and the real cost after allocation as it is. The prediction
+  cannot see swaps, so the real cost is the higher one when the input order needs swaps.
+  When the input order as it is does not allocate, the bar uses the price with the
+  constant-load moves.
 - If no schedule beats the input order after allocation, the input order is kept, so the
   pass never makes a block slower by its own measure.
+- The pass prices the input order with the moves of `torq-prefetch-constant-loads` only
+  when it needs that price: when a schedule beats the input order as it is, when no
+  schedule wins, or when the input order as it is does not allocate. The faster of the two
+  prices is what a schedule must beat, and it is what the input order gets. The moves can
+  add swaps: a 1x1 conv (14x14x96 to 576, SR200) takes 111609 cycles as it is and 172582
+  cycles with the moves. When the moves are faster, the input order gets them
+  (inceptionresnetv2 conv2d_173 on SR200: 3238991 cycles, 3721596 without).
 
-Every attempt runs the real allocator on a clone, so a block pays at most 3
-allocator runs in pass 0, plus 3 more in pass 1.
+Every attempt runs the real allocator on a clone. A block pays 1 allocator run for the
+input order as it is, 1 more for the input order with the constant-load moves when the
+pass needs that price and the moves change the order, and 1 for each cap whose schedule
+passes the bar and is not a duplicate: at most 5 runs. The pass throws the clones away,
+so it runs them without the MLIR verifier.
 
 ## 9. The tile budgets
 
@@ -417,7 +451,7 @@ TileAndFuse first looks at the whole function:
 | function | budgets |
 |---|---|
 | constants fit in LRAM | the whole LRAM for every loop, as without the flag. The weights load one time and stay, so there is nothing to stream. |
-| constants > LRAM | every loop gets `--torq-prefetch-tile-budget-percent` (default 50), except the matmul loops, which get `--torq-prefetch-matmul-tile-budget-percent` (default 40). FoldConvert sizes against `--torq-prefetch-tile-budget-percent`, because the probe and the real pipeline must keep the same data in LRAM. |
+| constants > LRAM | every loop gets `--torq-prefetch-tile-budget-percent` (default 100), except the matmul loops, which get `--torq-prefetch-matmul-tile-budget-percent` (default 40). FoldConvert sizes against `--torq-prefetch-tile-budget-percent`, because the probe and the real pipeline must keep the same data in LRAM. |
 
 - **A matmul loop** is a tile loop rooted at a contraction (a matmul). The
   smaller tile costs it no halo, and the next weight tile loads while the current tile
@@ -429,16 +463,19 @@ TileAndFuse first looks at the whole function:
 - **All the loops of the function.** The free LRAM lets the next layer's
   weights load while the current layer computes. gemma3 hybrid: 61.0 ms with the smaller
   budget on the matmul loops only, 54.9 ms with it on all the loops.
-- **Convolution models are not tuned yet.** A convolution pays for a smaller tile with
-  halo reloads and recompute, so a convolution model can be slower with
-  `stream-schedule`. Do not use it for convolution models yet.
+- **The loops that are not matmuls keep the whole LRAM by default.** A smaller budget
+  helps a model like gemma3 hybrid, which sets 50 in its tests. But a convolution pays for
+  a smaller tile with halo reloads and recompute. The tile can also split the reduction
+  into a chain of programs that runs on one slice and loads the weights again: vgg16
+  block4_conv1 on SL2610 takes 8348 us with 50 and 2289 us with 100. On SR200, 50 gives
+  EfficientNet-B0 11.1 MB of NSS programs for 8 MB.
 
 ## 10. Limits and known gaps
 
 - **No swaps in the model.** The scheduler assumes everything it schedules stays in
-  LRAM. When the input order itself is over LRAM, pass 0 cannot place, and on some
-  models the schedule is predicted slower than the input order and is dropped. This
-  occurs on convolution models whose tiles fill LRAM (section 9).
+  LRAM. When the input order itself is over LRAM, no schedule places without swaps, and
+  on some models the schedule is predicted slower than the input order and is dropped.
+  This occurs on convolution models whose tiles fill LRAM (section 9).
 - **FIFO policy.** "Oldest ready first" is simple and keeps the order close to the
   input, but it is not critical-path aware. A long chain is not started earlier than
   its position says.
@@ -446,7 +483,8 @@ TileAndFuse first looks at the whole function:
   first. Splitting one op across both slices is LinalgSlicing's job, earlier in the
   pipeline.
 - **32 candidates per step.** This bounds compile time on large functions, where
-  thousands of weight loads are ready from the start.
+  thousands of weight loads are ready from the start. The DMA candidates are the 32
+  transfers needed first, so the loads of the next program are always among them.
 - **Predicted vs real.** The DMA and compute cycles are estimates (the same ones the
   compile-time profile uses), so a predicted gain is checked against the real
   allocator, never trusted on its own.
@@ -458,8 +496,8 @@ algorithm flag itself.
 
 | flag | default | meaning |
 |---|---|---|
-| `--torq-prefetch-algorithm` | `auto` | `stream-schedule` (this pass and the tile budgets of section 9), `constant-loads` (`torq-prefetch-constant-loads`), or `none`. `auto` is `constant-loads` |
-| `--torq-prefetch-tile-budget-percent` | 50 | percent of LRAM the tile-fit probe may use in a function whose constants do not fit in LRAM. FoldConvert uses it too (section 9) |
+| `--torq-prefetch-algorithm` | `auto` | `stream-schedule` (this pass and the tile budgets of section 9), `constant-loads` (`torq-prefetch-constant-loads`), or `none`. `auto` is `stream-schedule` |
+| `--torq-prefetch-tile-budget-percent` | 100 | percent of LRAM the tile-fit probe may use for a loop that is not a matmul, in a function whose constants do not fit in LRAM. FoldConvert uses it too (section 9) |
 | `--torq-prefetch-matmul-tile-budget-percent` | 40 | percent of LRAM for a matmul tile loop in a function whose constants do not fit in LRAM (section 9) |
 | `--torq-list-cap-percent` | 100 | first cap, in % of usable LRAM (then x0.85 and x0.70) |
 | `--torq-list-prefetch-percent` | 40 | `prefetchCap`, in % of `cap`, for loads of far programs |

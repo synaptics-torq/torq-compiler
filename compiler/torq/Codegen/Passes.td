@@ -830,7 +830,7 @@ def LinalgSlicing :
 def PrefetchInputs :
     InterfacePass<"torq-prefetch-inputs",
          "mlir::FunctionOpInterface"> {
-  let summary = "Reschedule the NSS stream over both slices, the DMA engine and LRAM";
+  let summary = "Reschedule the NSS stream over the target slices, the DMA engine and LRAM";
   let constructor =
       "mlir::syna::torq::createPrefetchInputsPass()";
 
@@ -841,7 +841,9 @@ def PrefetchInputs :
              "0 means the full LRAM size.">
   ];
 
+  // bufferization: the allocation passes that price an order run nested in this pass.
   let dependentDialects = [
+        "bufferization::BufferizationDialect",
         "syna::torq_hl::TorqHLDialect"
     ];
 

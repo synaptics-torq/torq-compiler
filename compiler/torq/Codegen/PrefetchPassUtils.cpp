@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "torq/Codegen/PrefetchPassUtils.h"
-#include "torq/Codegen/LramAllocation.h"
 #include "torq/Codegen/Passes.h"
 
 #include "mlir/IR/Diagnostics.h"
@@ -95,30 +94,15 @@ bool isPureProducer(Operation *op) {
                                                torq_hl::CreateInvocationOp, torq_hl::ProgramOp>(op);
 }
 
-/// Cheap whole-order probe: clone, run AddDeallocation, then ask the global LRAM planner
-/// whether this order fits without swap traffic. Orders with swap traffic proceed to the
-/// real allocation measurement below, where their cost is compared against the baseline.
-bool orderPlacesInLram(FunctionOpInterface funcOp, int64_t poolSize) {
-    Operation *clonedOp = funcOp->clone();
-    auto clone = cast<FunctionOpInterface>(clonedOp);
-
-    PassManager pm(funcOp.getContext(), clone->getName().getStringRef());
-    pm.addPass(createAddDeallocationPass());
-
-    bool fits = false;
-    if (succeeded(pm.run(clone))) {
-        std::optional<int64_t> swapBytes = lramSwapBytes(clone, poolSize);
-        fits = swapBytes == 0;
-        LLVM_DEBUG(
-            llvm::dbgs() << "[prefetch] order "
-                         << (!swapBytes ? "does not place"
-                             : fits     ? "fits"
-                                        : "needs swaps")
-                         << "\n"
-        );
+/// Counts top-level DMA loads and stores in `funcOp`.
+static size_t countDmaTransfers(FunctionOpInterface funcOp) {
+    size_t count = 0;
+    for (Operation &op : funcOp.getFunctionBody().front()) {
+        if (isa<torq_hl::LoadOp, torq_hl::StoreOp>(op)) {
+            ++count;
+        }
     }
-    clonedOp->erase();
-    return fits;
+    return count;
 }
 
 /// Ground truth for a candidate order: run the allocation tail of the NSS pipeline,
@@ -129,19 +113,74 @@ AllocOutcome measureRealAllocation(FunctionOpInterface funcOp, int64_t poolSize)
     AllocOutcome outcome;
     Operation *clonedOp = funcOp->clone();
     auto clone = cast<FunctionOpInterface>(clonedOp);
+    const size_t transfersBefore = countDmaTransfers(clone);
     {
         ScopedDiagnosticHandler swallow(funcOp.getContext(), [](Diagnostic &) {
             return success();
         });
         PassManager pm(funcOp.getContext(), clone->getName().getStringRef());
+        pm.enableVerifier(false);
         addNssLramAllocationPasses(pm, /*isRealPipeline=*/true, poolSize);
         outcome.ok = succeeded(pm.run(clone));
     }
     if (outcome.ok) {
+        outcome.noSwaps = countDmaTransfers(clone) <= transfersBefore;
         outcome.simulatedMakespan = simulateStream(clone);
     }
     clonedOp->erase();
     return outcome;
+}
+
+/// Marks the position of each op of a function on its clone, so the order of the clone maps
+/// back to the ops of the function. The ops that a pass adds to the clone have no mark.
+constexpr llvm::StringLiteral kStreamPositionAttr = "torq-prefetch-position";
+
+/// Runs PrefetchConstantLoads on a clone, after AddDeallocation as in the allocation tail
+/// (the pass reads the deallocations), and maps the order of the clone back to `funcOp`.
+/// When `outcome` is non-null and the order changed, assigns LRAM addresses on the same
+/// clone and fills `outcome`.
+SmallVector<Operation *>
+constantLoadsOrder(FunctionOpInterface funcOp, AllocOutcome *outcome, int64_t poolSize) {
+    SmallVector<Operation *> original;
+    for (Operation &op : funcOp.getFunctionBody().front()) {
+        original.push_back(&op);
+    }
+    Operation *clonedOp = funcOp->clone();
+    auto clone = cast<FunctionOpInterface>(clonedOp);
+    Builder builder(funcOp.getContext());
+    for (auto [i, op] : llvm::enumerate(clone.getFunctionBody().front())) {
+        op.setAttr(kStreamPositionAttr, builder.getI64IntegerAttr(i));
+    }
+    SmallVector<Operation *> order;
+    {
+        ScopedDiagnosticHandler swallow(funcOp.getContext(), [](Diagnostic &) {
+            return success();
+        });
+        PassManager pm(funcOp.getContext(), clone->getName().getStringRef());
+        pm.enableVerifier(false);
+        pm.addPass(createAddDeallocationPass());
+        pm.addPass(createPrefetchConstantLoadsPass());
+        if (succeeded(pm.run(clone))) {
+            for (Operation &op : clone.getFunctionBody().front()) {
+                if (auto mark = op.getAttrOfType<IntegerAttr>(kStreamPositionAttr)) {
+                    order.push_back(original[mark.getInt()]);
+                }
+            }
+            if (outcome && !order.empty() && !llvm::equal(order, original)) {
+                const size_t transfersBefore = countDmaTransfers(clone);
+                PassManager allocPm(funcOp.getContext(), clone->getName().getStringRef());
+                allocPm.enableVerifier(false);
+                allocPm.addPass(createAssignLramAddressesPass(/*replan=*/true, poolSize));
+                outcome->ok = succeeded(allocPm.run(clone));
+                if (outcome->ok) {
+                    outcome->noSwaps = countDmaTransfers(clone) <= transfersBefore;
+                    outcome->simulatedMakespan = simulateStream(clone);
+                }
+            }
+        }
+    }
+    clonedOp->erase();
+    return order;
 }
 
 int64_t simulateStream(FunctionOpInterface funcOp) {

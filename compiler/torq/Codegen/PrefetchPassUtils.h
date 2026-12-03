@@ -55,6 +55,8 @@ bool isPureProducer(Operation *op);
 struct AllocOutcome {
     /// The allocator produced a compilable function.
     bool ok = false;
+    /// True when the allocator placed LRAM without adding swap transfers.
+    bool noSwaps = false;
     /// Makespan of the allocated stream (inserted swaps included) under the in-order
     /// NSS model, or -1 when the allocation failed.
     int64_t simulatedMakespan = -1;
@@ -68,8 +70,13 @@ int64_t simulateStream(FunctionOpInterface funcOp);
 /// Runs the real allocation tail of the NSS pipeline on a clone of `funcOp`.
 AllocOutcome measureRealAllocation(FunctionOpInterface funcOp, int64_t poolSize);
 
-/// Returns true when the global planner places the reordered LRAM buffers without swaps.
-bool orderPlacesInLram(FunctionOpInterface funcOp, int64_t poolSize);
+/// The order of the top-level ops of `funcOp` after the moves of PrefetchConstantLoads, or
+/// an empty order if that pass fails. When `outcome` is non-null and the order changed,
+/// assigns LRAM addresses on the same clone (with `poolSize`) and fills `outcome`.
+/// `funcOp` does not change.
+SmallVector<Operation *> constantLoadsOrder(
+    FunctionOpInterface funcOp, AllocOutcome *outcome = nullptr, int64_t poolSize = 0
+);
 
 /// Reorders the containing block so operations appear in exactly `order`.
 void applyOrderToBlock(ArrayRef<Operation *> order);

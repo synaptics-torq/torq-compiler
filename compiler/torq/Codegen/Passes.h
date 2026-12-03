@@ -205,7 +205,7 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createMarkHostExecutorPass()
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createSinkDispatchLoadStoresPass();
 
 /// How DMA is moved to overlap compute: --torq-prefetch-algorithm. The default, auto, is
-/// constant-loads on every chip.
+/// stream-schedule on every chip.
 enum class PrefetchAlgorithm { Auto, None, ConstantLoads, StreamSchedule };
 PrefetchAlgorithm prefetchAlgorithm();
 

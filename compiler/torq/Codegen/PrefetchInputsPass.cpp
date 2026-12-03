@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 // Software pipelining for the NSS control stream: overlap DMA with slice compute and
-// run independent programs on both slices at once.
+// run independent programs on the slices of the target at once.
 //
 // The stream is in order: start_program is asynchronous (the slice computes while the
 // stream goes on), wait_program blocks, and loads and stores block on the one DMA
@@ -13,8 +13,9 @@
 // wait_program, and every pair of LRAM or XRAM accesses to overlapping bytes with one
 // write (a program holds its buffers until its wait). listSchedule then reissues it
 // in order on a simulated clock: a free slice takes the oldest ready program, the DMA
-// engine takes the oldest ready load or store if it would start before a running
-// program ends, and otherwise the stream waits for the program that ends first. LRAM
+// engine takes the ready load or store that is needed first (a load by the first
+// program that uses it) if it would start before a running program ends, and
+// otherwise the stream waits for the program that ends first. LRAM
 // is tracked with the allocator's address-space policy; loads for programs further
 // ahead may only fill part of it and must leave room for the largest program before
 // their consumer.
@@ -175,7 +176,7 @@ class StreamGraph {
     SmallVector<SmallVector<unsigned>> userAllocs_; // action -> allocs it last-uses for
     SmallVector<SmallVector<Value>> startBuffers_;  // start -> bases of args and code
     SmallVector<Value> loadDst_;                    // load -> base of its destination
-    SmallVector<int> firstConsumer_;                // load -> first start using its buffer
+    SmallVector<int> firstConsumer_;                // load -> next start using its buffer
     Operation *terminator_ = nullptr;
 
   private:
@@ -365,20 +366,20 @@ StreamGraph::StreamGraph(
         }
     }
 
+    // Backward, so a load sees the nearest start after it: a buffer that is loaded again
+    // gets the program of that load, not the first program of the buffer.
     firstConsumer_.assign(n, -1);
     {
-        llvm::DenseMap<Value, unsigned> firstStartOfBuffer;
-        for (unsigned i = 0; i < n; ++i) {
+        llvm::DenseMap<Value, unsigned> nextStartOfBuffer;
+        for (unsigned i = n; i-- > 0;) {
             if (kind_[i] == NodeKind::Start) {
                 for (Value b : startBuffers_[i]) {
-                    firstStartOfBuffer.try_emplace(b, i);
+                    nextStartOfBuffer[b] = i;
                 }
             }
-        }
-        for (unsigned i = 0; i < n; ++i) {
-            if (kind_[i] == NodeKind::Load) {
-                auto it = firstStartOfBuffer.find(loadDst_[i]);
-                if (it != firstStartOfBuffer.end() && it->second > i) {
+            else if (kind_[i] == NodeKind::Load) {
+                auto it = nextStartOfBuffer.find(loadDst_[i]);
+                if (it != nextStartOfBuffer.end()) {
                     firstConsumer_[i] = it->second;
                 }
             }
@@ -511,6 +512,17 @@ int64_t simulateOrder(const StreamGraph &g, ArrayRef<Operation *> order) {
     return std::max(t, dmaFree);
 }
 
+/// The order in which the DMA engine prefers ready transfers: a load by the next program
+/// that uses it, so the next program's weights load before weights used later;
+/// a store (or a load with no consumer) by its own position. Both are positions in
+/// the input order.
+unsigned dmaPriority(const StreamGraph &g, unsigned i) {
+    if (g.kind_[i] == NodeKind::Load && g.firstConsumer_[i] >= 0) {
+        return static_cast<unsigned>(g.firstConsumer_[i]);
+    }
+    return i;
+}
+
 /// Schedule the graph. Returns the new order of the block (terminator last) and
 /// the slice of every program start.
 SmallVector<Operation *> listSchedule(
@@ -524,18 +536,37 @@ SmallVector<Operation *> listSchedule(
     SmallVector<unsigned> remainingUsers(g.allocUserCount_.begin(), g.allocUserCount_.end());
     // Ready actions by kind, oldest first, so a step never walks the whole ready set
     // (thousands of weight loads are ready from the start on a large function).
-    std::set<unsigned> readyStarts, readyDmas, readyWaits, readyBarriers, unstartedStarts;
+    std::set<unsigned> readyStarts, readyWaits, readyBarriers, unstartedStarts;
+    // Ready loads and stores, the one needed first first (dmaPriority, then position), so
+    // the DMA candidates of a step are the transfers needed soonest.
+    std::set<std::pair<unsigned, unsigned>> readyDmas;
+    auto isDma = [&](unsigned i) {
+        return g.kind_[i] == NodeKind::Load || g.kind_[i] == NodeKind::Store;
+    };
     auto readySetOf = [&](unsigned i) -> std::set<unsigned> & {
         switch (g.kind_[i]) {
         case NodeKind::Start:
             return readyStarts;
-        case NodeKind::Load:
-        case NodeKind::Store:
-            return readyDmas;
         case NodeKind::Wait:
             return readyWaits;
         default:
             return readyBarriers;
+        }
+    };
+    auto markReady = [&](unsigned i) {
+        if (isDma(i)) {
+            readyDmas.insert({dmaPriority(g, i), i});
+        }
+        else {
+            readySetOf(i).insert(i);
+        }
+    };
+    auto markDone = [&](unsigned i) {
+        if (isDma(i)) {
+            readyDmas.erase({dmaPriority(g, i), i});
+        }
+        else {
+            readySetOf(i).erase(i);
         }
     };
     size_t actions = 0;
@@ -546,7 +577,7 @@ SmallVector<Operation *> listSchedule(
         ++actions;
         missing[i] = g.actionPreds_[i].size();
         if (missing[i] == 0) {
-            readySetOf(i).insert(i);
+            markReady(i);
         }
         if (g.kind_[i] == NodeKind::Start) {
             unstartedStarts.insert(i);
@@ -620,11 +651,11 @@ SmallVector<Operation *> listSchedule(
         peakLive = std::max(peakLive, live);
         appended[i] = true;
         out.push_back(g.ops_[i]);
-        readySetOf(i).erase(i);
+        markDone(i);
         unstartedStarts.erase(i);
         for (unsigned s : g.actionSuccs_[i]) {
             if (--missing[s] == 0) {
-                readySetOf(s).insert(s);
+                markReady(s);
             }
         }
         for (unsigned a : g.userAllocs_[i]) {
@@ -639,7 +670,9 @@ SmallVector<Operation *> listSchedule(
         }
     };
 
-    // Oldest-first candidates a step looks at; the policy takes the first that fits.
+    // Candidates a step looks at: the oldest ready programs, and the ready transfers
+    // needed first. A slice takes the first program that fits; the DMA engine takes the
+    // first transfer that fits.
     constexpr int kMaxCandidates = 32;
     size_t done = 0;
     while (done < actions) {
@@ -700,8 +733,9 @@ SmallVector<Operation *> listSchedule(
             }
         }
 
-        // (2) The DMA engine takes the oldest ready transfer that fits, if it would
-        // start before any running program ends.
+        // (2) The DMA engine takes the ready transfer that fits and is needed first
+        // (dmaPriority), if it would start before any running program ends. If none
+        // fits, the one needed first is the forced pick.
         llvm::DenseSet<Value> urgent;
         {
             int64_t k = 0;
@@ -725,14 +759,12 @@ SmallVector<Operation *> listSchedule(
                 upcomingMax.push_back({s, runningMax});
             }
         }
-        unsigned dma = UINT_MAX, forcedDma = UINT_MAX;
+        unsigned dma = UINT_MAX;
+        unsigned forcedDma = readyDmas.empty() ? UINT_MAX : readyDmas.begin()->second;
         int examinedDmas = 0;
-        for (unsigned i : readyDmas) {
+        for (auto [priority, i] : readyDmas) {
             if (++examinedDmas > kMaxCandidates) {
                 break;
-            }
-            if (forcedDma == UINT_MAX) {
-                forcedDma = i;
             }
             int64_t limit = params.cap;
             int64_t reserve = 0;
@@ -792,9 +824,10 @@ SmallVector<Operation *> listSchedule(
             sliceProg[s] = -1;
             continue;
         }
-        // Nothing fits the policy: take the oldest ready action.
+        // Nothing fits the policy: take the oldest ready action. No transfer is ready
+        // here, because the forced pick takes one.
         unsigned oldest = UINT_MAX;
-        for (std::set<unsigned> *set : {&readyStarts, &readyDmas, &readyWaits}) {
+        for (std::set<unsigned> *set : {&readyStarts, &readyWaits}) {
             if (!set->empty()) {
                 oldest = std::min(oldest, *set->begin());
             }
@@ -815,6 +848,161 @@ SmallVector<Operation *> listSchedule(
     }
     predictedMakespan = std::max(t, dmaFree);
     return out;
+}
+
+/// The cycles of `outcome` for a debug log.
+std::string cyclesText(const AllocOutcome &outcome) {
+    return outcome.ok ? std::to_string(outcome.simulatedMakespan) : std::string("FAILED");
+}
+
+/// True if `schedule` allocates and is faster than `baseline` (or `baseline` does not allocate).
+bool beatsOutcome(const AllocOutcome &schedule, const AllocOutcome &baseline) {
+    return schedule.ok && (!baseline.ok || schedule.simulatedMakespan < baseline.simulatedMakespan);
+}
+
+/// The cost of the input order after allocation, as it is or with the PrefetchConstantLoads
+/// moves, whichever is faster. Pricing the moved order is deferred until a candidate beats
+/// the unmoved input order or no schedule wins.
+struct InputOrderBaseline {
+    FunctionOpInterface funcOp;
+    ArrayRef<Operation *> inputOrder;
+    int64_t poolSize;
+    AllocOutcome kept;
+    AllocOutcome best;
+    SmallVector<Operation *> movedOrder;
+    bool movedPriced = false;
+
+    InputOrderBaseline(
+        FunctionOpInterface funcOp, ArrayRef<Operation *> inputOrder, int64_t poolSize
+    )
+        : funcOp(funcOp), inputOrder(inputOrder), poolSize(poolSize),
+          kept(measureRealAllocation(funcOp, poolSize)), best(kept) {
+        LLVM_DEBUG(llvm::dbgs() << "[prefetch] input order: " << cyclesText(kept) << " cyc\n");
+    }
+
+    /// Prices the PrefetchConstantLoads order once and updates `best` and `movedOrder`
+    /// when the moves make the input order faster. `funcOp` must hold `inputOrder`.
+    void priceMovedOrder() {
+        if (movedPriced) {
+            return;
+        }
+        movedPriced = true;
+        AllocOutcome moved;
+        SmallVector<Operation *> order = constantLoadsOrder(funcOp, &moved, poolSize);
+        if (order.empty() || llvm::equal(order, inputOrder)) {
+            LLVM_DEBUG(llvm::dbgs() << "[prefetch] input order: no constant-load moves\n");
+            return;
+        }
+        LLVM_DEBUG(
+            llvm::dbgs() << "[prefetch] input order with constant-load moves: " << cyclesText(moved)
+                         << " cyc\n"
+        );
+        if (beatsOutcome(moved, kept)) {
+            best = moved;
+            movedOrder = std::move(order);
+        }
+    }
+
+    /// True if `schedule` beats the input order both as it is and with constant-load moves.
+    bool beatenBy(const AllocOutcome &schedule) {
+        if (!beatsOutcome(schedule, kept)) {
+            return false;
+        }
+        priceMovedOrder();
+        return beatsOutcome(schedule, best);
+    }
+};
+
+/// A list schedule whose prediction beats the input order.
+struct ScheduleCandidate {
+    int64_t capPercent = 0;
+    SmallVector<Operation *> order;
+    llvm::DenseMap<Operation *, unsigned> sliceOfStart;
+    int64_t predicted = 0;
+    int64_t peak = 0;
+};
+
+bool sameSchedule(const ScheduleCandidate &a, const ScheduleCandidate &b) {
+    return a.order == b.order && a.sliceOfStart == b.sliceOfStart;
+}
+
+/// Runs listSchedule for `capPercent` of the `usable` LRAM and returns the schedule when it
+/// has all `numOps` ops of the block and a prediction below `inputBar`.
+std::optional<ScheduleCandidate> buildScheduleCandidate(
+    const StreamGraph &graph, size_t numOps, int64_t usable, int64_t capPercent, int64_t inputBar
+) {
+    ListScheduleParams params;
+    params.cap = usable * capPercent / 100;
+    params.prefetchCap = params.cap * clListPrefetchPercent / 100;
+    params.urgentStarts = clListUrgentStarts;
+    params.sliceCount = TorqHw::get().getSliceCount();
+    ScheduleCandidate candidate;
+    candidate.capPercent = capPercent;
+    candidate.order =
+        listSchedule(graph, params, candidate.sliceOfStart, candidate.predicted, candidate.peak);
+    if (candidate.order.size() != numOps || candidate.predicted >= inputBar) {
+        LLVM_DEBUG(
+            llvm::dbgs() << "[prefetch] cap " << capPercent << "%: predicted "
+                         << candidate.predicted << " cyc, input " << inputBar << " cyc; skipped\n"
+        );
+        return std::nullopt;
+    }
+    return candidate;
+}
+
+/// Builds and prices the schedule of each cap (100%, 85% and 70% of --torq-list-cap-percent of
+/// the `usable` LRAM) in turn; a smaller cap leaves the allocator more room. Returns the first
+/// schedule that places without swaps and beats `input` after allocation (a placed schedule
+/// that does not beat it is dropped). If none does, returns the fastest schedule with swaps
+/// that beats `input`, else nothing. `price` prices a schedule after allocation and leaves
+/// the input order in the block.
+std::optional<ScheduleCandidate> chooseSchedule(
+    const StreamGraph &graph, size_t numOps, int64_t usable, int64_t inputBar,
+    InputOrderBaseline &input, function_ref<AllocOutcome(const ScheduleCandidate &)> price
+) {
+    const int64_t capPercents[] = {
+        clListCapPercent, clListCapPercent * 85 / 100, clListCapPercent * 70 / 100
+    };
+    SmallVector<ScheduleCandidate> tried;
+    std::optional<ScheduleCandidate> bestSwapped;
+    int64_t bestSwappedMakespan = 0;
+
+    for (int64_t capPercent : capPercents) {
+        std::optional<ScheduleCandidate> candidate =
+            buildScheduleCandidate(graph, numOps, usable, capPercent, inputBar);
+        if (!candidate) {
+            continue;
+        }
+        if (llvm::any_of(tried, [&](const ScheduleCandidate &prev) {
+                return sameSchedule(prev, *candidate);
+            })) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[prefetch] cap " << capPercent
+                             << "%: duplicate schedule; skipped\n"
+            );
+            continue;
+        }
+        AllocOutcome outcome = price(*candidate);
+        LLVM_DEBUG(
+            llvm::dbgs() << "[prefetch] cap " << candidate->capPercent << "%: predicted "
+                         << candidate->predicted << " cyc, peak " << candidate->peak << " B, "
+                         << (outcome.noSwaps ? "placed" : "needs swaps")
+                         << ", after allocation: " << cyclesText(outcome) << " cyc, input "
+                         << cyclesText(input.best) << " cyc\n"
+        );
+        if (outcome.noSwaps) {
+            if (input.beatenBy(outcome)) {
+                return candidate;
+            }
+        }
+        else if (input.beatenBy(outcome) &&
+                 (!bestSwapped || outcome.simulatedMakespan < bestSwappedMakespan)) {
+            bestSwapped = *candidate;
+            bestSwappedMakespan = outcome.simulatedMakespan;
+        }
+        tried.push_back(std::move(*candidate));
+    }
+    return bestSwapped;
 }
 
 } // namespace
@@ -848,14 +1036,17 @@ void PrefetchInputsPass::runOnOperation() {
         llvm::dbgs() << "[prefetch] " << funcOp.getName() << ": " << programs.size()
                      << " programs\n"
     );
+    // A function this pass does not schedule gets the PrefetchConstantLoads moves.
     if (programs.size() < 2) {
-        return; // nothing to overlap
+        applyOrderToBlock(constantLoadsOrder(funcOp)); // nothing to overlap
+        return;
     }
 
     // Compute cycles come from the slice_profiling annotations already in the IR.
     llvm::DenseMap<Operation *, int64_t> programCycles;
     if (!computeProgramCycles(funcOp, programCycles)) {
         LLVM_DEBUG(llvm::dbgs() << "[prefetch] no cost model; skipping block\n");
+        applyOrderToBlock(constantLoadsOrder(funcOp));
         return;
     }
     llvm::DenseMap<Operation *, int64_t> startCompute;
@@ -893,101 +1084,46 @@ void PrefetchInputsPass::runOnOperation() {
     StreamGraph graph(originalOrder, startCompute);
     const int64_t inputPredicted = simulateOrder(graph, originalOrder);
 
-    // What a schedule has to beat. The prediction cannot see the swaps the allocator
-    // adds, so it is the bar only when the input order places without them. Otherwise
-    // the bar is the input order's real cost after allocation (efficientnet_b0 SiLU:
-    // 116k cycles predicted, 272k allocated). The pass measures it once, and only if necessary.
-    std::optional<int64_t> inputBar;
-    auto inputCost = [&]() {
-        if (!inputBar) {
-            inputBar = inputPredicted;
-            if (!orderPlacesInLram(funcOp, poolSize)) {
-                AllocOutcome input = measureRealAllocation(funcOp, poolSize);
-                if (input.ok)
-                    inputBar = std::max(inputPredicted, input.simulatedMakespan);
-            }
-        }
-        return *inputBar;
-    };
+    // The input order's cost after allocation, before a schedule replaces it. Constant-load
+    // moves are priced lazily when a candidate beats the unmoved input order or when no
+    // schedule wins.
+    InputOrderBaseline input(funcOp, originalOrder, poolSize);
+    if (!input.kept.ok) {
+        input.priceMovedOrder();
+    }
+
+    // What the prediction of a schedule has to beat before the pass prices the schedule
+    // after allocation. The prediction cannot see the swaps the allocator adds, so the bar
+    // is the higher of the two prices of the input order.
+    const int64_t inputBar =
+        input.best.ok ? std::max(inputPredicted, input.best.simulatedMakespan) : inputPredicted;
     const int64_t usable = poolSize - HwInfo::nss_max_program_size * 2;
-    const int64_t capPercents[] = {
-        clListCapPercent, clListCapPercent * 85 / 100, clListCapPercent * 70 / 100
+
+    auto applySchedule = [&](const ScheduleCandidate &candidate) {
+        applyIds(candidate.sliceOfStart);
+        applyOrderToBlock(candidate.order);
+    };
+    auto restoreInputOrder = [&]() {
+        applyOrderToBlock(originalOrder);
+        restoreInputIds();
     };
 
-    // The best schedule that only fits with the allocator's swaps, priced after allocation.
-    struct Candidate {
-        SmallVector<Operation *> order;
-        llvm::DenseMap<Operation *, unsigned> sliceOfStart;
-        int64_t makespan;
+    // Prices a schedule after allocation on a clone and puts the input order back.
+    auto priceSchedule = [&](const ScheduleCandidate &candidate) {
+        applySchedule(candidate);
+        AllocOutcome outcome = measureRealAllocation(funcOp, poolSize);
+        restoreInputOrder();
+        return outcome;
     };
-    std::optional<Candidate> best;
-
-    // Pass 0 takes the first schedule that places without swaps. Pass 1, only if none
-    // did, prices each one after allocation, its swaps included.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int64_t capPercent : capPercents) {
-            ListScheduleParams params;
-            params.cap = usable * capPercent / 100;
-            params.prefetchCap = params.cap * clListPrefetchPercent / 100;
-            params.urgentStarts = clListUrgentStarts;
-            params.sliceCount = TorqHw::get().getSliceCount();
-            llvm::DenseMap<Operation *, unsigned> sliceOfStart;
-            int64_t predicted = 0, peak = 0;
-            SmallVector<Operation *> scheduled =
-                listSchedule(graph, params, sliceOfStart, predicted, peak);
-            if (scheduled.size() != originalOrder.size() ||
-                (predicted >= inputPredicted && predicted >= inputCost())) {
-                LLVM_DEBUG(
-                    llvm::dbgs() << "[prefetch] cap " << capPercent << "%: predicted " << predicted
-                                 << " cyc, input " << inputPredicted << " cyc; skipped\n"
-                );
-                continue;
-            }
-            applyIds(sliceOfStart);
-            applyOrderToBlock(scheduled);
-            if (pass == 0) {
-                bool placed = orderPlacesInLram(funcOp, poolSize);
-                LLVM_DEBUG(
-                    llvm::dbgs() << "[prefetch] cap " << capPercent << "%: predicted " << predicted
-                                 << " cyc vs input " << inputPredicted << ", peak " << peak
-                                 << " B, " << (placed ? "placed" : "does not place") << "\n"
-                );
-                if (placed) {
-                    return;
-                }
-            }
-            else {
-                AllocOutcome outcome = measureRealAllocation(funcOp, poolSize);
-                LLVM_DEBUG(
-                    llvm::dbgs() << "[prefetch] cap " << capPercent << "%, after allocation: "
-                                 << (outcome.ok ? std::to_string(outcome.simulatedMakespan)
-                                                : std::string("FAILED"))
-                                 << " cyc\n"
-                );
-                if (outcome.ok && (!best || outcome.simulatedMakespan < best->makespan)) {
-                    best = Candidate{scheduled, sliceOfStart, outcome.simulatedMakespan};
-                }
-            }
-            applyOrderToBlock(originalOrder);
-            restoreInputIds();
-        }
-    }
-    if (!best) {
+    std::optional<ScheduleCandidate> chosen =
+        chooseSchedule(graph, originalOrder.size(), usable, inputBar, input, priceSchedule);
+    if (chosen) {
+        applySchedule(*chosen);
         return;
     }
-
-    // Keep it only if it beats the input order, priced the same way.
-    AllocOutcome input = measureRealAllocation(funcOp, poolSize);
-    LLVM_DEBUG(
-        llvm::dbgs() << "[prefetch] after allocation: schedule " << best->makespan << " vs input "
-                     << (input.ok ? std::to_string(input.simulatedMakespan) : std::string("FAILED"))
-                     << " cyc\n"
-    );
-    if (input.ok && input.simulatedMakespan <= best->makespan) {
-        return;
-    }
-    applyIds(best->sliceOfStart);
-    applyOrderToBlock(best->order);
+    // No schedule wins: keep the input order, with the constant-load moves if they are faster.
+    input.priceMovedOrder();
+    applyOrderToBlock(input.movedOrder); // empty when the input order stays as it is
 }
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPrefetchInputsPass(int64_t lramSize) {

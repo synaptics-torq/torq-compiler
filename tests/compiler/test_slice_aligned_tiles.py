@@ -22,6 +22,8 @@ def _tile_steps(torq_compiler, tmp_path, fixture):
             "--torq-target-host-triple=native",
             "--torq-disable-css",
             "--torq-disable-host",
+            # the tile steps below are for the full LRAM tile budget of constant-loads
+            "--torq-prefetch-algorithm=constant-loads",
             "--mlir-print-ir-after=torq-tile-and-fuse",
             "--mlir-disable-threading",
         ],

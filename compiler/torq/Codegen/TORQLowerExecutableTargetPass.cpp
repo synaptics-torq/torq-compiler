@@ -135,7 +135,7 @@ static llvm::cl::opt<PrefetchAlgorithm> clPrefetchAlgorithm(
     "torq-prefetch-algorithm",
     llvm::cl::desc("how DMA transfers are moved to overlap slice compute"),
     llvm::cl::values(
-        clEnumValN(PrefetchAlgorithm::Auto, "auto", "constant-loads"),
+        clEnumValN(PrefetchAlgorithm::Auto, "auto", "stream-schedule"),
         clEnumValN(PrefetchAlgorithm::None, "none", "no prefetching"),
         clEnumValN(
             PrefetchAlgorithm::ConstantLoads, "constant-loads",
@@ -144,9 +144,9 @@ static llvm::cl::opt<PrefetchAlgorithm> clPrefetchAlgorithm(
         ),
         clEnumValN(
             PrefetchAlgorithm::StreamSchedule, "stream-schedule",
-            "reschedule the whole NSS stream over both slices, the DMA engine and LRAM "
-            "(torq-prefetch-inputs), and give matmul tile loops a smaller tile budget so the "
-            "next weight tile can load meanwhile"
+            "reschedule the whole NSS stream over the slices of the target, the DMA engine and "
+            "LRAM (torq-prefetch-inputs), and give matmul tile loops a smaller tile budget so "
+            "the next weight tile can load meanwhile"
         )
     ),
     llvm::cl::init(PrefetchAlgorithm::Auto)
@@ -154,7 +154,7 @@ static llvm::cl::opt<PrefetchAlgorithm> clPrefetchAlgorithm(
 
 PrefetchAlgorithm prefetchAlgorithm() {
     if (clPrefetchAlgorithm == PrefetchAlgorithm::Auto) {
-        return PrefetchAlgorithm::ConstantLoads;
+        return PrefetchAlgorithm::StreamSchedule;
     }
     return clPrefetchAlgorithm;
 }
@@ -353,7 +353,7 @@ void addNssUpToAssignLramAddresses(
     if (!optimizeForTileAndFuse) {
         funcPm.addNestedPass<torq_hl::ProgramOp>(createConvertSliceProgramToTorqHwPass());
 
-        if (clEnableTorqProfiling || prefetchInputsEnabled()) {
+        if (clEnableTorqProfiling || (isRealPipeline && prefetchInputsEnabled())) {
             funcPm.addPass(createAnnotateDmaAndSliceCyclesPass());
         }
     }
@@ -364,8 +364,9 @@ void addNssUpToAssignLramAddresses(
         getLramSizeBasedOnBudget(budgetPercent) + HwInfo::nss_max_program_size * 2;
 
     // Reorder the NSS stream so that loads overlap slice compute. PrefetchInputs places
-    // with the same pool size AssignLramAddresses uses.
-    if (!optimizeForTileAndFuse && prefetchInputsEnabled()) {
+    // with the same pool size AssignLramAddresses uses. Only in the real pipeline: the pass
+    // prices each order with the allocation tail of the real pipeline.
+    if (isRealPipeline && prefetchInputsEnabled()) {
         funcPm.addPass(createPrefetchInputsPass(lramPoolSize));
     }
 
@@ -788,7 +789,8 @@ void addNssLramAllocationPasses(OpPassManager &funcPm, bool isRealPipeline, int6
     // Only the real pipeline prefetches: a probe throws its result away, so the overlap
     // would buy nothing there and would hide its LRAM cost from the tile choice.
     if (isRealPipeline) {
-        // only one prefetch algorithm runs in a compile
+        // only one prefetch algorithm runs in a compile: PrefetchInputs applies the
+        // constant-load moves itself when they make the input order faster
         if (prefetchAlgorithm() == PrefetchAlgorithm::ConstantLoads) {
             funcPm.addPass(createPrefetchConstantLoadsPass());
         }

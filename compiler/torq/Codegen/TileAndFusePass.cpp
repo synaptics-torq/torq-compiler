@@ -105,9 +105,12 @@ static llvm::cl::opt<bool> clValidateTilePositions(
 static llvm::cl::opt<int> clPrefetchTileBudgetPercent(
     "torq-prefetch-tile-budget-percent",
     llvm::cl::desc("with --torq-prefetch-algorithm=stream-schedule, the percent of LRAM the "
-                   "tile-fit probe may use in a function whose constants do not fit in LRAM; "
-                   "the rest stays free to load the next weights"),
-    llvm::cl::init(50)
+                   "tile-fit probe may use for a tile loop that is not a matmul, in a function "
+                   "whose constants do not fit in LRAM; the rest stays free to load the next "
+                   "weights. A smaller budget can split the reduction of a conv into a chain of "
+                   "programs that loads the weights again, and can make more NSS programs than "
+                   "fit in memory"),
+    llvm::cl::init(100)
 );
 
 static llvm::cl::opt<int> clMatmulTileBudgetPercent(
@@ -3721,7 +3724,9 @@ void TileAndFusePass::runOnOperation() {
         });
         reducedBudgets_ = constantBytes > static_cast<int64_t>(TorqHw::get().getLramSize());
     }
-    if (reducedBudgets_) {
+    // A budget of 100 or more is the whole LRAM (-1): it needs no probe pipelines of its
+    // own and no attribute on the function.
+    if (reducedBudgets_ && clPrefetchTileBudgetPercent < 100) {
         defaultBudgetPercent_ = clPrefetchTileBudgetPercent;
         funcOp->setAttr(
             kPrefetchTileBudgetAttr,

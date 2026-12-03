@@ -115,8 +115,12 @@ def case_config(request, chip_config):
 
     # On SL2610 the full models and the hybrid components use the stream schedule: it
     # overlaps the weight loads of the matmuls with compute (doc/dev-manual/prefetch_list_scheduler.md).
+    # Half of LRAM for the loops that are not matmuls leaves space to load the next layer's
+    # weights early (section 9 of that document).
     if not next_chip and ("full_model" in request.node.name or "hybrid" in request.node.name):
-        torq_compiler_options.append("--torq-prefetch-algorithm=stream-schedule")
+        torq_compiler_options += [
+            "--torq-prefetch-algorithm=stream-schedule", "--torq-prefetch-tile-budget-percent=50",
+        ]
 
     comp_config["torq_compiler_options"] = torq_compiler_options
 

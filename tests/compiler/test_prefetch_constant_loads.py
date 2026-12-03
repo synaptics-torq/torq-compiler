@@ -14,6 +14,7 @@ COMMON_FLAGS = [
     "--torq-disable-host",
     "--torq-disable-css",
     "--mlir-disable-threading",
+    "--torq-prefetch-algorithm=constant-loads",
     "--mlir-print-ir-after=torq-prefetch-constant-loads",
 ]
 

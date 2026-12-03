@@ -10,11 +10,14 @@ from torq.testing.iree import MODELS_DIR
 # compile-time profile regressions. Each test compiles a small model and reads
 # one pass's IR dump for the real dispatch (not the tile-fit probe copies).
 
+# The rules are tuned for the full LRAM tile budget of constant-loads; stream-schedule
+# gives matmul tile loops a smaller budget.
 COMMON_FLAGS = [
     "--torq-hw=SL2610",
     "--torq-target-host-triple=native",
     "--torq-disable-host",
     "--torq-disable-css",
+    "--torq-prefetch-algorithm=constant-loads",
     "--mlir-disable-threading",
 ]
 

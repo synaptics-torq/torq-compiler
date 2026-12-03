@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from torq.testing.iree import MODELS_DIR
+
 # IR checks for torq-prefetch-inputs, the stream scheduler.
 
 # Two slice programs. The second reads the first's buffer through a torq_hl.reinterpret_cast
@@ -51,27 +53,89 @@ func.func @f() {
 """
 
 
-@pytest.mark.ci
-def test_constant_load_moves_over_a_view(torq_compiler, tmp_path):
-    """The constant load moves in front of the first wait_program: the view between them is
-    not a barrier."""
+def run_prefetch_inputs(torq_compiler, tmp_path, mlir, hw):
+    """Run torq-prefetch-inputs on mlir for the chip hw and return the output lines."""
     iree_opt = Path(torq_compiler.file_path).parent / "iree-opt"
     model = tmp_path / "model.mlir"
-    model.write_text(VIEW_BETWEEN_PROGRAMS)
+    model.write_text(mlir)
     proc = subprocess.run(
         [
             str(iree_opt),
             str(model),
-            "--torq-hw=SL2610",
+            f"--torq-hw={hw}",
             "--pass-pipeline=builtin.module(func.func(torq-prefetch-inputs))",
         ],
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
-    lines = proc.stdout.splitlines()
-    load = next(i for i, line in enumerate(lines) if "memref<100000xi8> to" in line)
-    wait = next(i for i, line in enumerate(lines) if "torq_hl.wait_program" in line)
+    return proc.stdout.splitlines()
+
+
+def first_line(lines, text):
+    """The index of the first line that contains text."""
+    return next(i for i, line in enumerate(lines) if text in line)
+
+
+def load_of(name, size):
+    """A load of the size-byte constant %w<name> to a new LRAM buffer %<name>."""
+    return f"""
+  %{name} = memref.alloc() : memref<{size}xi8, #lram>
+  torq_hl.load %w{name} : memref<{size}xi8> to %{name} : memref<{size}xi8, #lram> {{element_size_bytes = {size} : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = 100 : i64}}"""
+
+
+def program_run_args(name, args, cycles, code_cycles=1):
+    """A slice program that reads the LRAM buffers args (name, size) for cycles cycles, its
+    code load, its start_program and its wait_program."""
+    types = ", ".join(f"memref<{size}xi8, #lram>" for _, size in args)
+    block_args = ", ".join(
+        f"%arg{i}: memref<{size}xi8, #lram>" for i, (_, size) in enumerate(args))
+    values = ", ".join(f"%{arg}" for arg, _ in args)
+    accesses = ", ".join("1 : i32" for _ in args)
+    return f"""
+  %{name} = torq_hl.program "{name}" : !torq_hl.program<slice> {{
+  ^bb0({block_args}):
+    torq_hw.slice_profiling
+      memory : 0 bytes
+      memory_info : ""
+      max_cycle : {cycles}
+      ndl_cycles : dedr(0) dewr(0) debr(0) deqw(0) cedw(0) cedr(0) ceww(0) cewr(0) cepr(0) acbw(0) acbr(0) acpr(0)
+    torq_hl.return
+  }}
+  %inv_{name}, %code_{name} = torq_hl.create_invocation "{name}" program(%{name} : !torq_hl.program<slice>) on 0 : !torq_hl.invocation<slice>, memref<16xi8>
+  %c_{name} = memref.alloc() : memref<16xi8, #lram>
+  torq_hl.load %code_{name} : memref<16xi8> to %c_{name} : memref<16xi8, #lram> {{element_size_bytes = 16 : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = {code_cycles} : i64}}
+  torq_hl.start_program %inv_{name} : !torq_hl.invocation<slice> args({values} : {types}) code(%c_{name} : memref<16xi8, #lram>) {{arg_accesses = [{accesses}]}}
+  torq_hl.wait_program %inv_{name} : !torq_hl.invocation<slice>"""
+
+
+def program_run(name, arg, size, cycles, code_cycles=1):
+    """A slice program that reads the size-byte LRAM buffer %<arg> for cycles cycles, its
+    code load, its start_program and its wait_program."""
+    return program_run_args(name, [(arg, size)], cycles, code_cycles=code_cycles)
+
+
+def reload_of(name, size):
+    """A second load of the size-byte constant %w<name> to the LRAM buffer %<name>."""
+    return f"""
+  torq_hl.load %w{name} : memref<{size}xi8> to %{name} : memref<{size}xi8, #lram> {{element_size_bytes = {size} : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = 100 : i64}}"""
+
+
+def func_of(consts, body):
+    """A function with the constants (name, size) and the body."""
+    decls = "".join(
+        f'\n  %w{name} = "torq_hl.const"() <{{value = dense<1> : tensor<{size}xi8>}}> : () -> memref<{size}xi8>'
+        for name, size in consts)
+    return f"#lram = #torq_hl<enc mem_space = lram>\nfunc.func @f() {{{decls}{body}\n  return\n}}\n"
+
+
+@pytest.mark.ci
+def test_constant_load_moves_over_a_view(torq_compiler, tmp_path):
+    """The constant load moves in front of the first wait_program: the view between them is
+    not a barrier."""
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, VIEW_BETWEEN_PROGRAMS, "SL2610")
+    load = first_line(lines, "memref<100000xi8> to")
+    wait = first_line(lines, "torq_hl.wait_program")
     assert load < wait, "the constant load did not move in front of the first wait_program"
 
 
@@ -124,3 +188,152 @@ def test_programs_run_on_the_slices_of_the_target(torq_compiler, tmp_path, hw, s
     assert proc.returncode == 0, proc.stderr
     used = {int(s) for s in re.findall(r"!torq_hl\.program<slice>\) on (\d+)", proc.stdout)}
     assert used == slices, proc.stdout
+
+
+@pytest.mark.ci
+def test_function_without_cost_model_gets_the_constant_load_moves(torq_compiler, tmp_path):
+    """Without slice_profiling annotations the pass does not schedule the function, but it
+    applies the torq-prefetch-constant-loads moves itself: the constant load moves in front
+    of the first wait_program."""
+    mlir = re.sub(r"\n    torq_hw\.slice_profiling(\n      .*)+", "", VIEW_BETWEEN_PROGRAMS)
+    assert "slice_profiling" not in mlir
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SL2610")
+    load = first_line(lines, "memref<100000xi8> to")
+    wait = first_line(lines, "torq_hl.wait_program")
+    assert load < wait, "the constant load did not move in front of the first wait_program"
+
+
+@pytest.mark.ci
+def test_pass_0_drops_schedule_that_does_not_beat_constant_load_moves(torq_compiler, tmp_path):
+    """The list schedule moves both the weight load and the 0-cycle code load of p1 in front
+    of wait p0. It places without swaps and beats the unmoved input prediction (2101 < 2201),
+    but ties the input order with the constant-load moves (2101 == 2101), so pass 0 drops it
+    and keeps the constant-load moves (weight load before wait p0, code load after)."""
+    mlir = func_of(
+        [("a", 1000), ("b", 2000)],
+        load_of("a", 1000) + program_run("p0", "a", 1000, 1000) +
+        load_of("b", 2000) + program_run("p1", "b", 2000, 1000, code_cycles=0),
+    )
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    wait = first_line(lines, "torq_hl.wait_program")
+    load_b = first_line(lines, "memref<2000xi8> to")
+    code_loads = [i for i, line in enumerate(lines) if "memref<16xi8> to" in line]
+    assert len(code_loads) == 2
+    assert load_b < wait, "the constant-load move was not kept"
+    assert wait < code_loads[1], "pass 0 kept a schedule that did not beat the constant-load moves"
+
+
+@pytest.mark.ci
+def test_keeps_constant_load_moves_when_no_schedule_wins(torq_compiler, tmp_path):
+    """With 2 programs and a cost model, a StreamGraph barrier between wait p0 and load b
+    keeps every list schedule at the input prediction, so no schedule wins. The pass then
+    keeps the input order with the constant-load moves."""
+    barrier = "\n  %z = arith.constant 0 : i32\n  %b_op = arith.addi %z, %z : i32"
+    mlir = func_of(
+        [("a", 1000), ("b", 2000)],
+        load_of("a", 1000) + program_run("p0", "a", 1000, 1000) + barrier +
+        load_of("b", 2000) + program_run("p1", "b", 2000, 1000),
+    )
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    wait = first_line(lines, "torq_hl.wait_program")
+    load_b = first_line(lines, "memref<2000xi8> to")
+    code_loads = [i for i, line in enumerate(lines) if "memref<16xi8> to" in line]
+    assert len(code_loads) == 2
+    assert load_b < wait, "the constant-load move was not kept when no schedule won"
+    assert wait < code_loads[1], "the code load moved across the barrier"
+
+
+@pytest.mark.ci
+def test_weight_loads_follow_program_order(torq_compiler, tmp_path):
+    """While p0 runs, the DMA loads the weights of p1 before those of p2, although the input
+    order has the load for p2 first."""
+    mlir = func_of(
+        [("a", 1000), ("b", 2000), ("c", 3000)],
+        load_of("a", 1000) + program_run("p0", "a", 1000, 1000) +
+        load_of("c", 3000) + load_of("b", 2000) +
+        program_run("p1", "b", 2000, 100) + program_run("p2", "c", 3000, 100),
+    )
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    load_p1 = first_line(lines, "memref<2000xi8> to")
+    load_p2 = first_line(lines, "memref<3000xi8> to")
+    assert load_p1 < first_line(lines, "torq_hl.wait_program"), "the schedule was not applied"
+    assert load_p1 < load_p2, "the weights of p2 loaded before the weights of p1"
+
+
+@pytest.mark.ci
+def test_next_weights_load_first_among_many_ready_loads(torq_compiler, tmp_path):
+    """With 40 ready weight loads in the reverse order of use, the weights of p1 load first,
+    although more than 32 loads come before them in the input order."""
+    count = 40
+    sizes = {k: 1100 + k for k in range(1, count + 1)}
+    loads = "".join(load_of(f"w{k}", sizes[k]) for k in range(count, 0, -1))
+    programs = "".join(program_run(f"p{k}", f"w{k}", sizes[k], 10) for k in range(1, count + 1))
+    mlir = func_of(
+        [("a", 1000)] + [(f"w{k}", sizes[k]) for k in range(1, count + 1)],
+        load_of("a", 1000) + program_run("p0", "a", 1000, 20000) + loads + programs,
+    )
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    weight_loads = [i for i, line in enumerate(lines) if "torq_hl.load" in line and
+                    any(f"memref<{size}xi8> to" in line for size in sizes.values())]
+    first = lines[weight_loads[0]]
+    assert weight_loads[0] < first_line(lines, "torq_hl.wait_program"), "the schedule was not applied"
+    assert f"memref<{sizes[1]}xi8> to" in first, f"the first weight load is {first.strip()}"
+
+
+@pytest.mark.ci
+def test_second_load_of_a_buffer_follows_its_next_program(torq_compiler, tmp_path):
+    """p0 reads the buffers a and b. Each one is then loaded again: a for p2 and b for p1.
+    The second load of b comes first, although the input order has the second load of a
+    first: a load has the priority of the next program that uses its buffer."""
+    mlir = func_of(
+        [("a", 1000), ("b", 2000)],
+        load_of("a", 1000) + load_of("b", 2000) +
+        program_run_args("p0", [("a", 1000), ("b", 2000)], 1000) +
+        reload_of("a", 1000) + reload_of("b", 2000) +
+        program_run("p1", "b", 2000, 100) + program_run("p2", "a", 1000, 100),
+    )
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    loads_a = [i for i, line in enumerate(lines) if "memref<1000xi8> to" in line]
+    loads_b = [i for i, line in enumerate(lines) if "memref<2000xi8> to" in line]
+    assert len(loads_a) == 2 and len(loads_b) == 2, "a load is missing"
+    assert loads_b[1] < loads_a[1], "the second load of a came before the second load of b"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("slices", [0, 3])
+def test_custom_hw_rejects_an_unsupported_slice_count(torq_compiler, tmp_path, slices):
+    """The scheduler uses the slice count of the target, and the code generation has state
+    for one or two slices: a custom --torq-hw with another count is an error."""
+    iree_opt = Path(torq_compiler.file_path).parent / "iree-opt"
+    model = tmp_path / "model.mlir"
+    model.write_text(VIEW_BETWEEN_PROGRAMS)
+    proc = subprocess.run(
+        [str(iree_opt), str(model), f"--torq-hw=0:512:{slices}:coral_v2:nss_v2",
+         "--pass-pipeline=builtin.module(func.func(torq-prefetch-inputs))"],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode != 0
+    assert "Slice count must be 1 or 2" in proc.stderr, proc.stderr
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    "options,runs", [([], True), (["--torq-disable-slices", "--torq-disable-css"], False)]
+)
+def test_pass_runs_only_in_the_real_pipeline(torq_compiler, tmp_path, options, runs):
+    """torq-prefetch-inputs prices each order with the allocation tail of the real pipeline.
+    The pipeline without tile-and-fuse (here --torq-disable-slices and --torq-disable-css)
+    has no such tail, so the pass does not run there. torq-prefetch-constant-loads does not
+    run with stream-schedule: torq-prefetch-inputs applies its moves itself."""
+    proc = subprocess.run(
+        [str(torq_compiler.file_path),
+         str(MODELS_DIR / "tosa_ops_host_css" / "softmax-1x1000xi8.mlir"),
+         "-o", str(tmp_path / "out.vmfb"), "--iree-hal-target-backends=torq",
+         "--torq-target-host-triple=native", "--torq-hw=SL2610", *options,
+         "--mlir-print-ir-after=torq-prefetch-inputs",
+         "--mlir-print-ir-after=torq-prefetch-constant-loads"],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert ("IR Dump After PrefetchInputs" in proc.stderr) == runs
+    assert "IR Dump After PrefetchConstantLoads" not in proc.stderr
