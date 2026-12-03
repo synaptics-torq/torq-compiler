@@ -33,6 +33,26 @@ _GLOBAL_STRIDE2 = [
     ((12, 12, 45), (12, 12), "valid"),
 ]
 
+# Stride (1, 2) depthwise convs with one output row: the H stride has no effect, so the compiler
+# rewrites them to stride (2, 2) to run on the slices. Covers 1xW, 3xW, H padding, and the 1x7
+# and 7x3 kernel limits.
+_ONE_ROW_STRIDE1X2_NSS = [
+    ((1, 33, 12), (1, 2), "same"),
+    ((3, 33, 12), (3, 1), "valid"),
+    ((1, 33, 12), (1, 3), "valid"),
+    ((1, 33, 12), (1, 5), "same"),
+    ((3, 33, 12), (3, 3), "valid"),
+    ((3, 33, 12), (3, 5), "valid"),
+    ((1, 33, 12), (3, 3), "same"),
+    ((1, 33, 12), (1, 7), "same"),
+    ((7, 33, 12), (7, 3), "valid"),
+]
+
+# One-row stride (1, 2) depthwise conv wider than 7: keeps stride (1, 2) and runs on the CSS.
+_ONE_ROW_STRIDE1X2_CSS = [
+    ((1, 33, 12), (1, 9), "same"),
+]
+
 
 CASES = {
     # a kernel as large as the frame
@@ -42,6 +62,10 @@ for _shape, _kernel, _padding in _GLOBAL_STRIDE2:
     CASES[_name(_shape, _kernel, _padding, strides=(2, 2))] = depthwise(
         _shape, _kernel, (2, 2), _padding
     )
+for _shape, _kernel, _padding in _ONE_ROW_STRIDE1X2_NSS + _ONE_ROW_STRIDE1X2_CSS:
+    CASES[_name(_shape, _kernel, _padding, strides=(1, 2))] = depthwise(
+        _shape, _kernel, (1, 2), _padding
+    )
 for _shape, _kernel, _padding in _LAYERS:
     _key = _name(_shape, _kernel, _padding, "_relu")
     if _key in CASES:
@@ -49,7 +73,11 @@ for _shape, _kernel, _padding in _LAYERS:
     CASES[_key] = sequential(_shape, layers.DepthwiseConv2D(kernel_size=_kernel, padding=_padding),
                              layers.ReLU())
 
-# The stride-2 global cases must run on the slices.
+# The stride-2 global cases and in-limit one-row stride (1, 2) cases must run on the slices.
 _NSS_ONLY = {"compiler_options": ["--torq-disable-host", "--torq-disable-css"]}
-CONFIG = {_name(shape, kernel, padding, strides=(2, 2)): _NSS_ONLY
-          for shape, kernel, padding in _GLOBAL_STRIDE2}
+CONFIG = {
+    **{_name(shape, kernel, padding, strides=(2, 2)): _NSS_ONLY
+       for shape, kernel, padding in _GLOBAL_STRIDE2},
+    **{_name(shape, kernel, padding, strides=(1, 2)): _NSS_ONLY
+       for shape, kernel, padding in _ONE_ROW_STRIDE1X2_NSS},
+}

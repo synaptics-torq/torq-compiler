@@ -1,7 +1,9 @@
-"""IR checks of the pattern that gives a stride of (1, 1) to a depthwise conv when each strided
-axis has one output (synaptics-torq/torq-compiler-dev#1789): which convs it changes, which convs
-it keeps, the image without the elements that the conv does not read, and the indexing maps of
-the new conv. tests/ops has the numerical tests.
+"""IR checks of the pattern that rewrites the stride of a depthwise conv axis with one output
+(synaptics-torq/torq-compiler-dev#1789):
+- every strided axis has one output -> stride (1, 1) and remove unread elements at the image end;
+- stride (1, 2) with one output row -> stride (2, 2) when the kernel fits the stride-2 lowering;
+- indexing maps of the new conv.
+tests/ops has the numerical tests.
 """
 
 import re
@@ -76,10 +78,70 @@ def test_unread_end_of_the_image_is_removed(torq_compiler, width, strides, pad_w
 
 
 @pytest.mark.ci
-def test_indexing_maps_have_the_new_strides(torq_compiler):
+@pytest.mark.parametrize("size,kernel,pad_h,pad_w,dilations", [
+    ((1, 33), (1, 2), 0, (0, 1), (1, 1)),
+    ((1, 33), (1, 3), 0, 0, (1, 1)),
+    ((1, 33), (1, 5), 0, 2, (1, 1)),
+    ((3, 33), (3, 3), 0, 1, (1, 1)),
+    ((3, 33), (3, 5), 0, 2, (1, 1)),
+    ((1, 33), (3, 3), 1, 1, (1, 1)),  # H padding gives one output row
+    ((1, 33), (1, 7), 0, 3, (1, 1)),  # widest kernel of the slices
+    ((7, 33), (7, 3), 0, 1, (1, 1)),  # tallest kernel of the slices
+    ((1, 33), (1, 3), 0, 2, (1, 2)),  # 5 columns with the dilation
+])
+def test_one_output_row_stride1x2_becomes_2x2(torq_compiler, size, kernel, pad_h, pad_w, dilations):
+    source = conv_ir("depthwise", kernel, pad_h, pad_w, size=size, dilations=dilations,
+                     strides=(1, 2))
+    output = run_pass(torq_compiler, source)
+    assert depthwise_strides(output) == ["2"]
+    assert not slices(output)
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("size,kernel,expected_steps", [
+    ((3, 33), (3, 1), "1, 1, 1, 2"),
+    ((1, 33), (1, 1), "1, 1, 2, 2"),
+])
+def test_one_output_row_stride1x2_unit_width_is_thinned(torq_compiler, size, kernel,
+                                                        expected_steps):
+    """A one-row stride (1, 2) conv with kernel width 1 gets stride (2, 2), then the thinning
+    pattern in the same pass thins the kernel-1 axes down to stride (1, 1)."""
+    source = conv_ir("depthwise", kernel, size=size, strides=(1, 2))
+    output = run_pass(torq_compiler, source)
+    assert depthwise_strides(output) == ["1"]
+    assert slices(output) == [("%arg0", f"1, 8, {size[0]}, 17", expected_steps)]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("size,kernel,pad_h,pad_w,strides,dilations,expected", [
+    # More than one output row: the H stride has an effect.
+    ((2, 33), (1, 3), 0, 1, (1, 2), (1, 1), "[1, 2]"),
+    ((3, 33), (1, 3), 0, 1, (1, 2), (1, 1), "[1, 2]"),
+    ((1, 33), (1, 3), 1, 1, (1, 2), (1, 1), "[1, 2]"),  # H padding gives three output rows
+    # Stride already supported on the slices.
+    ((1, 33), (1, 3), 0, 1, (1, 1), (1, 1), "1"),
+    ((5, 33), (3, 3), 1, 1, (2, 2), (1, 1), "2"),
+    # One output row, but the dilated kernel exceeds the 7x7 HW limits of stride (2, 2).
+    ((1, 33), (1, 9), 0, 4, (1, 2), (1, 1), "[1, 2]"),  # wider than 7
+    ((1, 33), (1, 5), 0, 4, (1, 2), (1, 2), "[1, 2]"),  # dilated width 9
+    ((9, 33), (9, 3), 0, 1, (1, 2), (1, 1), "[1, 2]"),  # taller than 7
+])
+def test_one_row_stride1x2_other_convs_keep_their_stride(torq_compiler, size, kernel, pad_h, pad_w,
+                                                         strides, dilations, expected):
+    source = conv_ir("depthwise", kernel, pad_h, pad_w, size=size, dilations=dilations,
+                     strides=strides)
+    assert depthwise_strides(run_pass(torq_compiler, source)) == [expected]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("size,kernel,pad_w,expected_map", [
+    ((32, 1), (1, 3), 1, "d0, d3, d1 + d4, d2 + d5"),
+    ((1, 33), (1, 3), 1, "d0, d3, d1 * 2 + d4, d2 * 2 + d5"),
+])
+def test_indexing_maps_have_the_new_strides(torq_compiler, size, kernel, pad_w, expected_map):
     """A linalg named op keeps its indexing maps in an attribute after the first read. A change
     of the strides in place leaves the maps of the original strides on the conv."""
-    source = conv_ir("depthwise", (1, 3), pad_w=1, size=(32, 1), strides=(1, 2))
+    source = conv_ir("depthwise", kernel, pad_w=pad_w, size=size, strides=(1, 2))
     output = run_pass(torq_compiler, source, then=("linalg-generalize-named-ops",))
     image_maps = re.findall(r"affine_map<\(d0, d1, d2, d3, d4, d5\) -> \((d0, .*d5)\)>", output)
-    assert image_maps == ["d0, d3, d1 + d4, d2 + d5"]
+    assert image_maps == [expected_map]

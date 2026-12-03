@@ -358,9 +358,11 @@ def DecomposeConvToSpaceToDepth :
         correctly: the conv reads every second element of these axes with a
         stride of 1 (ThinUnitKernelStride2ConvPattern.cpp).
 
-        The pass also gives a stride of (1, 1) to a depthwise conv when each
-        strided axis has one output. The image loses the elements at its end
-        that this output does not read (UnitOutputStrideConvPattern.cpp).
+        The pass also rewrites depthwise conv strides on axes with one output
+        (UnitOutputStrideConvPattern.cpp): every strided axis with one output
+        gets stride (1, 1) and the image loses unread elements at its end; a
+        stride (1, 2) conv with one output row gets stride (2, 2) when its
+        kernel fits the stride-2 lowering.
     }];
 
     let constructor =

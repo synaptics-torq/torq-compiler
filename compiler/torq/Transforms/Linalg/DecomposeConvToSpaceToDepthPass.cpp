@@ -651,7 +651,8 @@ struct DecomposeConvToSpaceToDepthPass
         populateThinUnitKernelStride2ConvPatterns(ctx, patterns);
 
         // The stride of an axis with one output has no effect. The depthwise lowering does not
-        // take all strides, so a depthwise conv with these strides gets a stride of (1, 1).
+        // take all strides, so a depthwise conv gets stride (1, 1) when every strided axis has
+        // one output, or stride (2, 2) for a stride (1, 2) conv with one output row.
         populateUnitOutputStrideConvPatterns(ctx, patterns);
 
         patterns.add<DecomposeConvWithSpaceToDepthPattern>(ctx);

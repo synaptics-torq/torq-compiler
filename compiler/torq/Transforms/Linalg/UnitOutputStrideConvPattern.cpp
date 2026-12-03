@@ -4,24 +4,28 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Gives a stride of 1 to the axes of a depthwise conv that have one output
+// Rewrites the stride of a depthwise conv axis that has one output
 // (synaptics-torq/torq-compiler-dev#1789).
 //
 // Output 0 of an axis reads the image elements 0, d, ..., (K - 1) * d, for all strides. Thus the
-// stride of an axis with one output has no effect. The NSS depthwise lowering does not take all
-// strides, for example (1, 2). A 1D depthwise conv on a W of 1 with a "same" pad and a stride of
-// 2 has this stride, and it runs on the NSS as a stride (1, 1) conv.
+// stride of an axis with one output has no effect. The NSS depthwise lowering accepts only the
+// strides (1, 1), (2, 1) and (2, 2) (depthwiseStridesCapable in Conv2DPattern.cpp), so a stride
+// (1, 2) depthwise conv runs on the CSS.
 //
-// The pattern also changes the convs that the lowering takes with their strides, for example a
-// 3x3 kernel with a stride of (2, 2) on a 3x3 image. They give the same result with a stride of
-// (1, 1).
-//
-// A stride-1 axis has one output only when the image ends at the last element that output 0
-// reads. The image can have more elements, for example a W of 4 for a 1x3 kernel with a stride
-// of (1, 2). The pattern removes them from the image.
+// The pattern handles two cases:
+// 1. Every strided axis has one output: give the conv stride (1, 1) and remove the unread
+//    elements at the end of the image so the stride-1 output keeps the same shape. A 1D depthwise
+//    conv on a W of 1 with a "same" pad and a stride of 2 takes this path. This case also changes
+//    stride (2, 2) and (2, 1) convs with one output on each strided axis; the result is the same.
+// 2. Stride is (1, 2) and H has one output (while W has more than one): give the conv stride
+//    (2, 2). Audio models use this shape to halve the frequency axis on a single-row input or on
+//    an input as tall as the kernel without H padding. Convs whose kernel the stride (2, 2)
+//    lowering handles wrong keep their stride.
 
 #include "ConvStridePatternUtils.h"
 #include "Patterns.h"
+
+#include "torq/Utils/HwInfo.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 
@@ -35,11 +39,33 @@ namespace {
 // not read.
 using UnreadElements = std::array<int64_t, 2>;
 
+// Returns the size of a kernel axis with its dilation.
+int64_t getDilatedKernelSize(int64_t kernelSize, int64_t dilation) {
+    return (kernelSize - 1) * dilation + 1;
+}
+
+// Returns true when the stride (2, 2) depthwise lowering handles the dilated kernel of `conv`.
+// The lowering folds the dilation into the kernel. Conv2DPattern accepts a one-row conv with a
+// kernel wider than 7 (via its 1D depthwise check) or a dilated kernel wider than 7, and then
+// fails to compile or gives wrong results (synaptics-torq/torq-compiler-dev#3282).
+bool isKernelWithinStride2Limits(const StaticConvInfo &conv) {
+    const int64_t kernelHeight = getDilatedKernelSize(conv.kernel[0], conv.dilations[0]);
+    const int64_t kernelWidth = getDilatedKernelSize(conv.kernel[1], conv.dilations[1]);
+    return kernelHeight <= HwInfo::nss_max_kernel_height &&
+           kernelWidth <= HwInfo::nss_max_kernel_width;
+}
+
+// Returns true when `conv` has stride (1, 2), one output row, and a kernel within the HW limits
+// of the stride (2, 2) depthwise lowering.
+bool canRewriteOneRowToStride2(const StaticConvInfo &conv) {
+    return conv.strides[0] == 1 && conv.strides[1] == 2 &&
+           conv.initType.getDimSize(kFirstSpatialDim) == 1 && isKernelWithinStride2Limits(conv);
+}
+
 // Returns the unread elements of the image when each axis with a stride above 1 has one output.
 // Then the conv with a stride of (1, 1) on the image without these elements has the same result
 // and the same output shape. Returns std::nullopt in the other cases, which include a stride of
-// (1, 1). The pattern makes only a stride (1, 1) conv, because the depthwise lowering does not
-// take all the strides between (1, 1) and the original one.
+// (1, 1).
 std::optional<UnreadElements> getUnreadElementsOfUnitOutputAxes(const StaticConvInfo &conv) {
     UnreadElements unread{0, 0};
     bool hasStride = false;
@@ -51,7 +77,7 @@ std::optional<UnreadElements> getUnreadElementsOfUnitOutputAxes(const StaticConv
         if (conv.initType.getDimSize(dim) != 1) {
             return std::nullopt;
         }
-        const int64_t window = (conv.kernel[axis] - 1) * conv.dilations[axis] + 1;
+        const int64_t window = getDilatedKernelSize(conv.kernel[axis], conv.dilations[axis]);
         unread[axis] = conv.imageType.getDimSize(dim) - window;
         hasStride = true;
     }
@@ -137,7 +163,7 @@ bool readsOnlyLowBorder(Value image, const StaticConvInfo &conv) {
     ArrayRef<int64_t> low = padOp.getStaticLow();
     for (int64_t axis = 0; axis < 2; ++axis) {
         const int64_t dim = kFirstSpatialDim + axis;
-        const int64_t window = (conv.kernel[axis] - 1) * conv.dilations[axis] + 1;
+        const int64_t window = getDilatedKernelSize(conv.kernel[axis], conv.dilations[axis]);
         if (conv.strides[axis] != 1 && !ShapedType::isDynamic(low[dim]) && low[dim] >= window) {
             return true;
         }
@@ -173,22 +199,28 @@ class UnitOutputStrideDepthwisePattern : public OpRewritePattern<linalg::Depthwi
         if (!conv) {
             return rewriter.notifyMatchFailure(op, "shapes are not static");
         }
-        std::optional<UnreadElements> unread = getUnreadElementsOfUnitOutputAxes(*conv);
-        if (!unread) {
-            return rewriter.notifyMatchFailure(op, "the strides are (1, 1) or have an effect");
-        }
-        if (readsOnlyLowBorder(op.getInputs()[0], *conv)) {
-            return rewriter.notifyMatchFailure(op, "output 0 reads only the low border");
-        }
-
         // A new op, not a change of the strides in place: a linalg named op keeps its indexing
         // maps in an attribute after the first read, and these maps have the original strides.
-        Value image = createImageWithoutUnread(rewriter, op.getLoc(), op.getInputs()[0], *unread);
-        rewriter.replaceOpWithNewOp<linalg::DepthwiseConv2DNchwChwOp>(
-            op, conv->initType, ValueRange{image, op.getInputs()[1]}, op.getOutputs(),
-            rewriter.getI64TensorAttr({1, 1}), op.getDilations()
-        );
-        return success();
+        if (std::optional<UnreadElements> unread = getUnreadElementsOfUnitOutputAxes(*conv)) {
+            if (readsOnlyLowBorder(op.getInputs()[0], *conv)) {
+                return rewriter.notifyMatchFailure(op, "output 0 reads only the low border");
+            }
+            Value image =
+                createImageWithoutUnread(rewriter, op.getLoc(), op.getInputs()[0], *unread);
+            rewriter.replaceOpWithNewOp<linalg::DepthwiseConv2DNchwChwOp>(
+                op, conv->initType, ValueRange{image, op.getInputs()[1]}, op.getOutputs(),
+                rewriter.getI64TensorAttr({1, 1}), op.getDilations()
+            );
+            return success();
+        }
+        if (canRewriteOneRowToStride2(*conv)) {
+            rewriter.replaceOpWithNewOp<linalg::DepthwiseConv2DNchwChwOp>(
+                op, conv->initType, op.getInputs(), op.getOutputs(),
+                rewriter.getI64TensorAttr({2, 2}), op.getDilations()
+            );
+            return success();
+        }
+        return rewriter.notifyMatchFailure(op, "the strides are (1, 1) or have an effect");
     }
 };
 

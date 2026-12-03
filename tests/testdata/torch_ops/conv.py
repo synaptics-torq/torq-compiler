@@ -403,6 +403,59 @@ CASES = {
         auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[1, 3], pads=[0, 0, 0, 0],
         strides=[1, 2],
     ),
+    # Stride (1, 2) depthwise convs with one output row: the H stride has no effect, so the
+    # compiler rewrites them to stride (2, 2) to run on the slices. Covers 1xW, 3xW, H padding,
+    # narrow (1x2, 3x1), dilated width 5, and the 1x7 and 7x3 kernel limits.
+    "depthwise_conv2d_bf16_8x1x2_stride1x2_pads0001_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 1, 2], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[1, 2], pads=[0, 0, 0, 1],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x3x1_stride1x2_pad0_8x3x33": partial(
+        _make_conv, [1, 8, 3, 33], [8, 1, 3, 1], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[3, 1], pads=[0, 0, 0, 0],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x1x3_stride1x2_pad0_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 1, 3], [1, 8, 1, 16], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[1, 3], pads=[0, 0, 0, 0],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x1x5_stride1x2_pads0202_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 1, 5], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[1, 5], pads=[0, 2, 0, 2],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x3x3_stride1x2_pads0101_8x3x33": partial(
+        _make_conv, [1, 8, 3, 33], [8, 1, 3, 3], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[3, 3], pads=[0, 1, 0, 1],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x3x5_stride1x2_pads0202_8x3x33": partial(
+        _make_conv, [1, 8, 3, 33], [8, 1, 3, 5], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[3, 5], pads=[0, 2, 0, 2],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x3x3_stride1x2_pads1111_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 3, 3], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[3, 3], pads=[1, 1, 1, 1],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x1x7_stride1x2_pads0303_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 1, 7], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[1, 7], pads=[0, 3, 0, 3],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x7x3_stride1x2_pads0101_8x7x33": partial(
+        _make_conv, [1, 8, 7, 33], [8, 1, 7, 3], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[7, 3], pads=[0, 1, 0, 1],
+        strides=[1, 2],
+    ),
+    "depthwise_conv2d_bf16_8x1x3_d1x2_stride1x2_pads0202_8x1x33": partial(
+        _make_conv, [1, 8, 1, 33], [8, 1, 1, 3], [1, 8, 1, 17], weight_range=(-0.5, 0.5),
+        auto_pad="NOTSET", dilations=[1, 2], group=8, kernel_shape=[1, 3], pads=[0, 2, 0, 2],
+        strides=[1, 2],
+    ),
     "encoder_bf16_layer_Conv_2-sim-sl2610-v1": partial(
         _make_conv, [1, 1, 80000], [288, 1, 127], [1, 288, 1249], weight_range=(-1.6875, 1.71875),
         auto_pad="NOTSET", dilations=[1], group=1, kernel_shape=[127], pads=[0, 0], strides=[64],
