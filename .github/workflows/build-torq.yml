@@ -44,8 +44,10 @@ jobs:
   build_mpact:
     name: Build Mpact
     uses: ./.github/workflows/build-mpact.yml
+    needs: [docker_image_builder]
     with:
       target: ubuntu-24.04
+      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
 
   build_qemu:
     name: Build QEMU

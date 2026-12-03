@@ -17,6 +17,10 @@ on:
         description: Target platform for the build
         required: true
         default: ubuntu-24.04
+      image_name:
+        type: string
+        description: Docker image to use for the build
+        default: ''
 
 defaults:
   run:
@@ -56,10 +60,13 @@ jobs:
 
   build:
     name: Build mpact ${{ inputs.target }}
-    runs-on: ${{ inputs.target }}
+    runs-on: ${{ startsWith(inputs.target, 'macos-') && inputs.target || (vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt, inputs.image_name)) }}
     needs: check_cache
 
     if: needs.check_cache.outputs.cache-hit != 'true'
+
+    container:
+      image: ${{ !startsWith(inputs.target, 'macos-') && inputs.image_name || null }}
 
     steps:
 
@@ -68,7 +75,23 @@ jobs:
 
       - name: Checkout coralnpu-mpact
         run: |
+
+          # we need to mark the workspace as safe because it is owned by the runner user but we run
+          # as root in the container
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
           git submodule update --init --depth=1 third_party/coralnpu/mpact          
+
+      - name: Install bazelisk and java
+        if: ${{ !startsWith(inputs.target, 'macos-') }}
+        run: |
+          wget https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+          sha256sum -c <<< "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  bazelisk-linux-amd64"
+          chmod +x bazelisk-linux-amd64
+          mv bazelisk-linux-amd64 /usr/local/bin/bazel
+
+          apt update
+          apt install -y openjdk-21-jdk
 
       - name: Build mpact simulation library
         run: |

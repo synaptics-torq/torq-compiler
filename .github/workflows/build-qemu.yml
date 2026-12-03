@@ -75,7 +75,7 @@ jobs:
 
   build:
     name: Build qemu ${{ inputs.target }}
-    runs-on: ${{ startsWith(inputs.target, 'macos-') && inputs.target || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt, inputs.image_name) }}
+    runs-on: ${{ startsWith(inputs.target, 'macos-') && inputs.target || (vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt, inputs.image_name)) }}
     needs: check_cache
 
     if: needs.check_cache.outputs.cache-hit != 'true'
@@ -92,6 +92,11 @@ jobs:
 
       - name: Checkout qemu
         run: |
+
+          # we need to mark the workspace as safe because it is owned by the runner user but we run
+          # as root in the container
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
           git submodule update --init --depth=1 third_party/qemu
 
       - name: Install macOS dependencies
