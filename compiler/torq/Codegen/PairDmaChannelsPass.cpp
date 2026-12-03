@@ -146,9 +146,8 @@ static void addOperandRange(Value value, Hazards &hazards) {
 // Waits are not here: collectRanges handles them, because a wait ends a program that may still be
 // using memory.
 static bool cannotTouchMemory(Operation *op) {
-    return isa<torq_hw::DmaInStartOp, torq_hw::DmaOutStartOp, torq_hw::NextOp,
-               torq_hw::SliceProfilingOp, torq_hw::DispatchProfilingOp, torq_hw::GetAddressOp,
-               torq_hw::GetFunctionBlockOp, torq_hw::GetCSSTaskBlockOp>(op) ||
+    return isa<torq_hw::DmaInStartOp, torq_hw::DmaOutStartOp, torq_hw::SliceProfilingOp,
+               torq_hw::DispatchProfilingOp, torq_hw::GetAddressOp>(op) ||
            isMemoryEffectFree(op);
 }
 

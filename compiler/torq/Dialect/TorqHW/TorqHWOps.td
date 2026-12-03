@@ -100,24 +100,6 @@ def TorqHW_CDMAWaitOp : TorqHW_Op<"cdma_wait"> {
   let assemblyFormat = "attr-dict";
 }
 
-def TorqHW_NextOp : TorqHW_Op<"next", [Terminator]> {
-  let summary = "Jump to code block in dest, this is a special type of nss_task that is also a terminator.";
-  let arguments = (ins AnyMemRef:$dest_address);
-  let successors = (successor AnySuccessor:$dest_block);
-}
-
-def TorqHW_GetFunctionBlockOp : TorqHW_Op<"get_function_block"> {
-  let summary = "Get a XRAM memref containing the bitstream of the given code block of the current function";
-  let arguments = (ins IndexAttr:$id);
-  let results = (outs AnyMemRef:$block);
-}
-
-def TorqHW_GetCSSTaskBlockOp : TorqHW_Op<"get_css_task_block"> {
-  let summary = "Get a XRAM memref containing the compiled code for a given CSS task";
-  let arguments = (ins FlatSymbolRefAttr:$task_name);
-  let results = (outs AnyMemRef:$block);
-}
-
 def TorqHW_GetAddressOp : TorqHW_Op<"get_address"> {
   let summary = "Gets the address of a given memref (either XRAM or LRAM depending on the memory space)";
   let arguments = (ins AnyMemRef:$memref);
