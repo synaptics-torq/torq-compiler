@@ -336,6 +336,43 @@ Use this flow when you only need target runtime artifacts.
 
 The statically linked ``torq-run-module`` is available in ``../iree-build-soc/third_party/iree/tools/torq-run-module``.
 
+### Flow C: clang and the Astra sysroot (macOS)
+
+The Astra toolchain only runs on x86-64 Linux. On another host, macOS included, clang and lld
+build the runtime against the toolchain's target sysroot (the headers and libraries of the board
+image), packaged as `astra-sysroot.tgz`. This flow builds `torq-run-module` without the Python
+bindings.
+
+1. Get the package, in either way:
+
+   - Download it from the `astra-sysroot` artifact of the last Release run of `main`: pass
+     `--from-ci` to the build script below (needs `gh`).
+   - Make it from the Astra toolchain installer, without installing the toolchain. The script
+     downloads the installer (about 2.3 GB, or pass it with `--installer`), checks its MD5,
+     unpacks the parts of the target sysroot that the build uses (about 170 MB) and packs them
+     into `third_party/runtimes-prebuilt/astra-sysroot/astra-sysroot.tgz`:
+
+     ```shell
+     $ scripts/setup_astra_sysroot.sh
+     ```
+
+     CI makes the package the same way (`.github/workflows/build-astra-sysroot.yml`). The
+     toolchain release is set in `scripts/astra_toolchain.env`, for this script and for
+     `scripts/install_toolchain.sh`.
+
+2. Build the target runtime (needs `brew install llvm lld` and the host tools of a host build,
+   see Flow B step 3):
+
+   ```shell
+   $ scripts/build_astra_runtime_macos.sh --host-build-dir ../iree-build --from-ci
+   ```
+
+   The script configures a build with `scripts/toolchain.aarch64-astra.cmake` in
+   `tmp/astra-runtime-macos/build`, and builds `runtime/tools/torq-run-module` there.
+
+To test a runtime change on a board or on the emulator, deploy that runner with
+`torq-lab boards setup --local-runner-path` (see [](testing_howto.md)).
+
 ## Build the kernel module
 
  You can build the kernel module required for the NPU as follows:

@@ -25,6 +25,7 @@ jobs:
       sources: >-
         scripts/install_astra_dependencies.sh
         scripts/install_toolchain.sh
+        scripts/astra_toolchain.env
         scripts/configure_astra_python.sh
         requirements_astra.txt
       source_submodules: third_party/iree

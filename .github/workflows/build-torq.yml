@@ -85,6 +85,12 @@ jobs:
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
+  build_astra_sysroot:
+    name: Build Astra sysroot
+    uses: ./.github/workflows/build-astra-sysroot.yml
+    with:
+      retention-days: ${{ inputs.push == 'true' && 30 || 1 }}
+
   build_astra_image:
     name: Build Astra SL qemu image
     uses: ./.github/workflows/build-astra-image.yml

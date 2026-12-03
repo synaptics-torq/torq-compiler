@@ -58,6 +58,15 @@ $ torq-lab boards setup --local-runner-path release/tools/astra-sl-torq-run-modu
     --local-ko-path release/lib/syna_npu.ko
 ```
 
+To test a change to the kernel driver (`runtime/torq_hw/hal/SL2610`) on macOS, build the module
+with `scripts/build_soc_ko_macos.sh --from-ci` (needs `brew install make llvm lld` and `gh`)
+and pass `--local-ko-path tmp/soc-ko-macos/module/syna_npu.ko`. Run the tests with
+`--torq-runtime-hw-type astra_machina`, so they go through `/dev/torq`, and with
+`--recompute-cache`: the cached results don't depend on the kernel module. Likewise, to test a
+runtime change, build the runner with `scripts/build_astra_runtime_macos.sh --from-ci
+--host-build-dir <host build>` (see "Flow C" in [](getting_started.md)) and pass
+`--local-runner-path tmp/astra-runtime-macos/build/runtime/tools/torq-run-module`.
+
 On a physical board this step is optional. On an emulated board it is needed: the driver
 of the guest image doesn't start, so there is no `/dev/torq` until `setup` loads one.
 Run it again after each restart of the emulator.

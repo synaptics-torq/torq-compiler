@@ -1,0 +1,76 @@
+name: Build Astra sysroot
+
+# Packages the target sysroot of the Astra SDK (scripts/setup_astra_sysroot.sh), used to build the
+# runtime for the Astra SL boards with clang on a host without the SDK, e.g. macOS
+# (scripts/toolchain.aarch64-astra.cmake). Uploaded as the astra-sysroot artifact, like the
+# ko-dependencies artifact for the kernel module.
+
+on:
+  workflow_call:
+    inputs:
+      retention-days:
+        description: Retention of the astra-sysroot artifact
+        required: false
+        default: 1
+        type: number
+    outputs:
+      cache_key:
+        description: Cache key of the built package
+        value: ${{ jobs.build.outputs.cache-key }}
+      path:
+        description: Path to the built package
+        value: ${{ jobs.build.outputs.path }}
+
+jobs:
+
+  build:
+    name: Build
+
+    # the SDK is public: no internal resources needed
+    runs-on: ubuntu-24.04
+
+    outputs:
+      cache-key: ${{ steps.gen_vars.outputs.cache_key }}
+      path: ${{ steps.gen_vars.outputs.path }}
+
+    steps:
+
+    - name: Checkout scripts
+      uses: actions/checkout@v6
+      with:
+        sparse-checkout: |
+          .github/workflows/build-astra-sysroot.yml
+          scripts/setup_astra_sysroot.sh
+          scripts/astra_toolchain.env
+
+    - name: Generate cache key and paths
+      id: gen_vars
+      run: |
+        echo "cache_key=astra-sysroot-${{ hashFiles('.github/workflows/build-astra-sysroot.yml', 'scripts/setup_astra_sysroot.sh', 'scripts/astra_toolchain.env') }}" >> $GITHUB_OUTPUT
+        echo "path=third_party/runtimes-prebuilt/astra-sysroot/astra-sysroot.tgz" >> $GITHUB_OUTPUT
+
+    - id: restore_cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ steps.gen_vars.outputs.path }}
+        key: ${{ steps.gen_vars.outputs.cache_key }}
+
+    - name: Package the Astra sysroot
+      if: steps.restore_cache.outputs.cache-hit != 'true'
+      run: |
+        scripts/setup_astra_sysroot.sh --work-dir "${RUNNER_TEMP}/astra-sysroot"
+        rm -rf "${RUNNER_TEMP}/astra-sysroot"
+
+    - name: Upload to cache
+      if: steps.restore_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ steps.gen_vars.outputs.path }}
+        key: ${{ steps.gen_vars.outputs.cache_key }}
+
+    - name: Upload as artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: astra-sysroot
+        path: ${{ steps.gen_vars.outputs.path }}
+        retention-days: ${{ inputs.retention-days }}
