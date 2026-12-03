@@ -21,6 +21,10 @@ permissions:
   packages: write
   attestations: write
   
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   check_format:
@@ -39,7 +43,7 @@ jobs:
   build:
     name: Build
     needs: check_format
-    if: ${{ vars.CODEBUILD_PROJECT_CODEBASE != '' && github.event_name != 'workflow_call' }}
+    if: ${{ ( vars.CODEBUILD_PROJECT_CODEBASE != '' || vars.SELF_HOSTED_RUNNER_LABEL != '' ) && github.event_name != 'workflow_call' }}
     uses: ./.github/workflows/build-torq.yml    
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}

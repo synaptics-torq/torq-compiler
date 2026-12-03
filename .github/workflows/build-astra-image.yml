@@ -5,6 +5,11 @@ on:
     secrets:
       LINUX_KERNEL_SSH_KEY:
         required: true
+    inputs:
+      image_name:
+        description: Docker image to use for building the Astra SL image
+        required: true
+        type: string
     outputs:
       cache_key:
         description: Cache key of the prepared image
@@ -17,6 +22,10 @@ on:
 env:
   ASTRA_SDK_BASE_URL: ${{ vars.ASTRA_SDK_BASE_URL }}
   ASTRA_SDK_IMAGE_SUBDIR: ${{ vars.ASTRA_SDK_IMAGE_SUBDIR }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
 
@@ -60,8 +69,10 @@ jobs:
 
     # we build on AWS to ensure we can access internal resources
     runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:ubuntu-7.0
+      - ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+
+    container:
+      image: ${{ inputs.image_name }}
 
     steps:
 
@@ -75,9 +86,8 @@ jobs:
       - name: Install dependencies
         run: |
           # zstd keeps GitHub cache compression consistent between lookup and build runners
-          sudo apt-get update
-          sudo apt-get install -y zstd gcc-aarch64-linux-gnu flex bison bc \
-            e2fsprogs android-sdk-libsparse-utils lz4 cpio python3
+          apt-get update
+          apt-get install -y e2fsprogs android-sdk-libsparse-utils lz4 cpio python3
 
       - name: Build virtio kernel modules
         working-directory: third_party/qemu/tests/astra_sl_linux

@@ -17,6 +17,10 @@ concurrency:
   group: dashboard-build
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
     build-and-push:
@@ -33,7 +37,7 @@ jobs:
             attestations: write
             id-token: write
 
-        runs-on: codebuild-${{vars.CODEBUILD_PROJECT_DOCKER}}-${{ github.run_id }}-${{ github.run_attempt }}
+        runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
         steps:
 
@@ -46,6 +50,11 @@ jobs:
           - name: Show AWS identity
             run: |
               aws sts get-caller-identity
+
+          - name: Use a clean Docker config (no credential helper)
+            run: |
+              mkdir -p "$RUNNER_TEMP/docker-config"
+              echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
 
           - name: Log in to ECR
             run: |

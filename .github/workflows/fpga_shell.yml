@@ -4,6 +4,10 @@ on:
 
   workflow_dispatch:
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   create_shell:    
     name: Create a AWS FPGA shell

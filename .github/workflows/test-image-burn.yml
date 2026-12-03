@@ -99,6 +99,10 @@ concurrency:
   group: syna-uboot-burn-astra-sh
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   syna-uboot-flash:
     runs-on: astra-machina-sl-sh

@@ -18,6 +18,10 @@ on:
         required: true
         default: ubuntu-24.04
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   check_cache:

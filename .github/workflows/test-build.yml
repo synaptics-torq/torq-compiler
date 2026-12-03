@@ -41,6 +41,10 @@ permissions:
   packages: write
   attestations: write
   
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   test_cmodel:

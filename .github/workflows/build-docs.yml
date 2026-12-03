@@ -3,6 +3,10 @@ name: Build Documentation
 on:
   workflow_call:
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   doc_build:
     name: Build

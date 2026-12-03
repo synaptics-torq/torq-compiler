@@ -11,6 +11,10 @@ permissions:
     contents: read
     id-token: write # required to assume the role in AWS
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   build:
@@ -32,9 +36,10 @@ jobs:
 
     needs: build
 
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ needs.build.outputs.docker_image_tests_name }}
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+
+    container:
+      image: ${{ needs.build.outputs.docker_image_tests_name }}
 
     steps:
       

@@ -5,6 +5,11 @@ on:
     secrets:
       LINUX_KERNEL_SSH_KEY:
         required: true
+    inputs:
+      image_name:
+        description: Docker image to use for building KO dependencies
+        required: true
+        type: string
     outputs:
       cache_key:
         description: Cache key of the built artifact
@@ -15,19 +20,23 @@ on:
         value: ${{ jobs.build.outputs.path }}
 
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   build:
     name: Build
-
-    # we build on AWS to ensure we can access internal resources, we use a default image to avoid dependencies
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:ubuntu-7.0
+    
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
     outputs:
       cache-key: ${{ steps.gen_vars.outputs.cache_key }}
       path: ${{ steps.gen_vars.outputs.path }}
+
+    container:
+      image: ${{ inputs.image_name }}
 
     steps:
 
@@ -40,27 +49,12 @@ jobs:
         echo "cache_key=ko-deps-${{ hashFiles('.github/workflows/build-ko-dependencies.yml', 'scripts/setup_soc_ko_build_deps.sh', 'scripts/kernel.gitlink', 'scripts/driver.gitlink') }}" >> $GITHUB_OUTPUT
         echo "path=third_party/runtimes-prebuilt/soc-kernel/syna-kernel-artifacts.tgz" >> $GITHUB_OUTPUT
 
-    - name: Install zstd
-      run: |
-        # zstd is used to compress the cache artifact by the action/cache plugin, and is not installed by default on ubuntu 22.04
-        # It must be installed before the cache lookup because actions/cache hashes the compression method into the cache version.
-        sudo apt-get update
-        sudo apt-get install -y zstd
-
     - id: lookup_cache
       uses: actions/cache/restore@v5
       with:
         path: ${{ steps.gen_vars.outputs.path }}
         key: ${{ steps.gen_vars.outputs.cache_key }}
         lookup-only: true
-
-    - name: Install dependencies
-      if: steps.lookup_cache.outputs.cache-hit != 'true'
-      run: |
-
-        # install the dependencies instead of using the CI docker to avoid circular dependencies between
-        # the docker image and the kernel module artifacts
-        sudo apt-get install -y binutils-arm-linux-gnueabihf gcc-aarch64-linux-gnu flex bison bc
 
     - name: Build Kernel Module dependenencies
       if: steps.lookup_cache.outputs.cache-hit != 'true'

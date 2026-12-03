@@ -20,4 +20,5 @@ apt-get install -y cmake ninja-build clang lld llvm wget curl git git-lfs gh cla
                          graphviz imagemagick \
                          meson python3 pkgconf patchelf libglib2.0-dev libpixman-1-dev \
                          libcap-dev libcap-ng-dev libslirp-dev libfdt-dev \
+                         e2fsprogs android-sdk-libsparse-utils lz4 cpio \
                          libattr1-dev libusb-1.0-0-dev

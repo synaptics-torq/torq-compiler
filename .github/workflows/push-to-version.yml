@@ -6,6 +6,10 @@ on:
         description: 'Target branch name'
         required: true        
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   push-to-repo:
     name: Push current branch into version branch

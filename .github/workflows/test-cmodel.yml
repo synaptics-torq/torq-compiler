@@ -23,6 +23,10 @@ env:
   RUN_RELEASE_ONLY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-release-only')) && 'true' || 'false' }}
   DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test_cmodel:
     name: Test on C model for ${{ matrix.chip }}
@@ -34,19 +38,19 @@ jobs:
         # ["sl2610-v1", "sr200-v1"]
         chip: ${{ vars.TEST_CHIPS && fromJSON(vars.TEST_CHIPS) || fromJSON('["sl2610-v1"]') }}
 
-    timeout-minutes: 50
+    timeout-minutes: 120
 
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ inputs.docker_image_tests_name }}
-        instance-size:xlarge
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+
+    container:
+      image: ${{ inputs.docker_image_tests_name }}
 
     env:      
       TEST_STATUS_REPORT_PATH: ${{ github.workspace }}/host_test_status_${{ matrix.chip }}.json
       CMODEL_PROFILING_LOGS_PATH: ${{ github.workspace }}/cmodel_compile_profiling_logs_${{ matrix.chip }}
       QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
       # emulated boards: 18 pytest workers share them, so fewer boards make the tests wait
-      QEMU_COUNT: 8
+      QEMU_COUNT: 4
 
     steps:
       
@@ -103,7 +107,7 @@ jobs:
           emulator_count: ${{ env.QEMU_COUNT }}
           pytest_args: >-
             -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
-            -n 18 --dist worksteal --slow-tests-first --durations=30
+            -n 8 --dist worksteal --slow-tests-first --durations=30
             --show-capture=no --tb=short --check-xfails
             --torq-runtime-hw-type sim
             --torq-chips ${{ matrix.chip }}            

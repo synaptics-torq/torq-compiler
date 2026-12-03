@@ -29,6 +29,10 @@ permissions:
   packages: write
   attestations: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   docker_image_builder:
@@ -73,12 +77,18 @@ jobs:
   build_ko_dependencies:
     name: Build KO dependencies
     uses: ./.github/workflows/build-ko-dependencies.yml
+    needs: [docker_image_builder]
+    with:
+      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
   build_astra_image:
     name: Build Astra SL qemu image
     uses: ./.github/workflows/build-astra-image.yml
+    needs: [docker_image_builder]
+    with:
+      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
@@ -149,17 +159,17 @@ jobs:
     name: Build compiler and runtime
     needs: [docker_image_builder, build_mpact, build_qemu, build_astra_image]
 
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ needs.docker_image_builder.outputs.image_name }}
-        instance-size:xlarge
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+
+    container:
+      image: ${{ needs.docker_image_builder.outputs.image_name }}
 
     env:
       SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
       SCCACHE_REGION: ${{ vars.AWS_REGION }}
       SCCACHE_S3_KEY_PREFIX: clang-build
 
-    timeout-minutes: 50 # ensure build jobs fail before CodeBuild kills the runners
+    timeout-minutes: 50
 
     steps:
 
@@ -180,6 +190,12 @@ jobs:
         with:
           path: code
           lfs: true
+
+      # local actions are resolved by the runner on the host, where the "code" symlink is dangling
+      - name: Make local actions visible to workflow
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.github"
+          cp -r /workspace/code/.github/actions "$GITHUB_WORKSPACE/.github/actions"
 
       - name: Update required submodules
         working-directory: /workspace/code
@@ -202,7 +218,7 @@ jobs:
           retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
 
       - name: Configure AWS credentials
-        uses: ./code/.github/actions/configure-aws-credentials
+        uses: ./.github/actions/configure-aws-credentials
         id: configure-aws-credentials
         with:
           aws_region: ${{ vars.AWS_REGION }}
@@ -250,7 +266,7 @@ jobs:
 
       - name: Compute wheel version variable
         id: vars
-        uses: ./code/.github/actions/wheel-version
+        uses: ./.github/actions/wheel-version
         with:
           workdir: /workspace/code
 
@@ -355,9 +371,10 @@ jobs:
     name: Build Astra machina
     needs: [docker_image_builder_astra, build_ko_dependencies]
 
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ needs.docker_image_builder_astra.outputs.image_name }}
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+
+    container:
+      image: ${{ needs.docker_image_builder_astra.outputs.image_name }}
 
     steps:
 
@@ -375,6 +392,12 @@ jobs:
         with:
           path: code
           lfs: true
+
+      # local actions are resolved by the runner on the host, where the "code" symlink is dangling
+      - name: Make local actions visible to workflow
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.github"
+          cp -r /workspace/code/.github/actions "$GITHUB_WORKSPACE/.github/actions"
 
       - name: Download ko dependencies from cache
         uses: actions/cache/restore@v5
@@ -408,7 +431,7 @@ jobs:
 
       - name: Compute wheel version variable
         id: vars
-        uses: ./code/.github/actions/wheel-version
+        uses: ./.github/actions/wheel-version
         with:
           workdir: /workspace/code
 

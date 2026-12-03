@@ -46,13 +46,17 @@ on:
         description: Name of the built Docker image
         value: ${{ jobs.build-and-push.outputs.image_name }}
         
+defaults:
+  run:
+    shell: bash
+
 jobs:
 
   build-and-push:
 
     name: Build
 
-    runs-on: codebuild-${{vars.CODEBUILD_PROJECT_DOCKER}}-${{ github.run_id }}-${{ github.run_attempt }}
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
     outputs:
       image_name: ${{ steps.check-image.outputs.image_name }}
@@ -177,6 +181,11 @@ jobs:
             fi
             cp -a -- "$cache_path" "$destination"
           done
+
+      - name: Use a clean Docker config (no credential helper)
+        run: |
+          mkdir -p "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
 
       - name: Log in to ECR
         if: steps.check-image.outputs.image_found != 'true'

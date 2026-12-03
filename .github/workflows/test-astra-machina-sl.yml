@@ -39,7 +39,7 @@ jobs:
 
     runs-on: astra-machina-sl
 
-    timeout-minutes: 50 # this is not enough in case there is a lot of contention on astra machina but we can't increase it as codebuild kills the job at 60 mins anyways
+    timeout-minutes: 50
     
     concurrency:
       group: astra_machina_sl_${{ matrix.chip }} # only one job at a time can take control of the boards

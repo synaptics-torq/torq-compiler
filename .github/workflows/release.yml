@@ -20,6 +20,10 @@ concurrency:
   # we release only the last push to each ref_name but we let each release process to complete
   group: release-${{ github.ref_name }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   
   build:
