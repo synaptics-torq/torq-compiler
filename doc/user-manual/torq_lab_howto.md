@@ -114,7 +114,9 @@ using the compiler's own estimate, **without running the model**. It always comp
 options added. An `.onnx` or `.tflite` model is imported once, and all the builds use the same
 `.mlir`. Before the first build, `tune` deletes `<work-dir>/tune`, the builds of an earlier run
 (the report and the imported model stay); to keep the builds of a run, give the next run another
-`--work-dir`. `--print-plan` shows the candidates and their work directories without importing or
+`--work-dir`. `tune` writes the file `.torq-lab-tune` in `<work-dir>/tune` and deletes the
+directory only when this file is there: if `<work-dir>/tune` was not made by `tune`, `tune` stops
+with an error and deletes nothing. `--print-plan` shows the candidates and their work directories without importing or
 compiling.
 
 With no `--candidates`, `tune` tries a built-in list of option sets (a baseline plus 8

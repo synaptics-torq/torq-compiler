@@ -21,12 +21,21 @@ import pytest
 
 from torq.lab.cli import commands as cli
 from torq.lab.cli import tuning
+from torq.lab.pipeline import io
 from ._lab_fake_tools import write_fake_compile
 
 TOSA_MLIR = """
 module {
   func.func @main(%arg0: tensor<1x4xf32>) -> tensor<1x4xf32> {
     return %arg0 : tensor<1x4xf32>
+  }
+}
+"""
+
+DYNAMIC_MLIR = """
+module {
+  func.func @main(%arg0: tensor<?x4xbf16>) -> tensor<?x4xbf16> {
+    return %arg0 : tensor<?x4xbf16>
   }
 }
 """
@@ -313,6 +322,170 @@ def test_tune_print_plan_lists_candidates_without_side_effects(fake_tools, capsy
         assert f"{name}: " in out
         assert str(tuning.candidate_work_dir(work, index, name)) in out
     assert not work.exists()
+
+
+@pytest.mark.parametrize("option, reason", [
+    ("--profile-compile", "every build is already profiled"),
+    ("--no-auto-debug", "does not run the auto-debug"),
+    ("--reuse-work-dir", "deletes the builds of an earlier run"),
+])
+def test_tune_refuses_options_it_cannot_use(fake_tools, caplog, option, reason):
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work), option])
+
+    assert rc == 2
+    assert f"tune does not use {option}: " in caplog.text
+    assert reason in caplog.text
+    assert not work.exists()
+
+
+def test_tune_deletes_the_builds_of_an_earlier_run(fake_tools):
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+    candidates = _write_candidates(fake_tools, [{"name": "c1", "compiler_options": ["--c1"]}])
+    argv = ["tune", str(model), "--work-dir", str(work), "--candidates", str(candidates)]
+    assert cli.main(argv) == 0
+    assert (work / "tune" / tuning.BUILDS_MARKER).is_file()
+    # Files of the earlier run: an old debug file of the baseline (it would be read
+    # with the new one) and the build of a candidate that is not in the list now.
+    old_debug = work / "tune" / "00-baseline" / "debug" / "main_dispatch_9_old.mlirb"
+    old_build = work / "tune" / "05-removed" / "model.vmfb"
+    for path in (old_debug, old_build):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"old")
+
+    assert cli.main(argv) == 0
+
+    assert not old_debug.exists()
+    assert not old_build.parent.exists()
+    assert (work / "tune" / tuning.BUILDS_MARKER).is_file()
+    assert _read_report(work)["candidates"][0]["status"] == "ok"
+
+
+def test_tune_keeps_a_tune_directory_it_did_not_make(fake_tools, caplog):
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+    user_file = work / "tune" / "notes.txt"
+    user_file.parent.mkdir(parents=True)
+    user_file.write_text("mine")
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work)])
+
+    assert rc == 1
+    assert "was not made by torq-lab tune" in caplog.text
+    assert user_file.read_text() == "mine"
+
+
+def _fail_to_delete(path, *args, **kwargs):
+    raise OSError("Device or resource busy")
+
+
+def test_tune_stops_when_the_builds_cannot_be_deleted(fake_tools, monkeypatch, caplog):
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+    old_debug = work / "tune" / "00-baseline" / "debug" / "main_dispatch_9_old.mlirb"
+    old_debug.parent.mkdir(parents=True)
+    old_debug.write_bytes(b"old")
+    (work / "tune" / tuning.BUILDS_MARKER).write_text("")
+    monkeypatch.setattr(tuning.shutil, "rmtree", _fail_to_delete)
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work)])
+
+    # The old .mlirb must not be read with the new builds: tune stops instead.
+    assert rc == 1
+    assert "cannot delete the builds of an earlier run" in caplog.text
+    assert "Device or resource busy" in caplog.text
+    assert not (work / "tuning-report.json").exists()
+
+
+def test_tune_checks_the_io_shapes_once(fake_tools, monkeypatch):
+    calls = []
+    original = io.dynamic_io_types
+
+    def counting_dynamic_io_types(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(io, "dynamic_io_types", counting_dynamic_io_types)
+    model = _write_model(fake_tools)
+    candidates = _write_candidates(fake_tools, [
+        {"name": "c1", "compiler_options": ["--c1"]},
+        {"name": "c2", "compiler_options": ["--c2"]},
+    ])
+
+    rc = cli.main([
+        "tune", str(model),
+        "--work-dir", str(fake_tools / "work"),
+        "--candidates", str(candidates),
+        "--jobs", "3",
+    ])
+
+    assert rc == 0
+    # One check for the three builds: the check parses the full model.
+    assert len(calls) == 1
+
+
+def test_tune_stops_once_on_dynamic_io_before_any_build(fake_tools, caplog):
+    model = fake_tools / "dynamic.mlir"
+    model.write_text(DYNAMIC_MLIR)
+    work = fake_tools / "work"
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work)])
+
+    assert rc == 1
+    assert caplog.text.count("dynamic dimension(s) in its entry function I/O") == 1
+    assert not (work / "tune").exists()
+
+
+def _cycles_by_candidate(debug_dir):
+    # The debug dir is in the work dir of the candidate, which carries its name.
+    if "broken" in str(debug_dir):
+        raise tuning.LabError("no cycles")
+    return 800 if "fast" in str(debug_dir) else 1000
+
+
+def _cycles_without_baseline(debug_dir):
+    if "baseline" in str(debug_dir):
+        raise tuning.LabError("no cycles")
+    return 800
+
+
+def test_tune_reports_the_change_vs_the_baseline(fake_tools, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(tuning, "_estimated_cycles", _cycles_by_candidate)
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+    candidates = _write_candidates(fake_tools, [
+        {"name": "fast", "compiler_options": ["--fast"]},
+        {"name": "broken", "compiler_options": ["--broken"]},
+    ])
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work), "--candidates", str(candidates)])
+
+    assert rc == 0
+    saved = _read_report(work)
+    assert [c["vs_baseline_percent"] for c in saved["candidates"]] == [0.0, -20.0, None]
+    assert saved["recommended"]["vs_baseline_percent"] == -20.0
+    assert "fast: estimated cycles 800 (-20.0% vs baseline, compile" in caplog.text
+    assert "baseline: estimated cycles 1000 (compile" in caplog.text
+    assert "Fewest estimated cycles: fast (800; -20.0% vs baseline, compile" in caplog.text
+
+
+def test_tune_has_no_change_vs_the_baseline_when_the_baseline_fails(fake_tools, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(tuning, "_estimated_cycles", _cycles_without_baseline)
+    model = _write_model(fake_tools)
+    work = fake_tools / "work"
+    candidates = _write_candidates(fake_tools, [{"name": "fast", "compiler_options": ["--fast"]}])
+
+    rc = cli.main(["tune", str(model), "--work-dir", str(work), "--candidates", str(candidates)])
+
+    assert rc == 0
+    saved = _read_report(work)
+    assert [c["vs_baseline_percent"] for c in saved["candidates"]] == [None, None]
+    assert "fast: estimated cycles 800 (compile" in caplog.text
 
 
 # -- reading the cycle estimate (fake dispatches) ------------------------

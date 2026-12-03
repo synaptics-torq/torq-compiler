@@ -283,6 +283,7 @@ Source: `torq.lab.pipeline.workflow`.
 ├── phases/             # --dump-phases
 ├── profiles/<date>/    # host_profile.csv, Perfetto traces, perfetto_viewer.html
 ├── remote/             # files staged for a board run
+├── tune/.torq-lab-tune # tune: marks tune/ as made by tune, which deletes it at the next run
 ├── tune/NN-<name>/     # tune: the build of each candidate (00-baseline first)
 └── tuning-report.json  # tune: the report
 ```

@@ -34,6 +34,10 @@ from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig
 # is always added separately, so the file lists only the variations.
 DEFAULT_CANDIDATES_PATH = Path(__file__).resolve().parent / "default_candidates.json"
 
+# File that tune writes in <work-dir>/tune. tune deletes <work-dir>/tune at the start
+# of the next run only when this file is there, so it never deletes a user directory.
+BUILDS_MARKER = ".torq-lab-tune"
+
 
 def _load_candidates(path: Path) -> List[dict]:
     try:
@@ -75,6 +79,30 @@ def candidate_list(candidates_path: Optional[Path]) -> List[dict]:
     """
     candidates_file = candidates_path if candidates_path is not None else DEFAULT_CANDIDATES_PATH
     return [{"name": "baseline", "compiler_options": []}, *_load_candidates(candidates_file)]
+
+
+def _prepare_builds_dir(work_dir) -> None:
+    """Make an empty ``<work-dir>/tune`` for the builds, with the marker of tune in it.
+
+    The builds of an earlier run are deleted, because torq-compile does not delete
+    old ``.mlirb`` files and they would be read with the new ones. A ``tune``
+    directory without the marker was not made by tune, so it is not deleted.
+    """
+    builds_dir = Path(work_dir) / "tune"
+    if builds_dir.exists():
+        if not (builds_dir / BUILDS_MARKER).is_file():
+            raise LabError(
+                f"{builds_dir} was not made by torq-lab tune (no {BUILDS_MARKER} file); "
+                "give another --work-dir, or delete it"
+            )
+        try:
+            shutil.rmtree(builds_dir)
+        except OSError as exc:
+            raise LabError(f"cannot delete the builds of an earlier run in {builds_dir}: {exc}") from exc
+    builds_dir.mkdir(parents=True)
+    (builds_dir / BUILDS_MARKER).write_text(
+        "Builds of torq-lab tune. tune deletes this directory at the start of its next run.\n"
+    )
 
 
 def candidate_work_dir(work_dir, index: int, name: str) -> Path:
@@ -293,9 +321,8 @@ def tune(
     pipe = ModelPipeline(config)
     source = pipe.ensure_mlir()
     pipe.check_static_io_shapes(source)
-    # Remove the builds of an earlier run before any candidate starts: torq-compile
-    # does not delete old .mlirb files, which would be read with the new ones.
-    shutil.rmtree(Path(config.work_dir) / "tune", ignore_errors=True)
+    # Before any candidate starts (no thread runs yet).
+    _prepare_builds_dir(config.work_dir)
     report = {
         "schema_version": 1,
         "command": "tune",
