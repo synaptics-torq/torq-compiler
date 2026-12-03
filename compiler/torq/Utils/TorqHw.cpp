@@ -16,8 +16,8 @@ namespace mlir::syna::torq {
 llvm::SmallVector<TorqHw, 2> hwTypes = {
     TorqHw(
         "SL2610", 0x0, "Synaptics SL2610 SoC family", 512 * 1024, 2, "coral_v1", "nss_v1", 8, 0.65,
-        "aarch64-unknown-linux-gnu", "generic",
-        "+neon,+crypto,+crc,+dotprod,+rdm,+rcpc,+lse,+fullfp16"
+        // LLVM derives the features from the core (dotprod, fullfp16, crypto, ...)
+        "aarch64-unknown-linux-gnu", "cortex-a55", ""
     ),
     TorqHw(
         "SR200", 0x1, "Synaptics SR200 SoC family", 256 * 1024, 1, "coral_v2", "nss_v2", 8, 0.5,

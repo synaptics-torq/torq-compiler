@@ -580,7 +580,7 @@ def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
     if _is_emulated_sr200(chip_config.data, runtime_hw_type.data):
         options = [
             "--torq-target-host-triple=aarch64-unknown-linux-gnu",
-            "--torq-target-host-cpu=generic",
+            "--torq-target-host-cpu=cortex-a55",
             "--torq-target-host-cpu-features=+neon",
         ]
         return VersionedUncachedData(options, "torq_target_host_options" + _hash_data(options))

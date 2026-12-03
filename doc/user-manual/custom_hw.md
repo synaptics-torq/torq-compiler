@@ -33,7 +33,7 @@ Available Torq Hardware Types:
 | Slices | 2 | 1 |
 | CSS core | RV32IM (`coral_v1`) | RV32IMF with the Zve32x vector extension (`coral_v2`) |
 | NSS features | `nss_v1` | `nss_v2` |
-| Host CPU | Arm Cortex-A (`aarch64-unknown-linux-gnu`) | Arm Cortex-M85 (`thumbv8.1m.main-none-eabihf`) |
+| Host CPU | Arm Cortex-A55 (`aarch64-unknown-linux-gnu`) | Arm Cortex-M85 (`thumbv8.1m.main-none-eabihf`) |
 | DDR bandwidth | 6.4 GB/s | 3.2 GB/s |
 | Hardware ID | 0x0 | 0x1 |
 
