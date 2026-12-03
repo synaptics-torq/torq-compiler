@@ -69,7 +69,7 @@ jobs:
 
     # we build on AWS to ensure we can access internal resources
     runs-on:
-      - ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
+      - ${{ format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
     container:
       image: ${{ inputs.image_name }}
