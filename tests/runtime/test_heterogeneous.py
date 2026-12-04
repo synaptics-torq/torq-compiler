@@ -3,7 +3,7 @@ from torq.testing.cases import get_test_cases_from_files
 from torq.testing.iree import list_mlir_files
 from torq.testing.comparison import compare_test_results
 from torq.testing.cases import Case
-from torq.testing.versioned_fixtures import versioned_generated_file_fixture, versioned_hashable_object_fixture, VersionedUncachedData
+from torq.testing.versioned_fixtures import versioned_generated_file_fixture, VersionedUncachedData, _hash_data
 from ..models.test_tflite_mbv2 import download_mobilenetv2_model, mbv2_compile_options, mbv2_input_data, _compare_full_model_pair
 
 
@@ -17,16 +17,29 @@ def mbv2_model(request, cache):
     return VersionedUncachedData(data=download_mobilenetv2_model(cache), version="mbv2_model")
 
 
-# hashable: its version is the options, so the C model job and the jobs on hardware, which get the
-# same options, share the compiled model in the test cache. It gets the fixtures themselves, not
-# their data.
-@versioned_hashable_object_fixture
-def heterogeneous_extra_compiler_options(request, runtime_hw_type):
-    # The QEMU simulator runs the Astra Machina guest runtime on AArch64.
-    if runtime_hw_type.data in ("astra_machina", "sim", "aws_fpga"):
-        return ["--iree-llvmcpu-target-triple=aarch64-unknown-linux-gnu", "--iree-llvmcpu-target-cpu=generic", "--iree-llvmcpu-target-cpu-features=+neon,+crypto,+crc,+dotprod,+rdm,+rcpc,+lse,+sve"]
-    else:
-        return ["--iree-llvmcpu-target-cpu=host"]
+@pytest.fixture(autouse=True)
+def sl2610_only(chip_config):
+    # SR200 runs Zephyr on a Cortex-M85, which the emulator and the FPGA don't support yet: their
+    # SR200 tests run Linux on the Cortex-A55 of an Astra SL board instead.
+    if chip_config.data["target"] != "SL2610":
+        pytest.skip("heterogeneous models are only tested on SL2610 until Zephyr runs in the emulator")
+
+
+@pytest.fixture
+def runner_llvmcpu_options(runtime_hw_type, host_cpu):
+    """
+    The LLVM-CPU target of the CPU that runs torq-run-module, for the `local` device: this host for
+    host_sim and host_aws_fpga, otherwise the Cortex-A55 of the SL2610 board or its emulator.
+    """
+    if runtime_hw_type.data in ('host_sim', 'host_aws_fpga'):
+        options = ['--iree-llvmcpu-target-cpu=host']
+        return VersionedUncachedData(options, "runner_llvmcpu_options" + _hash_data([options, host_cpu.version]))
+
+    options = [
+        "--iree-llvmcpu-target-triple=aarch64-unknown-linux-gnu",
+        "--iree-llvmcpu-target-cpu=cortex-a55",
+    ]
+    return VersionedUncachedData(options, "runner_llvmcpu_options" + _hash_data(options))
 
 
 def generate_cases():
@@ -38,7 +51,8 @@ def generate_cases():
                                 "--iree-hal-local-target-device-backends=llvm-cpu",
                                 "--iree-flow-disable-deduplication", "--mlir-disable-threading"],
         "torq_runtime_options": ["--device=local-task"],
-        "extra_torq_compile_option": "heterogeneous_extra_compiler_options"
+        # the `local` device runs on the CPU of torq-run-module
+        "extra_torq_compile_option": "runner_llvmcpu_options"
     }
     
     # add all the options that are required for the torq backend to work
