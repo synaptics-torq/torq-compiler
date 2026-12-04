@@ -33,7 +33,6 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
@@ -203,9 +202,6 @@ class Serializer {
     struct EntryRelocations {
         SmallVector<PendingRelocation> pending;
         SmallVector<iree_hal_torq_Relocation_ref_t> resolved;
-        // NSS descriptor-region LRAM addresses of the entry point (program entries
-        // plus block-link targets), collected before descriptors are serialized
-        llvm::DenseSet<uint32_t> lramDescriptorAddrs;
         // MapVector: stub relocations are emitted in iteration order, which must
         // be deterministic across processes — pointer-keyed DenseMap order is not
         llvm::MapVector<Operation *, ChainStubInfo> chainStubs;
@@ -699,27 +695,16 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
     // ranges are known.
     SmallVector<uint8_t> data(codePtr, codePtr + codeDataRef.size());
 
-    // Two-slot contract: the LRAM addresses that must move when the
-    // runtime places descriptor regions at a different slot are the
-    // block-link words and the block-load DILW/DOLR addresses. The
-    // descriptor-region addresses are computed executable-globally (one
-    // program's loader DMA can target another program's entry slot): every
-    // program's entry plus every link target. LRAM allocations are disjoint,
-    // so membership by value is exact (data-buffer and slice-program
-    // addresses stay baked).
-    uint32_t lramEntry = descriptorOp.getExecutorCodeAddress() & kLramAddrMask;
-
-    llvm::DenseSet<uint32_t> descriptorAddrs;
-    descriptorAddrs.insert(lramEntry);
-    for (Attribute attr : addrWords) {
-        auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
-        if (word && word.getTag() == TORQ_AW_LINK_LADDR) {
-            descriptorAddrs.insert(word.getValue() & kLramAddrMask);
-        }
-    }
-    // union with the executable-global set collected in serializeFunction
-    descriptorAddrs.insert(_entry->lramDescriptorAddrs.begin(), _entry->lramDescriptorAddrs.end());
-
+    // Only structural LRAM words get an LramDescriptor relocation: the
+    // block-link words (tag LINK_LADDR) and the chain-link stub, which is
+    // emitted after the action-order walk. The DMA XR/XW laddr words stay
+    // baked. Matching those by value is unsound: LRAM ranges are released and
+    // reused, so a data buffer can carry the same address as a descriptor entry
+    // or link target, and the word does not say which one it refers to.
+    // Descriptor regions are not moved yet, so the baked address is exact
+    // today. The stage that moves them -- the loader DMA into the next
+    // program's slot is the case to handle -- must record the allocation each
+    // word refers to instead of inferring it by value.
     for (Attribute attr : addrWords) {
         auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
         if (!word) {
@@ -763,9 +748,7 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
             continue;
         }
 
-        bool swappable = tag == TORQ_AW_LINK_LADDR ||
-                         ((tag == TORQ_AW_DMA_XR_LADDR || tag == TORQ_AW_DMA_XW_LADDR) &&
-                          descriptorAddrs.contains(value & kLramAddrMask));
+        bool swappable = tag == TORQ_AW_LINK_LADDR;
         if (swappable) {
             // addend carries the baked LRAM address; the runtime maps it
             // to the live slot base in the 24-bit field at patch time
@@ -1533,30 +1516,6 @@ LogicalResult Serializer::serializeSections(func::FuncOp funcOp) {
     for (auto op : funcOp.getFunctionBody().getOps<torq_hl::CreateInvocationOp>()) {
         if (failed(serializeInvocation(op))) {
             return failure();
-        }
-    }
-
-    // Collect the entry point's descriptor-region LRAM addresses (every program's
-    // entry plus every block-link target) before descriptors are serialized — one
-    // program's loader DMA can reference another program's entry slot.
-    if (clEmitRelocations) {
-        for (auto op : funcOp.getFunctionBody().getOps<torq_hl::DescriptorOp>()) {
-            if (op.getInvocation().getType().getExecutor() != torq_hl::Executor::NSS) {
-                continue;
-            }
-            _entry->lramDescriptorAddrs.insert(
-                static_cast<uint32_t>(op.getExecutorCodeAddress()) & 0x00FFFFFF
-            );
-            auto attr = op->getAttrOfType<ArrayAttr>("torq_addr_words");
-            if (!attr) {
-                continue;
-            }
-            for (Attribute a : attr) {
-                auto word = dyn_cast<torq_hl::AddrWordAttr>(a);
-                if (word && word.getTag() == TORQ_AW_LINK_LADDR) {
-                    _entry->lramDescriptorAddrs.insert(word.getValue() & 0x00FFFFFF);
-                }
-            }
         }
     }
 
