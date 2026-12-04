@@ -1302,10 +1302,12 @@ iree_status_t TorqExecutable::executeActions(TorqDispatchEventLog* eventLog, con
 
 }
 
-// Record the action list once into pre-resolved replay entries.
-// Only record-time-stable facts are folded into the entry (NSS entry point,
-// host function symbol); everything else is read from the kept flatbuffer
-// handle at replay so the execution bodies cannot diverge from the walk.
+// Record the action list once into replay entries.
+// An entry folds only what the replay loop needs to decide: the action kind, so
+// an action can be no-op'd (Alloc/Dealloc, a chained boundary pair) without
+// inspecting the flatbuffer. Everything else -- params, the NSS entry point, the
+// host symbol -- is read when the action runs, through the same processAction
+// body as the walk, so the execution cannot diverge from it.
 iree_status_t TorqExecutable::buildReplayList() {
 
   auto actions = entry().actions;
@@ -1326,9 +1328,6 @@ iree_status_t TorqExecutable::buildReplayList() {
     switch (paramsType) {
       case ns(HostActionParams_StartNSSParams):
         entry.kind = ReplayEntry::Kind::NssStart;
-        // LRAM entry points are compiler-assigned and not translated with
-        // the XRAM window
-        entry.lramEntry = ns(StartNSSParams_start_address((ns(StartNSSParams_table_t))ns(HostAction_params_get(action))));
         break;
       case ns(HostActionParams_WaitNSSParams):
         entry.kind = ReplayEntry::Kind::NssWait;
@@ -1336,20 +1335,21 @@ iree_status_t TorqExecutable::buildReplayList() {
       case ns(HostActionParams_HostCopyParams):
         entry.kind = ReplayEntry::Kind::HostCopy;
         break;
-      case ns(HostActionParams_StartHostParams): {
+      case ns(HostActionParams_StartHostParams):
         entry.kind = ReplayEntry::Kind::HostStart;
-        auto params = (ns(StartHostParams_table_t))ns(HostAction_params_get(action));
-        IREE_RETURN_IF_ERROR(
-            resolveHostFunction(ns(StartHostParams_function_name(params)), &entry.hostFn));
         break;
-      }
       case ns(HostActionParams_WaitHostParams):
         entry.kind = ReplayEntry::Kind::HostWait;
         break;
-      default:
-        // Alloc/Dealloc describe fixed slots: no work at replay time
+      case ns(HostActionParams_AllocParams):
+      case ns(HostActionParams_DeallocParams):
+        // fixed slots: no work at replay time
         entry.kind = ReplayEntry::Kind::Noop;
         break;
+      default:
+        // match processAction: an action type a dispatch cannot run is an
+        // error, not something to skip silently
+        return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "unknown host action type %d", paramsType);
     }
 
     replayList.push_back(entry);

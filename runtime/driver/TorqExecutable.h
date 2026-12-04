@@ -26,24 +26,21 @@ class TorqDispatchEventLog;
 class TorqExecutable {
 
 public:
-  // Record/replay: the action list is walked once and
-  // pre-resolved into replay entries; a dispatch then replays the flat list
-  // instead of re-reading the flatbuffer. Per-inference variance enters only
-  // through binding contents and push constants (read from the dispatch state
-  // at replay time). Relocatable executables always replay; version 2 keeps the
-  // legacy walk, as do the debug modes (test vectors, step-by-step,
-  // clear-memory).
+  // Record/replay: the action list is indexed once into replay entries, so a
+  // dispatch iterates the list instead of re-reading the action vector and can
+  // no-op an action without inspecting the flatbuffer (Alloc/Dealloc, and the
+  // WaitNSS/StartNSS pair at a chained boundary). Everything a dispatch needs
+  // from an action -- its params, the host symbol -- is still read when the
+  // action runs, through the same processAction body as the legacy walk.
+  // Per-inference variance enters only through binding contents and push
+  // constants (read from the dispatch state at replay time). Relocatable
+  // executables always replay; version 2 keeps the legacy walk, as do the
+  // debug modes (test vectors, step-by-step, clear-memory).
   struct ReplayEntry {
     enum class Kind { NssStart, NssWait, HostCopy, HostStart, HostWait, Noop };
     Kind kind;
     int actionIndex{0};  // flatbuffer action index, for eventLog/dump parity
     ns(HostAction_table_t) action{nullptr};  // kept for params access
-
-    // NssStart
-    uint32_t lramEntry{0};
-
-    // HostStart (symbol resolved at record time; args rebased)
-    void* hostFn{nullptr};
   };
 
   // a chainable NSS program boundary: clearing the terminator's last_cmd bit
