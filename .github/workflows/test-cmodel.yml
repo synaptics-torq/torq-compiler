@@ -50,7 +50,7 @@ jobs:
       CMODEL_PROFILING_LOGS_PATH: ${{ github.workspace }}/cmodel_compile_profiling_logs_${{ matrix.chip }}
       QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
       # emulated boards: 18 pytest workers share them, so fewer boards make the tests wait
-      QEMU_COUNT: 4
+      QEMU_COUNT: 8
 
     steps:
       
@@ -107,7 +107,7 @@ jobs:
           emulator_count: ${{ env.QEMU_COUNT }}
           pytest_args: >-
             -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
-            -n 8 --dist worksteal --slow-tests-first --durations=30
+            -n 16 --dist worksteal --slow-tests-first --durations=30
             --show-capture=no --tb=short --check-xfails
             --torq-runtime-hw-type sim
             --torq-chips ${{ matrix.chip }}            
