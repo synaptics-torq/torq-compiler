@@ -169,15 +169,15 @@ jobs:
   # host runtime (host_sim), which developers use locally. This job keeps it working with the few
   # fast tests marked host_sim_smoke, on one chip.
   test_host_sim:
-    name: Test on host C model (host_sim smoke)
+    name: Test on host C model (host_sim smoke test)
 
     timeout-minutes: 30
 
-    runs-on:
-      - codebuild-${{ vars.CODEBUILD_PROJECT_CODEBASE }}-${{ github.run_id }}-${{ github.run_attempt }}
-        image:custom-linux-${{ inputs.docker_image_tests_name }}
-        instance-size:large
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
+    container:
+      image: ${{ inputs.docker_image_tests_name }}
+    
     steps:
 
       - name: Checkout repository
