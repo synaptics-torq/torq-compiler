@@ -1560,6 +1560,77 @@ iree_status_t TorqExecutable::mapSectionsIntoAddressSpace() {
     readOnlyBox = Box{};
   }
 
+  // Binding slots must stay outside the ranges mapped for the executable's own
+  // sections and scratch. Both paths map the boxes and then touch the binding
+  // IOVAs -- the per-dispatch attach in dmabuf mode, the bindingBox below on the
+  // copy path -- and a second mapping over pages that are already mapped either
+  // fails with EBUSY or silently replaces the first, leaving the section words
+  // that share those pages pointing at the binding's storage. Check it here so
+  // the failure names the binding and the range instead of surfacing later as a
+  // stalled job or a wrong result.
+  //
+  // bindingBox is built here as well: the copy path maps the slots as one span,
+  // so the span itself must clear the section boxes even when every individual
+  // binding does.
+  Box bindingBox;
+  for (const auto& entryPoint : entryPoints_) {
+    iree_hal_torq_Binding_vec_t bindings = entryPoint.bindings;
+    size_t bindingsCount = iree_hal_torq_Binding_vec_len(bindings);
+    for (size_t b = 0; b < bindingsCount; b++) {
+      iree_hal_torq_Binding_table_t binding = iree_hal_torq_Binding_vec_at(bindings, b);
+      uint32_t addr = iree_hal_torq_Binding_address_get(binding);
+      uint32_t size = iree_hal_torq_Binding_size_get(binding);
+      bindingBox.extend(addr, (uint64_t)addr + size);
+      // page-granular, like the attach and the mappings themselves
+      uint64_t lo = (uint64_t)addr & pageMask;
+      uint64_t hi = ((uint64_t)addr + size + 0xFFF) & pageMask;
+      auto conflicts = [&](const Box& box) {
+        return !box.empty() && lo < box.hi && box.lo < hi;
+      };
+      const Box* hit = conflicts(readOnlyBox) ? &readOnlyBox
+                      : conflicts(mutableBox) ? &mutableBox
+                                             : nullptr;
+      if (hit) {
+        return iree_make_status(
+            IREE_STATUS_FAILED_PRECONDITION,
+            "binding %d of entry point '%s' at 0x%x (size %u, pages 0x%llx..0x%llx) overlaps "
+            "the range 0x%llx..0x%llx mapped for the executable's sections or scratch: the "
+            "binding would be mapped twice (EBUSY, or a silent remap of the section's pages); "
+            "the compiler must place binding slots outside that range",
+            ns(Binding_id(binding)), entryPoint.name.c_str(), addr, size,
+            (unsigned long long)lo, (unsigned long long)hi,
+            (unsigned long long)hit->lo, (unsigned long long)hit->hi
+        );
+      }
+    }
+  }
+
+  // On the copy path the binding slots are not attached one at a time: they are
+  // mapped as the single span from the lowest to the highest slot. With one slot
+  // below the sections and one above, every slot passes the check above while
+  // the span still covers the section and scratch boxes and maps them twice.
+  if (!attachesBindings_ && !bindingBox.empty()) {
+    uint64_t lo = bindingBox.lo & pageMask;
+    uint64_t hi = (bindingBox.hi + 0xFFF) & pageMask;
+    auto conflicts = [&](const Box& box) {
+      return !box.empty() && lo < box.hi && box.lo < hi;
+    };
+    const Box* hit = conflicts(readOnlyBox) ? &readOnlyBox
+                    : conflicts(mutableBox) ? &mutableBox
+                                           : nullptr;
+    if (hit) {
+      return iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "binding slots span 0x%llx..0x%llx (mapped as one range on the copy path) overlaps "
+          "the range 0x%llx..0x%llx mapped for the executable's sections or scratch: the "
+          "slots would be mapped twice (EBUSY, or a silent remap of the section's pages); "
+          "the compiler must place binding slots outside that range",
+          (unsigned long long)lo, (unsigned long long)hi,
+          (unsigned long long)hit->lo, (unsigned long long)hit->hi
+      );
+    }
+  }
+
   auto mapBox = [&](Box& box) -> iree_status_t {
     if (box.empty()) {
       return iree_ok_status();
@@ -1593,17 +1664,8 @@ iree_status_t TorqExecutable::mapSectionsIntoAddressSpace() {
   // When bindings reach XRAM by copy (simulator, or non-dmabuf device
   // memory), their slots need backing pages; in dmabuf mode they attach per
   // dispatch and need only the IOVA reservation the claim already made.
+  // bindingBox was built above, where its span is checked against the boxes.
   if (!attachesBindings_) {
-    Box bindingBox;
-    for (const auto& entryPoint : entryPoints_) {
-      iree_hal_torq_Binding_vec_t bindings = entryPoint.bindings;
-      size_t bindingsCount = iree_hal_torq_Binding_vec_len(bindings);
-      for (size_t b = 0; b < bindingsCount; b++) {
-        iree_hal_torq_Binding_table_t binding = iree_hal_torq_Binding_vec_at(bindings, b);
-        uint32_t addr = iree_hal_torq_Binding_address_get(binding);
-        bindingBox.extend(addr, (uint64_t)addr + iree_hal_torq_Binding_size_get(binding));
-      }
-    }
     IREE_RETURN_IF_ERROR(mapBox(bindingBox));
   }
 
