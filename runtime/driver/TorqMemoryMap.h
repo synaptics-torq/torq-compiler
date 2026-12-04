@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "TorqIO.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -65,6 +67,13 @@ public:
   // succeeded.
   TorqHw* hw() const { return hw_.get(); }
 
+  // The shared hardware is one resource for the whole device: the network id,
+  // the active flag, the mapped regions and their attachments all live in it.
+  // Every path that touches it -- a dispatch, an executable's load, its
+  // destruction -- holds this lock. An executable's own mutex_ stays the inner
+  // lock, so the order is always hardware lock, then executable lock.
+  io::TorqMutex& hardwareMutex() { return hardwareMutex_; }
+
 private:
   iree_hal_device_t* device_;
   std::string hwType_;
@@ -72,6 +81,10 @@ private:
 
   // Free [start, end) ranges of the address space, sorted and disjoint.
   std::vector<std::pair<uint64_t, uint64_t>> freeRanges_;
+
+  // io::TorqMutex is the portable lock: a real std::mutex on the host build,
+  // empty on the Zephyr firmware build (TORQ_OS_RTOS), which has no <mutex>.
+  io::TorqMutex hardwareMutex_;  // serializes hw_ and freeRanges_; see hardwareMutex()
 };
 
 }  // namespace synaptics

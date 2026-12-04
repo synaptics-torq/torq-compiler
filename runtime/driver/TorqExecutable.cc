@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <limits>
 #include <functional>
+#include <optional>
 #include <map>
 #include <utility>
 
@@ -812,6 +813,11 @@ iree_status_t TorqExecutable::initialize() {
     // patched into their own buffers at load, so the first dispatch does no
     // extra work.
     memoryMap_ = iree_hal_torq_device_memory_map(nativeExecutable_->device);
+    // Reserving and mapping touch the shared hardware (the window list, the
+    // network, the regions and their attachments); a dispatch of another
+    // executable must not interleave with that.
+    std::optional<io::TorqMutex::ScopedLock> hardwareLock;
+    hardwareLock.emplace(memoryMap_->hardwareMutex());
     uint32_t placementDelta = 0;
     ret = memoryMap_->reserve(xram_base, xram_size, &placementDelta);
     if (!iree_status_is_ok(ret)) {
@@ -839,6 +845,7 @@ iree_status_t TorqExecutable::initialize() {
     if (!iree_status_is_ok(ret)) {
       return ret;
     }
+    hardwareLock.reset();
 
     createTestVectorWriters();
 
@@ -1719,6 +1726,16 @@ iree_status_t TorqExecutable::executeDispatch(uint32_t ordinal, iree_hal_executa
     eventLog.reset(TorqEventLog::get().startDispatch(entryPoints_[ordinal].name, EventType::DISPATCH));
   }
 
+  // The hardware is shared with every other executable on the device: the
+  // network id, the active flag and the mapped regions live in one TorqHw. Hold
+  // the device-wide lock for the whole dispatch, with this executable's own
+  // mutex_ as the inner lock. The order is always hardware lock, then
+  // executable lock, so the two cannot deadlock.
+  std::optional<io::TorqMutex::ScopedLock> hardwareLock;
+  if (memoryMap_) {
+    hardwareLock.emplace(memoryMap_->hardwareMutex());
+  }
+
   // acquire the mutex to ensure only one execution is running, we will be changing
   // the XRAM contents with the inputs
   io::TorqMutex::ScopedLock lock(mutex_);
@@ -1826,7 +1843,12 @@ TorqExecutable::~TorqExecutable() {
 
   // unmap this executable's buffers from the shared address space and hand
   // the reserved window back; the hardware itself is owned by the memory map
-  // and closed at device teardown
+  // and closed at device teardown. Both touch the shared hardware, so they run
+  // under its lock: an unload must not interleave with another dispatch.
+  std::optional<io::TorqMutex::ScopedLock> hardwareLock;
+  if (memoryMap_) {
+    hardwareLock.emplace(memoryMap_->hardwareMutex());
+  }
   if (memoryMap_ && memoryMap_->hw()) {
     for (auto& [addr, buffer] : mappedBuffers_) {
       memoryMap_->hw()->unmapDeviceBuffer(addr, buffer);
