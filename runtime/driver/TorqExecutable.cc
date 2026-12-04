@@ -1311,10 +1311,10 @@ iree_status_t TorqExecutable::executeActions(TorqDispatchEventLog* eventLog, con
 
 // Record the action list once into replay entries.
 // An entry folds only what the replay loop needs to decide: the action kind, so
-// an action can be no-op'd (Alloc/Dealloc, a chained boundary pair) without
-// inspecting the flatbuffer. Everything else -- params, the NSS entry point, the
-// host symbol -- is read when the action runs, through the same processAction
-// body as the walk, so the execution cannot diverge from it.
+// an action can be no-op'd (Alloc/Dealloc) without inspecting the flatbuffer.
+// Everything else -- params, the NSS entry point, the host symbol -- is read
+// when the action runs, through the same processAction body as the walk, so the
+// execution cannot diverge from it.
 iree_status_t TorqExecutable::buildReplayList() {
 
   auto actions = entry().actions;
@@ -1360,25 +1360,6 @@ iree_status_t TorqExecutable::buildReplayList() {
     }
 
     replayList.push_back(entry);
-  }
-
-  // chained boundaries turn the WaitNSS/StartNSS pair into no-ops — the
-  // engine walks from one program into the next on its own
-  if (chainingActive_) {
-    for (const ChainBoundary& boundary : this->entry().chainBoundaries) {
-      size_t waitIdx = boundary.waitActionIndex;
-      if (waitIdx + 1 >= replayList.size() ||
-          replayList[waitIdx].kind != ReplayEntry::Kind::NssWait ||
-          replayList[waitIdx + 1].kind != ReplayEntry::Kind::NssStart) {
-        return iree_make_status(
-            IREE_STATUS_DATA_LOSS,
-            "chain boundary at action %d does not bracket a WaitNSS/StartNSS pair: vmfb skew",
-            (int)waitIdx
-        );
-      }
-      replayList[waitIdx].kind = ReplayEntry::Kind::Noop;
-      replayList[waitIdx + 1].kind = ReplayEntry::Kind::Noop;
-    }
   }
 
   this->entry().replayListBuilt = true;
@@ -1914,6 +1895,27 @@ iree_status_t TorqExecutable::parseRelocations() {
     }
   }
 
+  // index alloc ids by address once: an Alloc relocation resolves through
+  // this map instead of rescanning the action list for every record
+  for (auto& entryPoint : entryPoints_) {
+    entryPoint.allocAddressById.clear();
+    iree_hal_torq_HostAction_vec_t actions = entryPoint.actions;
+    size_t actionsCount = iree_hal_torq_HostAction_vec_len(actions);
+    for (size_t a = 0; a < actionsCount; a++) {
+      iree_hal_torq_HostAction_table_t action = iree_hal_torq_HostAction_vec_at(actions, a);
+      if (iree_hal_torq_HostAction_params_type(action) !=
+          iree_hal_torq_HostActionParams_AllocParams) {
+        continue;
+      }
+      auto params = (iree_hal_torq_AllocParams_table_t)iree_hal_torq_HostAction_params_get(action);
+      // emplace keeps the first action for a repeated id, like the scan did
+      entryPoint.allocAddressById.emplace(
+          iree_hal_torq_AllocParams_id_get(params),
+          iree_hal_torq_AllocParams_address_get(params)
+      );
+    }
+  }
+
   // chainable NSS program boundaries of each entry point (present only on
   // relocation-enabled executables whose programs carry chain stubs)
   for (auto& entryPoint : entryPoints_) {
@@ -2010,28 +2012,14 @@ iree_status_t TorqExecutable::applyRelocations(uint32_t sectionIndex, std::vecto
       break;
     }
     case iree_hal_torq_RelocTarget_Alloc: {
-      // allocs are looked up by id in the action list
-      targetBase = 0;
-      bool found = false;
-      iree_hal_torq_HostAction_vec_t actions = entryPoints_[entryIndex].actions;
-      size_t actionsCount = iree_hal_torq_HostAction_vec_len(actions);
-      for (size_t a = 0; a < actionsCount && !found; a++) {
-        iree_hal_torq_HostAction_table_t action = iree_hal_torq_HostAction_vec_at(actions, a);
-        if (iree_hal_torq_HostAction_params_type(action) !=
-            iree_hal_torq_HostActionParams_AllocParams) {
-          continue;
-        }
-        auto params = (iree_hal_torq_AllocParams_table_t)iree_hal_torq_HostAction_params_get(action);
-        if (iree_hal_torq_AllocParams_id_get(params) == targetIndex) {
-          targetBase = rebaseXram(iree_hal_torq_AllocParams_address_get(params));
-          found = true;
-        }
-      }
-      if (!found) {
+      // allocs were indexed by id when the relocation table was parsed
+      auto allocIt = entryPoints_[entryIndex].allocAddressById.find(targetIndex);
+      if (allocIt == entryPoints_[entryIndex].allocAddressById.end()) {
         return iree_make_status(
             IREE_STATUS_DATA_LOSS, "relocation alloc target %d not found", (int)targetIndex
         );
       }
+      targetBase = rebaseXram(allocIt->second);
       break;
     }
     case iree_hal_torq_RelocTarget_LramDescriptor: {
@@ -2062,18 +2050,9 @@ iree_status_t TorqExecutable::loadNpuCode() {
   iree_hal_torq_Segment_vec_t segments = iree_hal_torq_ExecutableDef_code_get(executableDef());
   size_t segments_count = iree_hal_torq_Segment_vec_len(segments);
 
-  // chain marked boundaries: the terminator's last_cmd bit clears so the
-  // engine follows the chain-link word into the next program instead of
-  // stopping for the host. Only on the replay path — the walk drives every
-  // boundary from the host and would deadlock on a chained image.
-  size_t chainBoundaryCount = 0;
-  for (const auto& entryPoint : entryPoints_) {
-    chainBoundaryCount += entryPoint.chainBoundaries.size();
-  }
-  chainingActive_ = requiresRelocation_ && replayUsable() && chainBoundaryCount != 0;
-  if (chainingActive_) {
-    LOGD << "NSS chaining active with " << chainBoundaryCount << " chain boundaries";
-  }
+  // Version 3 and later executables are mapped and patched by
+  // mapSectionsIntoAddressSpace (shared address space); this path loads the
+  // version 2 image as baked, which has no relocations.
 
   for (size_t i = 0; i < segments_count; i++) {
     iree_hal_torq_Segment_table_t segment = iree_hal_torq_Segment_vec_at(segments, i);
@@ -2093,50 +2072,6 @@ iree_status_t TorqExecutable::loadNpuCode() {
     uint32_t xram_code_address = iree_hal_torq_Segment_xram_address_get(segment);
 
     if (xram_code_address != 1 ) {
-
-      // relocation-covered segments are patched into a private copy before
-      // being written at their (possibly rebased) final address
-      if (!relocationsBySection_.empty() && !relocationsBySection_[i].empty()) {
-        std::vector<uint8_t> patched(code, code + code_len);
-        iree_status_t relocStatus = applyRelocations(i, patched);
-        if (!iree_status_is_ok(relocStatus)) {
-          return relocStatus;
-        }
-        // chained boundaries: clear the terminator's last_cmd bit, turning
-        // the chain-link word after it into the jump to the next program
-        if (chainingActive_) {
-          for (const auto& entryPoint : entryPoints_) {
-            for (const ChainBoundary& boundary : entryPoint.chainBoundaries) {
-              if (boundary.terminatorSection != i) {
-                continue;
-              }
-              if (boundary.terminatorOffset + 4 > patched.size()) {
-                return iree_make_status(
-                    IREE_STATUS_DATA_LOSS, "chain terminator offset past section %d data", (int)i
-                );
-              }
-              uint32_t word;
-              memcpy(&word, patched.data() + boundary.terminatorOffset, 4);
-              if ((word >> 28) != 0xE) {
-                return iree_make_status(
-                    IREE_STATUS_DATA_LOSS, "chain terminator at section %d offset %d is not a "
-                    "last-command word (found 0x%08x): vmfb skew",
-                    (int)i, (int)boundary.terminatorOffset, word
-                );
-              }
-              word &= ~(1u << 31); // 0xE... -> 0x6...: wait without last_cmd
-              memcpy(patched.data() + boundary.terminatorOffset, &word, 4);
-            }
-          }
-        }
-        LOGD << "Loading relocated model segment at XRAM address "
-             << rebaseXram(xram_code_address) << ", len " << code_len;
-        invalidatePersistentInputCopiesForXramRange(rebaseXram(xram_code_address), code_len);
-        if (!torq_->writeXram(rebaseXram(xram_code_address), code_len, patched.data())) {
-          return iree_make_status(IREE_STATUS_INTERNAL, "failed to writeXram()");
-        }
-        continue;
-      }
 
       LOGD << "Loading model segment at XRAM address " << rebaseXram(xram_code_address) << ", len " << code_len;
 

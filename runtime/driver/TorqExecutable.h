@@ -28,14 +28,13 @@ class TorqExecutable {
 public:
   // Record/replay: the action list is indexed once into replay entries, so a
   // dispatch iterates the list instead of re-reading the action vector and can
-  // no-op an action without inspecting the flatbuffer (Alloc/Dealloc, and the
-  // WaitNSS/StartNSS pair at a chained boundary). Everything a dispatch needs
-  // from an action -- its params, the host symbol -- is still read when the
-  // action runs, through the same processAction body as the legacy walk.
-  // Per-inference variance enters only through binding contents and push
-  // constants (read from the dispatch state at replay time). Relocatable
-  // executables always replay; version 2 keeps the legacy walk, as do the
-  // debug modes (test vectors, step-by-step, clear-memory).
+  // no-op an action (Alloc/Dealloc) without inspecting the flatbuffer.
+  // Everything a dispatch needs from an action -- its params, the host symbol
+  // -- is still read when the action runs, through the same processAction body
+  // as the legacy walk. Per-inference variance enters only through binding
+  // contents and push constants (read from the dispatch state at replay time).
+  // Relocatable executables always replay; version 2 keeps the legacy walk, as
+  // do the debug modes (test vectors, step-by-step, clear-memory).
   struct ReplayEntry {
     enum class Kind { NssStart, NssWait, HostCopy, HostStart, HostWait, Noop };
     Kind kind;
@@ -45,7 +44,8 @@ public:
 
   // a chainable NSS program boundary: clearing the terminator's last_cmd bit
   // lets the engine follow the chain-link word into the next program, and
-  // the Wait/Start action pair becomes a no-op
+  // the Wait/Start action pair becomes a no-op. Boundaries are parsed and
+  // checked, but chaining is not armed yet: no load path clears a terminator.
   struct ChainBoundary {
     uint32_t waitActionIndex;
     uint32_t terminatorSection;
@@ -67,6 +67,10 @@ public:
     // NSS program boundaries of this entry point that may be chained; the
     // wait action indices refer to this entry point's actions
     std::vector<ChainBoundary> chainBoundaries;
+
+    // alloc id -> baked XRAM address, indexed once in parseRelocations so an
+    // Alloc relocation resolves without rescanning the action list
+    std::unordered_map<uint32_t, uint32_t> allocAddressById;
 
     // minimum dispatch constant count (highest constant index read + 1)
     iree_host_size_t constantCount{0};
@@ -172,11 +176,6 @@ private:
   std::vector<std::vector<std::pair<ns(Relocation_table_t), size_t>>> relocationsBySection_;
   bool requiresRelocation_{false};
   uint32_t rebaseDelta_{0};
-
-  // chaining runs only on the replay path: the legacy walk drives every
-  // program boundary from the host and would deadlock on a chained image
-  // (the engine interrupts once at the end of the chain, not per program)
-  bool chainingActive_{false};
 
   // parse and index the relocation tables; rejects malformed executables
   iree_status_t parseRelocations();

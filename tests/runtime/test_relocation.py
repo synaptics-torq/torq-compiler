@@ -35,9 +35,8 @@ def case_config(request):
         "input_data": "tweaked_random_input_data",
         "comparison_config": "comparison_config_from_mlir",
         # keep the cases on the NSS/slice path so a silent host/CSS fallback
-        # cannot mask a relocation problem
+        # cannot mask a relocation problem. Relocations are on by default.
         "torq_compiler_options": [
-            "--torq-emit-relocations",
             "--torq-disable-host",
             "--torq-disable-css",
         ],
@@ -56,8 +55,8 @@ REBASE_WITHOUT_RELOCATIONS = {
     "mlir_model_file": "static_mlir_model_file",
     "static_mlir_model_file": CASES[0],
     "input_data": "tweaked_random_input_data",
-    # explicit off: the CI branch flips the default to on, and the test needs a version 2
-    # (baked-address) vmfb either way
+    # relocations are on by default; the test needs a version 2
+    # (baked-address) vmfb, so turn them off explicitly
     "torq_compiler_options": ["--torq-emit-relocations=0", "--mlir-disable-threading"],
     "torq_runtime_options": ["--torq_rebase=4096"],
 }
