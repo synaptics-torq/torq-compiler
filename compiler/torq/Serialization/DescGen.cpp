@@ -764,6 +764,26 @@ static std::string describeAddrWordsFailure(const char *rule, size_t word, size_
     return os.str();
 }
 
+// Register words the relocation table covers, by their absolute offset in the
+// NSS register map. A register block covers one of them when its payload range
+// [a, a + 4n) contains it; the block does not have to start at the group base,
+// so a block emitted from SRC.HEAD, or one shorter than the group but still
+// reaching the word, is recorded too. All offsets are 4-byte aligned, so a
+// block either covers a whole word or none of it.
+struct AddrWordSite {
+    uint32_t offset;
+    uint32_t tag;
+};
+
+static constexpr AddrWordSite kAddrWordSites[] = {
+    {kDmaXrBlock + 4 * kXrSrcWord, TORQ_AW_DMA_XR_SRC},
+    {kDmaXrBlock + 4 * kXrLaddrWord, TORQ_AW_DMA_XR_LADDR},
+    {kDmaXwBlock + 4 * kXwDstWord, TORQ_AW_DMA_XW_DST},
+    {kDmaXwBlock + 4 * kXwLaddrWord, TORQ_AW_DMA_XW_LADDR},
+    {kSlc0CfgBlock, TORQ_AW_SLC_CFG},
+    {kSlc1CfgBlock, TORQ_AW_SLC_CFG},
+};
+
 std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
     _addrWordsError.clear();
     std::vector<torq_addr_word_t> out;
@@ -806,32 +826,14 @@ std::optional<std::vector<torq_addr_word_t>> DescGen::getAddrWords() const {
                     );
                     return std::nullopt;
                 }
-                if (a == kDmaXrBlock && kXrSrcWord < n) {
-                    out.push_back(
-                        {seg->xram_addr, (uint32_t)(i + 1 + kXrSrcWord) * 4, TORQ_AW_DMA_XR_SRC,
-                         w[i + 1 + kXrSrcWord]}
-                    );
-                    if (kXrLaddrWord < n) {
-                        out.push_back(
-                            {seg->xram_addr, (uint32_t)(i + 1 + kXrLaddrWord) * 4,
-                             TORQ_AW_DMA_XR_LADDR, w[i + 1 + kXrLaddrWord]}
-                        );
+                // every covered address word, whatever the block's shape
+                for (const AddrWordSite &site : kAddrWordSites) {
+                    if (a > site.offset || site.offset + 4 > a + 4 * n) {
+                        continue;
                     }
-                }
-                else if (a == kDmaXwBlock && kXwDstWord < n) {
+                    uint32_t index = (site.offset - a) / 4;
                     out.push_back(
-                        {seg->xram_addr, (uint32_t)(i + 1 + kXwDstWord) * 4, TORQ_AW_DMA_XW_DST,
-                         w[i + 1 + kXwDstWord]}
-                    );
-                    if (kXwLaddrWord < n) {
-                        out.push_back(
-                            {seg->xram_addr, (uint32_t)(i + 1 + kXwLaddrWord) * 4,
-                             TORQ_AW_DMA_XW_LADDR, w[i + 1 + kXwLaddrWord]}
-                        );
-                    }
-                }
-                else if ((a == kSlc0CfgBlock || a == kSlc1CfgBlock) && n >= 1) {
-                    out.push_back({seg->xram_addr, (uint32_t)(i + 1) * 4, TORQ_AW_SLC_CFG, w[i + 1]}
+                        {seg->xram_addr, (uint32_t)(i + 1 + index) * 4, site.tag, w[i + 1 + index]}
                     );
                 }
                 i += 1 + n;
