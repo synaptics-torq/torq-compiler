@@ -1,0 +1,1 @@
+https://github.com/synaptics-astra/sdk/releases/download/scarthgap_6.12_v2.7.0/sl2619_scarthgap_6.12_v2.7.0.zip
