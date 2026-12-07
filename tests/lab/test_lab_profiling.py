@@ -378,7 +378,8 @@ def test_report_reads_the_overview_that_perfetto_writes(tmp_path):
     from torq.lab.profiling import perfetto
     from torq.lab.profiling.report import extract_perfetto_summary
 
-    times_ns = {"SLICE": 300_000, "SLICE_0": 200_000, "SLICE_1": 100_000, "CSS": 50_000}
+    times_ns = {"SLICE": 300_000, "SLICE_0": 200_000, "SLICE_1": 100_000, "CSS": 50_000,
+                "DMA": 400_000, "DMA_IN": 30_000, "DMA_OUT": 20_000}
     lines = [
         f"{m.perfetto_thread_name} | " + perfetto.format_overview_summary(
             m.perfetto_label, {"time": times_ns.get(m.perfetto_name[0], 1_000), "percent": 10.0})
@@ -394,6 +395,10 @@ def test_report_reads_the_overview_that_perfetto_writes(tmp_path):
     assert summary["slice_1_time"] == "100.000µs"
     assert summary["css_time"] == "50.000µs"
     assert summary["css_percent"] == "10.00"
+    assert summary["dma_total_time"] == "400.000µs"
+    assert summary["dma_in_time"] == "30.000µs"
+    assert summary["dma_out_time"] == "20.000µs"
+    assert summary["dma_out_percent"] == "10.00"
 
 
 def test_report_reads_the_overview_of_older_traces(tmp_path):

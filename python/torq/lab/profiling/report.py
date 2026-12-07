@@ -125,14 +125,14 @@ def extract_perfetto_summary(pb_file_path):
             summary['cdma_time'] = cdma_only_match.group(1)
             summary['cdma_percent'] = cdma_only_match.group(2)
         
-        # Extract DMA In statistics (from individual track data, not overview)
-        dma_in_match = re.search(r'DMA[\s_-]*In[^|]*\|\s*dur=([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
+        # Extract DMA In total - maps to "02a OVERVIEW DMA IN"
+        dma_in_match = re.search(r'DMA\s+In\s+total:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
         if dma_in_match:
             summary['dma_in_time'] = dma_in_match.group(1)
             summary['dma_in_percent'] = dma_in_match.group(2)
         
-        # Extract DMA Out statistics (from individual track data, not overview)
-        dma_out_match = re.search(r'DMA[\s_-]*Out[^|]*\|\s*dur=([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
+        # Extract DMA Out total - maps to "02b OVERVIEW DMA OUT"
+        dma_out_match = re.search(r'DMA\s+Out\s+total:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
         if dma_out_match:
             summary['dma_out_time'] = dma_out_match.group(1)
             summary['dma_out_percent'] = dma_out_match.group(2)
