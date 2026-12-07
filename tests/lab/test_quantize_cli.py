@@ -16,12 +16,17 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from torq.lab.cli import commands as cli
 from torq.lab.quantization.onnx import quantize_onnx_model
-from torq.lab.quantization.onnx.static import is_model_quantized, onnx_static_quantize
+from torq.lab.quantization.onnx.static import (
+    get_input_specs,
+    is_model_quantized,
+    onnx_static_quantize,
+)
 
 
 def _make_matmul_model() -> onnx.ModelProto:
@@ -143,6 +148,42 @@ def test_onnx_static_quantize_rejects_unknown_op_types():
         onnx_static_quantize(
             _make_matmul_chain_model(), num_calib=2, quantize_only_ops=["NotAnOp"]
         )
+
+
+def _make_matmul_model_with_initializer_input() -> onnx.ModelProto:
+    """MatMul whose weight is also listed in graph.input, as in older exports."""
+    weight = np.random.default_rng(0).standard_normal((16, 16)).astype(np.float32) * 20
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["input", "weight"], ["output"], name="MatMul_0")],
+        "initializer-input-matmul",
+        [
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 16]),
+            helper.make_tensor_value_info("weight", TensorProto.FLOAT, [16, 16]),
+        ],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 16])],
+        [numpy_helper.from_array(weight, "weight")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    return model
+
+
+def test_get_input_specs_skips_initializer_inputs():
+    specs = get_input_specs(_make_matmul_model_with_initializer_input())
+    assert [name for name, _, _ in specs] == ["input"]
+
+
+def test_onnx_static_quantize_calibrates_with_the_model_weights():
+    # Calibration used to feed random data for a weight listed in graph.input,
+    # so the output scale was too small and the output was clipped.
+    model = _make_matmul_model_with_initializer_input()
+    weight = numpy_helper.to_array(model.graph.initializer[0])
+    quantized = onnx_static_quantize(model, num_calib=8)
+    session = ort.InferenceSession(quantized.SerializeToString(), providers=["CPUExecutionProvider"])
+    inputs = np.random.default_rng(1).uniform(-1, 1, (8, 1, 16)).astype(np.float32)
+    expected = inputs @ weight
+    observed = np.stack([session.run(None, {"input": x})[0] for x in inputs])
+    assert np.abs(observed - expected).mean() < 0.1 * np.abs(expected).mean()
 
 
 def test_onnx_static_quantize_rejects_already_quantized():

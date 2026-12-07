@@ -162,10 +162,16 @@ def get_input_specs(model: onnx.ModelProto) -> List[Tuple[str, Tuple[int, ...], 
     """Extract static input names, shapes, and dtypes from an ONNX model.
 
     Dynamic dimensions (dim_param) are replaced with 1 so that random
-    calibration tensors can be generated.
+    calibration tensors can be generated. Graph inputs that are also
+    initializers are weights, not model inputs, and are skipped.
     """
+    initializer_names = {init.name for init in model.graph.initializer}
     specs = []
     for inp in model.graph.input:
+        # Older exports also list the initializers as graph inputs. A feed for
+        # one replaces the weight, so calibration would run with random weights.
+        if inp.name in initializer_names:
+            continue
         tensor_type = inp.type.tensor_type
         dtype = _numpy_dtype(tensor_type.elem_type)
         shape = []
