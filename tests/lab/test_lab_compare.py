@@ -77,6 +77,23 @@ def test_length_mismatch():
     assert "number of outputs differ" in result.reason
 
 
+def test_same_size_different_shape_compares_elements():
+    f32 = np.arange(6, dtype=np.float32)
+    assert compare_outputs([f32.reshape(1, 6)], [f32]).passed
+    assert compare_outputs([f32.reshape(1, 6)], [f32], {"skip_nan_check": True}).passed
+    i8 = np.arange(6, dtype=np.int8)
+    assert compare_outputs([i8.reshape(6, 1)], [i8.reshape(1, 6)]).passed
+    assert compare_outputs([i8.reshape(2, 3)], [i8.reshape(3, 2)]).passed
+
+
+def test_same_size_different_shape_finds_differences():
+    expected = np.array([1.0, 2.0, 3.0], np.float32)
+    observed = np.array([[1.0, 2.0, 9.0]], np.float32)
+    result = compare_outputs([observed], [expected])
+    assert not result.passed
+    assert result.tensors[0].num_diffs == 1
+
+
 def test_nan_positions_differ():
     expected = np.array([np.nan, 1.0], np.float32)
     observed = np.array([1.0, 1.0], np.float32)

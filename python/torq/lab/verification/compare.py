@@ -66,6 +66,11 @@ def _compare_one(idx, observed, expected, cfg) -> TensorComparison:
         return TensorComparison(idx, False, observed.size, observed.size, float("nan"),
                                 reason=f"size differs: {observed.size} vs {expected.size}")
 
+    # Compare element by element: a golden without the batch dimension, (1000,) for a
+    # (1, 1000) output, has the same elements in a different shape.
+    observed = observed.reshape(-1)
+    expected = expected.reshape(-1)
+
     is_float = is_float_type(expected.dtype)
     is_bool = np.issubdtype(expected.dtype, np.bool_)
 
