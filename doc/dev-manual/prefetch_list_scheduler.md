@@ -456,15 +456,23 @@ TileAndFuse first looks at the whole function:
 - **A matmul loop** is a tile loop rooted at a contraction (a matmul). The
   smaller tile costs it no halo, and the next weight tile loads while the current tile
   computes. A 52 MB int4 LM head (one matmul) goes from 25.9 ms to 13.7 ms on the board.
+- **A matmul that fits the whole LRAM gets a tile too.** TileAndFuse checks if a matmul needs
+  a tile against the matmul budget, not against the whole LRAM. A weight between the two sizes
+  (a 640x640 int4 weight is 205 KB) otherwise stays whole: the matmul starts only after all of
+  the weight is loaded, and the weight leaves no space to load the next one early. If the
+  matmul tile would split the rows, the matmul stays whole (next point).
 - **The matmul tile must not split the rows.** The rows are the parallel dimensions the
   weight does not index. If the smaller budget splits them, each row tile loads the whole
   weight again (matmul 1x128x768x3072 bf16: 2 x 64 rows load a 4.7 MB weight two times,
   +91%). Then the loop fits against the whole LRAM.
-- **All the loops of the function.** The free LRAM lets the next layer's
-  weights load while the current layer computes. gemma3 hybrid: 61.0 ms with the smaller
-  budget on the matmul loops only, 54.9 ms with it on all the loops.
-- **The loops that are not matmuls keep the whole LRAM by default.** A smaller budget
-  helps a model like gemma3 hybrid, which sets 50 in its tests. But a convolution pays for
+- **The other loops get `--torq-prefetch-tile-budget-percent`.** It leaves LRAM free in
+  every loop of the function, so the next layer's weights can load while any layer
+  computes. gemma3 hybrid used 50 while the matmuls that fit LRAM were not tiled. Now that
+  they get the matmul budget, 100 is faster (next point).
+- **The loops that are not matmuls keep the whole LRAM by default.** A smaller budget also
+  splits ops that are not matmuls, and their tiles can load the same data again. gemma3
+  hybrid on SL2610 takes 50.5 ms with 50 and 49.3 ms with 100 (estimated): with 50, the
+  elementwise ops on its 256x256 KV cache tensors are split in two. A convolution pays for
   a smaller tile with halo reloads and recompute. The tile can also split the reduction
   into a chain of programs that runs on one slice and loads the weights again: vgg16
   block4_conv1 on SL2610 takes 8348 us with 50 and 2289 us with 100. On SR200, 50 gives

@@ -96,3 +96,25 @@ def test_resident_lhs_selects_n_outer_loop_order(torq_compiler, tmp_path):
     )
     outer, inner = re.findall(r"scf.for (%\w+) =", disabled)
     assert f"tensor.extract_slice %arg0[{outer}, 0]" in disabled
+
+
+@pytest.mark.ci
+def test_matmul_that_fits_lram_is_tiled_to_the_matmul_budget(torq_compiler, tmp_path):
+    # Control: with the whole LRAM as the matmul budget, each matmul fits and stays whole.
+    whole = _tile(
+        torq_compiler, tmp_path, "matmul-fits-lram-over-budget",
+        extra=("--torq-prefetch-matmul-tile-budget-percent=100",),
+    )
+    assert "scf.for" not in whole
+    # With the default budget, each matmul gets one loop along its columns.
+    ir = _tile(torq_compiler, tmp_path, "matmul-fits-lram-over-budget")
+    assert _loop_steps(ir) == [160, 256]
+
+
+@pytest.mark.ci
+def test_matmul_whose_budget_tile_splits_rows_stays_whole(torq_compiler, tmp_path):
+    # The matmul tile budget would split the rows of the first matmul, so it fits against the
+    # whole LRAM, where it stays whole. The second matmul gets the matmul tile budget.
+    ir = _tile(torq_compiler, tmp_path, "matmul-rows-fit-lram-over-budget")
+    assert _loop_steps(ir) == [192]
+    assert "tensor.extract_slice %arg0[" not in ir

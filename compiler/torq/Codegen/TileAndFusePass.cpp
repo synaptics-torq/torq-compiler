@@ -70,6 +70,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -1124,6 +1125,9 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     llvm::FailureOr<bool> checkModuleFitsInMemory(ModuleOp moduleOp, bool optimizeForTileAndFuse);
 
     bool needsTiling(TilingInterface tiOp);
+
+    // True if a tile loop rooted at `tiOp` gets the matmul tile budget.
+    bool getsMatmulTileBudget(TilingInterface tiOp) const;
 
     llvm::FailureOr<bool> checkTileFitsInMemory(
         ModuleOp moduleOp, const TilingInfo &tilingInfo, ArrayRef<OpFoldResult> offsets,
@@ -3333,8 +3337,7 @@ void TileAndFusePass::tileAndFuse(
     // load while this tile computes. A matmul loop has its own budget: it has no sliding
     // window, so a smaller tile costs it no halo.
     auto linalgRoot = dyn_cast<linalg::LinalgOp>(tiOp.getOperation());
-    bool matmulLoop =
-        reducedBudgets_ && linalgRoot && linalg::isaContractionOpInterface(linalgRoot);
+    bool matmulLoop = getsMatmulTileBudget(tiOp);
     tileBudgetPercent_ = matmulLoop ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
     llvm::scope_exit resetTileBudget([&] { tileBudgetPercent_ = defaultBudgetPercent_; });
 
@@ -3692,7 +3695,18 @@ static void rewriteKeepdimsReductionsOfTiledGroups(
 
 namespace {
 
+bool TileAndFusePass::getsMatmulTileBudget(TilingInterface tiOp) const {
+    auto linalgRoot = dyn_cast<linalg::LinalgOp>(tiOp.getOperation());
+    return reducedBudgets_ && linalgRoot && linalg::isaContractionOpInterface(linalgRoot);
+}
+
 bool TileAndFusePass::needsTiling(TilingInterface tiOp) {
+    // Check a matmul against the budget that its tile loop gets: a matmul that fits the whole
+    // LRAM but not this budget needs a tile too.
+    llvm::SaveAndRestore<int> matmulBudget(
+        tileBudgetPercent_,
+        getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : tileBudgetPercent_
+    );
     OwningOpRef<ModuleOp> moduleOp = extractOpsForMemoryCheck("check_needs_tiling", tiOp);
     llvm::FailureOr<bool> opFitsInMemory = checkModuleFitsInMemory(*moduleOp, true);
     if (failed(opFitsInMemory)) {
