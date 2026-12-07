@@ -158,21 +158,22 @@ def extract_perfetto_summary(pb_file_path):
             summary['slice_time'] = slice_match.group(1)
             summary['slice_percent'] = slice_match.group(2)
             
-        # Extract SLICE 0 total - maps to "05 OVERVIEW SLICE 0"
-        slice_0_match = re.search(r'SLICE\s+0\s+total:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
+        # Extract SLICE 0 - maps to "05 OVERVIEW SLICE 0"
+        # perfetto.py writes "SLICE 0:"; older traces have "SLICE 0 total:"
+        slice_0_match = re.search(r'SLICE\s+0(?:\s+total)?:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
         if slice_0_match:
             summary['slice_0_time'] = slice_0_match.group(1)
             summary['slice_0_percent'] = slice_0_match.group(2)
 
-        # Extract SLICE 1 total - maps to "06 OVERVIEW SLICE 1"
-        slice_1_match = re.search(r'SLICE\s+1\s+total:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
+        # Extract SLICE 1 - maps to "06 OVERVIEW SLICE 1"
+        slice_1_match = re.search(r'SLICE\s+1(?:\s+total)?:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
         if slice_1_match:
             summary['slice_1_time'] = slice_1_match.group(1)
             summary['slice_1_percent'] = slice_1_match.group(2)
         
-        # Extract CSS total - maps to "07 OVERVIEW CSS"
-        # Must NOT match "SLICE+CSS union"
-        css_match = re.search(r'(?<!\+)CSS\s+total:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
+        # Extract CSS - maps to "07 OVERVIEW CSS"
+        # The colon right after "CSS" (or "CSS total") excludes "SLICE+CSS union:"
+        css_match = re.search(r'CSS(?:\s+total)?:\s*([0-9.]+(?:\s*[a-zµμ]+)?)\s*\(([0-9.]+)%\)', content, re.IGNORECASE)
         if css_match:
             summary['css_time'] = css_match.group(1)
             summary['css_percent'] = css_match.group(2)

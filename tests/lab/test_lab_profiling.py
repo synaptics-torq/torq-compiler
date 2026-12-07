@@ -366,3 +366,42 @@ def test_ir_key_identifies_operations_and_locations():
 
     hal_op = HalOperation(name="HAL_CALL", location="dispatch_0")
     assert _ir_key(hal_op) is hal_op
+
+
+# -- summary of the profile viewer -----------------------------------------
+
+
+def test_report_reads_the_overview_that_perfetto_writes(tmp_path):
+    # report.py reads the overview strings of perfetto.py back from the .pb
+    # file: a label that does not match removes its card from the viewer.
+    pytest.importorskip("google.protobuf")
+    from torq.lab.profiling import perfetto
+    from torq.lab.profiling.report import extract_perfetto_summary
+
+    times_ns = {"SLICE": 300_000, "SLICE_0": 200_000, "SLICE_1": 100_000, "CSS": 50_000}
+    lines = [
+        f"{m.perfetto_thread_name} | " + perfetto.format_overview_summary(
+            m.perfetto_label, {"time": times_ns.get(m.perfetto_name[0], 1_000), "percent": 10.0})
+        for m in perfetto._METRICS
+        if m.perfetto_label
+    ]
+    trace = tmp_path / "trace.pb"
+    trace.write_bytes("\x00".join(lines).encode())
+
+    summary = extract_perfetto_summary(trace)
+    assert summary["slice_time"] == "300.000µs"
+    assert summary["slice_0_time"] == "200.000µs"
+    assert summary["slice_1_time"] == "100.000µs"
+    assert summary["css_time"] == "50.000µs"
+    assert summary["css_percent"] == "10.00"
+
+
+def test_report_reads_the_overview_of_older_traces(tmp_path):
+    from torq.lab.profiling.report import extract_perfetto_summary
+
+    trace = tmp_path / "trace.pb"
+    trace.write_bytes("SLICE 0 total: 2.000ms (40.00%)\x00SLICE 1 total: 1.000ms (20.00%)\x00"
+                      "CSS total: 5.000µs (0.10%)".encode())
+    summary = extract_perfetto_summary(trace)
+    assert (summary["slice_0_time"], summary["slice_1_time"], summary["css_time"]) == \
+        ("2.000ms", "1.000ms", "5.000µs")
