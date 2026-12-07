@@ -1356,10 +1356,13 @@ def dispatch_dump(text, when):
 @pytest.mark.parametrize("make_model, matmul_op, absorbs_broadcast", [
     (lambda: bf16_const_weight_matmul([4, 8]), "linalg.matmul", False),
     (lambda: bf16_const_weight_matmul([1, 4, 4, 8]), "linalg.batch_matmul", False),
+    # The pass raises this 2-D matmul to a unit-batch batch_matmul, whose init is then an
+    # expand_shape of the zero fill: the fold must look through it.
+    (lambda: bf16_const_weight_matmul([1, 1, 8]), "linalg.matmul", False),
     # The batch matmul pattern also absorbs the key broadcast here, so the fold must not
     # depend on which of the two patterns the greedy driver applies first.
     (lambda: gqa_key_scores(dtype=TensorProto.BFLOAT16), "linalg.batch_matmul", True),
-], ids=["const_weight_2d", "const_weight_4d", "gqa_key_broadcast"])
+], ids=["const_weight_2d", "const_weight_4d", "const_weight_unit_batch", "gqa_key_broadcast"])
 # runtime_hw_type is unused, but requesting it makes the plugin run the test for each chip.
 def test_fold_truncf_into_float_matmul(torq_compiler, tmp_path, runtime_hw_type, chip_config,
                                        make_model, matmul_op, absorbs_broadcast):
@@ -1375,6 +1378,35 @@ def test_fold_truncf_into_float_matmul(torq_compiler, tmp_path, runtime_hw_type,
         f"the matmul still writes f32 or a separate truncf is left:\n{after}"
     if absorbs_broadcast:
         assert "torq-broadcast-matmul" in after, f"the key broadcast was not absorbed:\n{after}"
+
+
+def bf16_two_const_weight_matmuls():
+    """(A @ W1) @ W2 with bf16 constants: two f32 matmuls of the same result shape in one
+    dispatch, which share one zero fill as their init."""
+    rng = np.random.default_rng(0)
+    nodes = [helper.make_node("MatMul", ["a", "W1"], ["h"], name="m1"),
+             helper.make_node("MatMul", ["h", "W2"], ["o"], name="m2")]
+    graph = helper.make_graph(
+        nodes, "bf16_two_const_weight_matmuls",
+        [helper.make_tensor_value_info("a", TensorProto.BFLOAT16, [4, 8])],
+        [helper.make_tensor_value_info("o", TensorProto.BFLOAT16, [4, 16])],
+        [float_initializer("W1", rng.standard_normal((8, 16)) * 0.1, TensorProto.BFLOAT16),
+         float_initializer("W2", rng.standard_normal((16, 16)) * 0.1, TensorProto.BFLOAT16)])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+
+
+@pytest.mark.ci
+def test_fold_truncf_into_float_matmuls_sharing_zero_fill(torq_compiler, tmp_path):
+    # The fold builds a new init, so the other users of the zero fill must not stop it.
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, bf16_two_const_weight_matmuls(), pass_arg,
+                      f"--mlir-print-ir-before={pass_arg}")
+    before, after = dispatch_dump(text, "Before"), dispatch_dump(text, "After")
+    f32_matmuls = re.findall(r"linalg\.matmul .*-> tensor<[0-9x]+xf32>", before)
+    assert len(f32_matmuls) == 2 and before.count("linalg.fill") == 1, \
+        f"control: no two f32 matmuls that share one zero fill:\n{before}"
+    assert "xf32>" not in after and "arith.truncf" not in after, \
+        f"a matmul still writes f32 or a separate truncf is left:\n{after}"
 
 
 # --- Decomposed tanh GELU -----------------------------------------------------

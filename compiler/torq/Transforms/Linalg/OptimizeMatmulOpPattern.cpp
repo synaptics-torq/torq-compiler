@@ -1795,6 +1795,15 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
     }
 };
 
+// Returns true if `init` is a zero linalg.fill, possibly behind reshapes.
+static bool isZeroFillThroughReshapes(Value init) {
+    while (isa_and_nonnull<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(init.getDefiningOp())) {
+        init = init.getDefiningOp()->getOperand(0);
+    }
+    auto fill = init.getDefiningOp<linalg::FillOp>();
+    return fill && matchPattern(fill.value(), m_AnyZeroFloat());
+}
+
 // torch-mlir (ConvertAtenMatmulOp) accumulates a bf16 matmul in f32 and truncates the result to
 // bf16 in a separate generic. The torq matmul can write bf16 directly, so the f32 result only
 // adds a full f32 tensor between the two ops and a separate conversion pass. Write bf16 from the
@@ -1830,8 +1839,7 @@ class FoldTruncfIntoFloatMatmulPattern : public OpRewritePattern<linalg::Generic
             })) {
             return failure();
         }
-        auto fill = matmul.getDpsInitOperand(0)->get().getDefiningOp<linalg::FillOp>();
-        if (!fill || !fill->hasOneUse() || !matchPattern(fill.value(), m_AnyZeroFloat())) {
+        if (!isZeroFillThroughReshapes(matmul.getDpsInitOperand(0)->get())) {
             return failure();
         }
 

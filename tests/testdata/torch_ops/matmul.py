@@ -220,6 +220,12 @@ CONFIG = {
     "dequant_matmul_zp_n6": {"reference": "onnx_fp32_reference_results"},
     "dequant_matmul_zp_nested_tile": {"reference": "onnx_fp32_reference_results"},
     "dequant_matmul_zp_wide_n": {"reference": "onnx_fp32_reference_results"},
+    # These lower to torq_hl.mixed_quant_matmul, which rounds its block partial sums to bf16:
+    # Torq's own error, so the fp32 reference does not help (more elements over the default
+    # tolerance than with the llvm-cpu reference).
+    "matmul_dql_q8_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    "matmul_dql_q4_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    "matmul_dql_128x256_i4_zp": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_q8_0_odd_tile": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_splat_tiled": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_zero_tiled": {"reference": "onnx_fp32_reference_results"},
