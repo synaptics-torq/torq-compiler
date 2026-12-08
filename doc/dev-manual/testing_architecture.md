@@ -447,10 +447,14 @@ Each job runs pytest with one runtime and selects its tests with a marker:
 | C model | ``sim`` | ``ci`` | Every pull request, the merge queue, ``main`` |
 | AWS FPGA | ``aws_fpga`` | ``fpga_ci`` | The merge queue, ``main``; pull requests with ``test-aws`` |
 | Astra Machina SL | ``astra_machina`` | ``astra_machina_sl_ci`` | The merge queue, ``main``; pull requests with ``test-astra-machina-sl`` |
+| Astra Machina SR | ``astra_machina_sr`` | ``astra_machina_sr_ci`` | The merge queue, ``main``; pull requests with ``test-astra-machina-sr`` |
 
 The C model and FPGA jobs run once per chip group, in parallel. Each job runs its tests on many
 pytest-xdist workers, and uploads the results to the test dashboard. The details (workers, time
 limits, labels) are in [Testing Reference](testing_reference.md#ci).
+
+The SR job reaches already-booted boards through a Linux PC with torq-lab; see
+[Testing Reference](testing_reference.md#ci).
 
 ### Fitting in the time
 

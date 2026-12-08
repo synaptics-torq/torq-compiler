@@ -7,7 +7,7 @@
 | Path | Contents |
 |------|----------|
 | `cli/` | The `torq-lab` command line: `parser.py` (subcommands + option groups), `commands.py` (dispatch, `main()`, delegated-command interception), `tuning.py` (compile-only candidate ranking by estimated cycles + JSON reports), `interactive.py` (the no-argument session), `output.py` (`Plan`/`Summary` dataclasses and their human/JSON formatters). |
-| `pipeline/` | `workflow.py` (`PipelineConfig`, `ModelPipeline`, result types, config-file layering), `io.py` (MLIR I/O-spec parsing, input/output materialization, the converted-dtype policy), `artifacts.py` (`describe`, `manifest.json`), `remote.py` (`RemoteTarget`, SSH/ADB transports, remote staging/execution), `tools.py` (discovery of the `torq-compile` / `torq-run-module` binaries). |
+| `pipeline/` | `workflow.py` (`PipelineConfig`, `ModelPipeline`, result types, config-file layering), `io.py` (MLIR I/O-spec parsing, input/output materialization, the converted-dtype policy), `artifacts.py` (`describe`, `manifest.json`), `remote.py` (`RemoteTarget`, SSH/ADB transports, remote staging/execution, and the Linux-bridge SR execution), `tools.py` (discovery of the `torq-compile` / `torq-run-module` binaries). |
 | `verification/` | `compare.py` (numeric output comparison) and `reference.py` (ONNX/numpy golden-reference generation). |
 | `quantization/onnx/` | The `static` / `dynamic` / `weights` quantization and sensitivity-analysis implementations; `cli.py` is the `torq-quantize-model` entry point that `torq-lab quantize` and `torq-lab analyze` delegate to. |
 | `model_tools/` | `importers/` (ONNX, TFLite), `dtype_conversion/` (`torq-convert-dtype`), `shape_conversion/` (`torq-convert-static`), `extraction/` (layer/subgraph extraction). |
@@ -15,6 +15,11 @@
 | `utils/`, `logging.py`, `metrics.py`, `reporting.py` | Shared helpers. |
 
 `torq/lab/__init__.py` defines the package-wide types no single functional owner takes: `LabError` (base error) and `Case` (named case container).
+
+`remote.py` owns both execution paths: `AstraSLExecutor` runs directly on a board,
+and `AstraSRExecutor` runs through a local or SSH SR host configured by `SrBridgeTargetConfig`.
+SR / Zephyr uses the bridge path; see
+[SR / Zephyr bridge](#sr--zephyr-bridge).
 
 ## Core API
 
@@ -79,3 +84,114 @@ The delegated mains have the same signature: `lab_cli.main(["quantize", "static"
 
 1. **Native pipeline subcommands** (`compile` / `run` / `verify` / `profile` / `tune` / `inspect`): add the subparser in `cli/parser.py` (`_build_parser`) and a `_cmd_*` handler in `cli/commands.py`. Options flow through `PipelineConfig` (and `RemoteTarget`), which gives you config-file layering (`--config`), `--print-plan`, and `--json`. Subparsers keep `allow_abbrev=False`. `tune` is not in the interactive session menu: it is a batch of builds, not one step of a session.
 2. **Delegated standalone tools** (`gen_config` / `quantize` / `analyze` / `convert_dtype` / `convert_static`): the tool implements its own `main()` under `python/torq/...` and registers a console script in `compiler/setup.py`; `commands.main()` intercepts the task name *before* the parser is built so the tool's heavy dependencies (onnxruntime, tensorflow) are not imported at parse time. The delegated groups are listed in the parser epilog, which is how `torq-lab --help` advertises them.
+
+## SR / Zephyr bridge
+
+SR has no network interface. `AstraSRExecutor` in `pipeline/remote.py` runs `torq-cli` on a Linux
+host with the board attached over USB, either locally or over SSH. That host is only a bridge: the
+board is the inference target. Only `run` and `verify` use this path. Booting Zephyr is an explicit
+`burn` step, never part of a run.
+
+`ModelPipeline._run_remote()` passes paths and tensor specs to the executor, not `torq-run-module`
+arguments. SR requires static tensor shapes, and it rejects runtime options and profiling.
+
+### Configuration
+
+A `remote.sr` block on a `RemoteTarget` selects this path. The fields are in `SrBridgeTargetConfig`:
+
+| Field | Meaning |
+| --- | --- |
+| `host_transport` | `local` or `ssh`. `local` requires address `localhost`, port 22 and no `private_key`. |
+| `assets_root` | Absolute assets root on the host (holds `hosttool/`, `images/`, `samples/`). Passed to the CLI as `TORQ_CLI_ROOT`. |
+| `torq_cli` | Absolute path to the `torq-cli` entry point from the torq-cli wheel. |
+| `python` | Absolute Python executable on the host. |
+| `console_com` | Nonnegative ttyUSB index. |
+| `jtag_cfg` | OpenOCD configuration filename. |
+| `workspace_root` | Absolute parent of per-run workspaces; never `/`. |
+| `lock_file` | Host-wide bench lock. Defaults to `/var/lock/torq-lab-sr.lock`. |
+
+### Board pools and burn
+
+The pool file (`--sr-board-pool`, default `/etc/torq/astra-sr-pool-config.json`) lists the SR
+hosts. `boards setup-for-ci --backend sr-cli` and `boards acquire` write a control file holding the
+pool and any reservation; later commands read the hosts from it. A board with no `torq>` prompt is
+reported as `new`, and acquisition skips it until it is burned.
+
+`torq-lab burn --board-lease <control-file> --sr-board-id <id|all>` initializes boards:
+
+- If a `torq>` shell already responds, burn only publishes readiness. `--force-flash` always
+  flashes.
+- Flashing starts with an APBL/ROM check: one SPI ping with a 2-second timeout. A ROM reply means
+  APBL must be uploaded first. Any other result skips APBL.
+- The Zephyr image is then RAM-booted over JTAG, and `torq>` must respond before the board is ready.
+- `--zephyr-image <file>` uploads a local image to each host, verifies its size and SHA-256, and
+  installs it as the host's default `images/zephyr.bin`. A backup of the default is written to
+  `zephyr.bin.bak-torq`.
+- `--sr-board-id all` burns each connected board, reports each failure, and exits non-zero if any
+  board or host failed.
+
+The host protocol is JSON on stdin/stdout: `TORQ_CLI_ROOT=<assets_root> <torq_cli> pool <action>`,
+with actions `discover`, `acquire`, `renew`, `release` and `burn`. Lease tokens go through stdin,
+never argv or logs.
+
+### torq-cli contract
+
+`torq-cli` is a separately provisioned dependency, not part of the torq-compiler wheel.
+
+The capability query (`--automation-version`) must not touch hardware or write files. torq-lab reads
+only its stdout JSON, so stderr warnings are harmless:
+
+```json
+{"schema_version": 1, "default_function": "main", "max_outputs": 1,
+ "board_pool_version": 1, "data_transport_version": 1}
+```
+
+`max_outputs` must be at least the model's output count. `board_pool_version: 1` is needed when a
+board lease is used. `data_transport_version: 1` is always needed.
+
+Inference takes absolute host paths, with one `--input` per tensor index in order:
+
+```text
+TORQ_CLI_ROOT=<assets_root> <torq_cli>
+  --console-com 3 --jtag-cfg ftdi_jtag_m85.cfg
+  --work-dir <workspace>
+  --model <workspace>/model.vmfb
+  --input <workspace>/input_0.bin
+  --output-dir <workspace>/outputs
+  --result-json <workspace>/result.json
+  --request-id <request-id>
+  --lock-file <lock_file>
+  --timeout <seconds>
+  [--pool-lease-stdin]
+```
+
+`--pool-lease-stdin` is added when a lease is used; the lease is read from stdin, not argv.
+
+On success the CLI exits 0 and atomically writes `result.json` with `"status": "ok"`,
+`"data_transport": "usb-cdc"`, and complete inputs and outputs ordered by zero-based index. Output
+paths are relative to the workspace. The model and inputs go over CDC, and outputs come back over
+OpenOCD/JTAG. The CLI takes `--lock-file` before any hardware access and bounds all waits by
+`--timeout`. It exits nonzero on any failure, missing output, timeout, or cancellation.
+
+### Correctness and artifacts
+
+- torq-lab validates tensor shapes, counts and byte sizes before transfer. It does not quantize or
+  reinterpret inputs.
+- Each run uses a workspace `sr-<request-id>` under `workspace_root`. Staged files are checked by
+  SHA-256 on the host.
+- A zero CLI exit is not enough: the result JSON must match. Outputs are checked for count, index,
+  size, safe relative path and digest before the pipeline sees them. A failed run never reuses
+  outputs from an earlier invocation.
+- Failures raise `RemoteStageError` with the stage name. Timeouts and disconnects are not retried.
+  Timing fields are unset for SR, so USB and SSH time is not reported as board latency.
+- The CLI output, result JSON and argv are saved under `<work-dir>/remote/sr-<request-id>/`. Only
+  successful workspaces are removed.
+
+Exit codes: 0 success, 1 execution or infrastructure error, 2 numerical mismatch.
+
+### Validation
+
+`tests/lab/test_lab_remote_bridge.py` runs a fake `torq-cli` in real subprocesses over a simulated
+SSH transport. `tests/lab/test_lab_sr_boards.py` covers the pool and burn logic. Hardware acceptance
+needs a provisioned SR bench: an explicit burn, a known-good VMFB in local and SSH modes, and
+concurrent callers serialized by the lock.

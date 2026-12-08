@@ -18,6 +18,10 @@ on:
         required: false
         default: true
         type: boolean
+      test_astra_machina_sr:
+        required: false
+        default: true
+        type: boolean
       test_aws_fpga:
         required: false
         default: true
@@ -82,6 +86,18 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
 
+  test_astra_machina_sr:
+    needs: test_cmodel
+    name: Test with Astra Machina SR
+    # Run when the C model tests are skipped, but not when they fail.
+    if: ${{ !failure() && !cancelled() && inputs.test_astra_machina_sr }}
+    uses: ./.github/workflows/test-astra-machina-sr.yml
+    with:
+      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
+    secrets:
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
   # torq.lab generic library: hardware-free unit tests + wheel packaging check.
   # Runs per PR like the model lanes, on a plain runner (no docker test image);
   # the reusable workflow downloads the compiler wheel built upstream by name.
@@ -94,7 +110,7 @@ jobs:
     name: Notify dashboard
     if: always()
 
-    needs: [test_cmodel, test_aws_fpga, test_astra_machina_sl, test_torq_lab]
+    needs: [test_cmodel, test_aws_fpga, test_astra_machina_sl, test_astra_machina_sr, test_torq_lab]
 
     # run on a dedicated high-availability runner with access to the dashboard
     # since a runner is not available the workflow will be blocked here until a github timeout (24 hours)
@@ -113,6 +129,8 @@ jobs:
   run-tests-failure-alert:
     name: Collect results
     runs-on: ubuntu-24.04
+    # test_astra_machina_sr is left out on purpose: the SR board job doesn't block the merge queue
+    # until it has run reliably for a while (its results still go to the dashboard)
     needs: [test_cmodel, test_aws_fpga, test_astra_machina_sl, test_torq_lab]
     # this job is used as check to know if the merge queue can be merged. if it doesn't run, GH will consider
     # it as passed, so we run it only when one of the tests jobs above fails or is cancelled to notify GH the

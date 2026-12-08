@@ -76,7 +76,7 @@ inputs:
     default: "false"
 
   bench_backend:
-    description: 'Board control backend used when use_bench is true (jenkins or adb)'
+    description: 'Board control backend used when use_bench is true (jenkins, adb, or sr-cli)'
     required: false
     default: 'jenkins'
 
@@ -276,14 +276,14 @@ runs:
         EOF
 
     - name: Download astra release
-      if: ${{ inputs.use_bench == 'true' }}
+      if: ${{ inputs.use_bench == 'true' && inputs.bench_backend != 'sr-cli' }}
       uses: actions/download-artifact@v8
       with:
         run-id: ${{ inputs.release_run_id }}
         name: astra-sl-release
 
     - name: Extract astra release
-      if: ${{ inputs.use_bench == 'true' }}
+      if: ${{ inputs.use_bench == 'true' && inputs.bench_backend != 'sr-cli' }}
       shell: bash
       run: |
         mkdir -p release
@@ -331,7 +331,14 @@ runs:
         BENCH_BACKEND: ${{ inputs.bench_backend }}
         ADB_DEVICE: ${{ steps.start_emulators.outputs.adb_devices || inputs.adb_device }}
       run: |
-        if [[ "$BENCH_BACKEND" == 'adb' ]]; then
+        if [[ "$BENCH_BACKEND" == 'sr-cli' ]]; then
+          [[ -r "$ASTRA_SR_POOL_CONFIG_FILE" ]] || { echo "$ASTRA_SR_POOL_CONFIG_FILE is not readable: mount the Astra Machina SR pool config into the job container" >&2; exit 1; }
+          torq-lab boards setup-for-ci \
+              --backend sr-cli \
+              --sr-board-pool "$ASTRA_SR_POOL_CONFIG_FILE" \
+              --sr-acquire-timeout 120 \
+              --control-file bench-control.json
+        elif [[ "$BENCH_BACKEND" == 'adb' ]]; then
           BACKEND_ARGS=(--backend adb)
           read -r -a ADB_DEVICES <<< "$ADB_DEVICE"
           for DEVICE in "${ADB_DEVICES[@]}"; do
@@ -341,12 +348,14 @@ runs:
           BACKEND_ARGS=(--backend "$BENCH_BACKEND" --build-version "$(cat scripts/astra_build_version.txt)")
         fi
 
-        torq-lab boards setup-for-ci \
-            "${BACKEND_ARGS[@]}" \
-            --control-file bench-control.json \
-            --force \
-            --local-runner-path release/tools/astra-sl-torq-run-module \
-            --local-ko-path release/lib/syna_npu.ko
+        if [[ "$BENCH_BACKEND" != 'sr-cli' ]]; then
+          torq-lab boards setup-for-ci \
+              "${BACKEND_ARGS[@]}" \
+              --control-file bench-control.json \
+              --force \
+              --local-runner-path release/tools/astra-sl-torq-run-module \
+              --local-ko-path release/lib/syna_npu.ko
+        fi
 
     - name: Run pytest
       shell: bash

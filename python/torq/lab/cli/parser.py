@@ -10,6 +10,7 @@ import argparse
 from pathlib import Path
 from typing import Optional
 
+from torq.lab import LabError
 from torq.lab.pipeline.remote import RemoteTarget
 from torq.lab.pipeline.workflow import PipelineConfig, load_config
 
@@ -72,8 +73,9 @@ def _add_verify_options(parser: argparse.ArgumentParser) -> None:
 
 def _add_remote_options(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("remote target")
-    group.add_argument("--remote", help="Remote board: adb, an adb serial, user@host, or a hostname/IP for SSH")
-    group.add_argument("--remote-port", type=int, default=22, help="SSH port")
+    group.add_argument("--board-lease", help="Active SR reservation file from 'boards acquire --sr-board-pool'")
+    group.add_argument("--remote", help="Remote board or SR Linux bridge: adb, an adb serial, user@host, or a hostname/IP for SSH")
+    group.add_argument("--remote-port", type=int, default=None, help="SSH port (default: 22)")
     group.add_argument("--remote-key", help="SSH private key path")
     group.add_argument("--remote-runner", help="Absolute path of torq-run-module on the device")
     group.add_argument("--stage-runner", help="Local torq-run-module to stage onto the device")
@@ -86,6 +88,12 @@ def _add_output_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_burn_options(parser: argparse.ArgumentParser) -> None:
+    sr = parser.add_argument_group("SR board provisioning")
+    sr.add_argument("--board-lease", help="SR control file from 'boards acquire' (holds the pool); selects SR burn instead of SL")
+    sr.add_argument("--sr-board-pool", help="SR board pool JSON; creates the control file when it does not exist yet (SR burn only)")
+    sr.add_argument("--sr-board-id", help="Exact SR board ID to initialize, or 'all' for every connected board in the pool")
+    sr.add_argument("--timeout", type=float, default=120, help="SR provisioning deadline in seconds")
+    sr.add_argument("--zephyr-image", help="Local Zephyr image file to flash, copied to each pool host (SR burn only)")
     group = parser.add_argument_group("burn image")
     group.add_argument("--astra-version", help="Firmware build version")
     group.add_argument("--profile", help="Build profile")
@@ -176,22 +184,33 @@ def _config_from_args(args) -> PipelineConfig:
 
 
 def _remote_from_args(args) -> Optional[RemoteTarget]:
+    remote = {}
     if args.config:
-        remote = load_config([Path(c) for c in args.config]).get("remote")
-        if remote:
-            # --remote, if given, overrides the address from the config files.
-            if _opt(args, "remote"):
-                remote = {**remote, "address": _opt(args, "remote")}
-            return RemoteTarget.from_dict(remote)
-    if not _opt(args, "remote"):
+        remote = load_config([Path(c) for c in args.config]).get("remote") or {}
+        if not isinstance(remote, dict):
+            raise LabError("remote configuration must be an object")
+        remote = dict(remote)
+    config_remote = bool(remote)
+    lease_file = _opt(args, "board_lease")
+    if lease_file:
+        if remote or any(_opt(args, field) is not None for field in (
+            "remote", "remote_port", "remote_key", "remote_runner", "stage_runner",
+        )):
+            raise LabError("--board-lease cannot be combined with a direct remote target")
+        from torq.lab.boards import load_sr_lease_target
+
+        return load_sr_lease_target(lease_file)
+    for arg_name, key in (
+        ("remote", "address"),
+        ("remote_port", "port"), ("remote_key", "private_key"),
+        ("remote_runner", "remote_runner_path"), ("stage_runner", "stage_runner"),
+    ):
+        value = _opt(args, arg_name)
+        if value is not None:
+            remote[key] = value
+    if not remote or (not config_remote and "address" not in remote):
         return None
-    return RemoteTarget(
-        address=_opt(args, "remote"),
-        port=_opt(args, "remote_port", 22),
-        private_key=_opt(args, "remote_key"),
-        remote_runner_path=_opt(args, "remote_runner"),
-        stage_runner=_opt(args, "stage_runner"),
-    )
+    return RemoteTarget.from_dict(remote)
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -59,6 +59,7 @@ jobs:
       test_cmodel: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-cmodel')) }}
       test_torq_lab: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-torq-lab')) }}
       test_astra_machina_sl: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sl')) }}
+      test_astra_machina_sr: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sr')) }}
       test_aws_fpga: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-aws')) }}
       
     secrets:

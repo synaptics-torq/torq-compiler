@@ -1,12 +1,11 @@
-"""Manage Jenkins-backed board allocation for Torq test workflows.
+"""Manage Jenkins, local ADB, and SR board allocation for Torq workflows.
 
-This module provides a small command-line utility for requesting boards from
-the `SL261X_NPU_Test` Jenkins job, polling until the boards are ready,
-connecting to an allocated board over SSH, releasing the allocation back to the
-farm, and listing currently queued or running jobs.
+Jenkins and ADB backends use the ``BoardsControl`` interface. ``SrBoardsControl``
+is the ``sr-cli`` backend: it leases boards from pools attached to Linux hosts, one lease per
+use, so it has its own interface instead of the control-file one.
 
-The CLI stores allocation state in a JSON control file so long-running flows can
-be split across commands:
+The Jenkins CLI stores allocation state in a JSON control file so long-running
+flows can be split across commands:
 
 - `acquire`: create a new allocation or attach to an existing Jenkins build.
 - `wait`: poll Jenkins until the allocated boards publish their IP addresses.
@@ -24,21 +23,28 @@ import uuid
 import subprocess
 import tempfile
 import argparse
+import logging
+import math
 import os
 import time
 import json
 import shutil
+import sys
 import fcntl
 import tarfile
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from torq.lab import _download_artifact
-from torq.lab.pipeline.remote import remote_command_runner_factory
+from torq.lab import LabError, _download_artifact
+from torq.lab.pipeline.remote import (
+    RemoteCommandError, RemoteTarget, SrPoolError, validate_sr_pool,
+    _make_sr_runner, remote_command_runner_factory,
+)
 
 
 BOARD_USER = "root"
@@ -329,6 +335,12 @@ class BoardsControl(ABC):
         with open(self.control_file, "a+") as f:
             fcntl.flock(f, fcntl.LOCK_SH)
             return self._read_control_data_locked(f).get("board_software")
+
+    def list_inventory(self):
+        raise NotImplementedError(f"list is not supported for the {self.backend_name} backend")
+
+    def renew_reservation(self):
+        raise NotImplementedError(f"renew is not supported for the {self.backend_name} backend")
 
     @abstractmethod
     def wait_boards_ready(self):
@@ -965,7 +977,10 @@ def _detect_control_backend(control_file: str | None) -> str | None:
     return data.get("backend")
 
 
-def create_boards_control(control_file: str | None, backend: str | None = None, adb_devices: list[str] | None = None) -> BoardsControl:
+def create_boards_control(
+    control_file: str | None, backend: str | None = None, adb_devices: list[str] | None = None,
+    sr_pool_file: str | None = None, sr_acquire_timeout: float | None = None,
+) -> BoardsControl:
     resolved_backend = backend or _detect_control_backend(control_file) or "adb"
 
     if resolved_backend == "jenkins":
@@ -973,6 +988,10 @@ def create_boards_control(control_file: str | None, backend: str | None = None, 
 
     if resolved_backend == "adb":
         return LocalAdbBoardsControl(control_file, adb_devices=adb_devices)
+
+    if resolved_backend == "sr-cli":
+        pool = load_sr_pool_file(sr_pool_file) if sr_pool_file else None
+        return SrBoardsControl(control_file, pool=pool, acquire_timeout=sr_acquire_timeout)
 
     raise ValueError(f"Unknown board control backend: {resolved_backend}")
 
@@ -1084,16 +1103,439 @@ def _setup_boards(args, control):
         control.setup_boards(str(runner), str(ko))
 
 
+logger = logging.getLogger("torq.lab.boards")
+
+
+def load_sr_pool_file(pool_file) -> dict:
+    """Read and validate an SR board pool JSON file."""
+    try:
+        with Path(pool_file).open() as stream:
+            pool = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise LabError(f"Cannot read SR pool file {pool_file}: {exc}") from exc
+    if not isinstance(pool, dict):
+        raise LabError(f"SR pool file {pool_file} must contain a JSON object")
+    return validate_sr_pool(pool)
+
+
+def load_sr_lease_target(lease_file) -> RemoteTarget:
+    """Return the pool host of an active SR reservation, bound to its lease file."""
+    with SrBoardsControl(lease_file) as controller:
+        reservation = controller._explicit_reservation()
+        if reservation is None:
+            raise LabError(f"SR lease file {lease_file} has no active reservation; run 'boards acquire' again")
+        host = controller.hosts[reservation["host_index"]].to_dict()
+    return RemoteTarget.from_dict({**host, "lease_file": str(lease_file)})
+
+
+def _save(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(data, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+@contextmanager
+def lease_file_lock(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        if not _try_lock(stream):
+            raise LabError(f"Board lease file is already in use: {path}")
+        yield
+
+
+def _try_lock(stream):
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+class SrBoardsControl(BoardsControl):
+    """SR boards in a pool of torq-cli hosts, described by the control file.
+
+    The control file stores the pool, the acquire timeout and the explicit
+    reservation made by `boards acquire`, so later commands need only the file.
+    """
+
+    backend_name = "sr-cli"
+
+    def __init__(self, control_file: str | None = None, *, pool: dict | None = None, acquire_timeout=None):
+        super().__init__(control_file)
+        if pool is None:
+            document = self._read_document()
+            pool = document.get("pool")
+            if acquire_timeout is None:
+                acquire_timeout = document.get("acquire_timeout")
+        if acquire_timeout is None:
+            acquire_timeout = 2
+        if not isinstance(acquire_timeout, (float, int)) or not math.isfinite(acquire_timeout) or acquire_timeout < 0:
+            raise LabError("acquire timeout must be a finite, nonnegative number")
+        if not isinstance(pool, dict):
+            raise LabError(f"SR control file {control_file} does not contain a board pool")
+        self.config = validate_sr_pool(pool)
+        self.acquire_timeout = acquire_timeout
+        self.hosts = [RemoteTarget.from_dict(host) for host in self.config["hosts"]]
+        self.owner = uuid.uuid4().hex
+        self._transports = {}
+
+    def _read_document(self):
+        if not self.control_file:
+            raise LabError("An SR control file is required for this operation")
+        try:
+            with Path(self.control_file).open() as stream:
+                document = json.load(stream)
+        except (OSError, ValueError) as exc:
+            raise LabError(f"Cannot read SR control file {self.control_file}: {exc}") from exc
+        if not isinstance(document, dict):
+            raise LabError(f"SR control file {self.control_file} must contain a JSON object")
+        if document.get("backend") != "sr-cli":
+            raise LabError(f"Control file {self.control_file} does not contain an SR board selection")
+        return document
+
+    def _explicit_reservation(self):
+        """The reservation stored by `boards acquire`, or None when tests lease per call."""
+        if not self.control_file:
+            return None
+        document = self._read_document()
+        if document.get("status") == "ready":
+            return None
+        reservation = document.get("reservation")
+        if document.get("status") != "active" or not isinstance(reservation, dict):
+            raise LabError("Board reservation is not active; run `boards acquire` again")
+        return reservation
+
+    @contextmanager
+    def board(self, address=None):
+        """Yield ``(remote_target, lease, runner)`` for one board: the reserved board, or a per-call lease."""
+        if address is not None:
+            raise LabError("SR boards are selected from the pool, not by address")
+        reservation = self._explicit_reservation()
+        if reservation is not None:
+            yield self._target(reservation)
+            return
+        reservation = self.acquire()
+        try:
+            yield self._target(reservation)
+        finally:
+            try:
+                self.release(reservation)
+            except LabError as exc:
+                logger.warning("Board lease release failed: %s", exc)
+
+    def _target(self, reservation):
+        index = reservation["host_index"]
+        return self.hosts[index], reservation["lease"], self.transport(index)
+
+    def wait_boards_ready(self):
+        """Readiness is checked by `boards setup-for-ci`, not per test."""
+
+    def is_active(self):
+        return self._read_document().get("status") == "active"
+
+    def release_boards(self, general_result="pass", reason="Boards no longer needed"):
+        """Release the explicit reservation; a pool without one has nothing to release."""
+        if self.release_reservation():
+            print("Released SR board reservation")
+        else:
+            print("No active SR board reservation to release")
+
+    def release_reservation(self, board_id=None):
+        """Release the explicit reservation if it holds *board_id* (any board when None).
+
+        Returns whether a reservation was released.
+        """
+        self._require_control_file()
+        with lease_file_lock(self.control_file):
+            document = self._read_document()
+            reservation = document.get("reservation")
+            if document.get("status") != "active":
+                return False
+            if board_id is not None and reservation["lease"]["board"]["board_id"] != board_id:
+                return False
+            try:
+                self.release(reservation)
+            except SrPoolError as exc:
+                # An expired or revoked lease is already gone on the host; only the local record remains.
+                if exc.code != "invalid_lease":
+                    raise
+            document.update(status="released", reservation=None)
+            _save(Path(self.control_file), document)
+            return True
+
+    def connect_to_board(self, board_user, board_id, private_key_path=None, verbose=False):
+        raise LabError("SR boards are reached through the pool host; SSH connect is not supported")
+
+    def setup_boards(self, local_runner_path, local_ko_path=None):
+        """No-op: the torq-cli host installs the runtime on each board it burns."""
+
+    def transport(self, index):
+        if index not in self._transports:
+            self._transports[index] = _make_sr_runner(self.hosts[index], 10)
+        return self._transports[index]
+
+    def close(self):
+        for transport in self._transports.values():
+            transport.close()
+        self._transports.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def call(self, index: int, action: str, payload: dict, *, timeout=10):
+        target = self.hosts[index]
+        command = ["env", f"TORQ_CLI_ROOT={target.sr.assets_root}", target.sr.torq_cli, "pool", action]
+        deadline = time.monotonic() + timeout
+        try:
+            host = self.transport(index)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LabError(f"Pool host {target.address}: SSH connection exhausted the request deadline")
+            output = host.run_cmd(
+                command, timeout=remaining, combine_stderr=False,
+                input_text=json.dumps(payload),
+            )
+        except RemoteCommandError as exc:
+            try:
+                response = json.loads(exc.stdout if exc.stdout is not None else exc.output)
+            except ValueError:
+                raise LabError(f"Pool host {target.address}: {exc}") from exc
+        except OSError as exc:
+            raise LabError(f"Cannot invoke pool helper on {target.address}: {exc}") from exc
+        else:
+            try:
+                response = json.loads(output)
+            except ValueError as exc:
+                raise LabError(f"Pool host {target.address} returned invalid JSON") from exc
+        if (
+            not isinstance(response, dict) or type(response.get("schema_version")) is not int
+            or response["schema_version"] != 1
+        ):
+            raise LabError(f"Pool host {target.address} requires board-pool protocol v1")
+        if response.get("status") == "error":
+            raise SrPoolError(response.get("code", "host_error"), f"{target.address}: {response.get('message')}")
+        if response.get("status") != "ok" or "data" not in response:
+            raise LabError(f"Pool host {target.address} returned an invalid response")
+        return response["data"]
+
+    def list_inventory(self):
+        """Discover the boards on every pool host; a failing host is reported, not raised."""
+        result = []
+        for index, host in enumerate(self.hosts):
+            try:
+                boards = self.call(index, "discover", {"profile": self.config["profile"]})
+                if not isinstance(boards, list):
+                    raise LabError(f"Pool host {host.address} returned an invalid inventory")
+                for board in boards:
+                    self._validate_board(board)
+            except LabError as exc:
+                result.append({"host": host.address, "error": str(exc), "boards": []})
+            else:
+                result.append({"host": host.address, "boards": boards})
+        return result
+
+    def acquire(self, *, budget: list[float] | None = None, exclude=(), board_id=None):
+        budget = budget if budget is not None else [self.acquire_timeout]
+        start = time.monotonic()
+        deadline = start + budget[0]
+        probe_once = budget[0] == 0
+        errors = {}
+        # Rotate the first candidate without maintaining a controller-local queue.
+        offset = int(self.owner, 16) % len(self.hosts)
+        try:
+            while True:
+                for step in range(len(self.hosts)):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 and not probe_once:
+                        raise LabError(self._unavailable(errors))
+                    index = (step + offset) % len(self.hosts)
+                    payload = {
+                        "profile": self.config["profile"], "exclude": list(exclude),
+                        "ttl": 900, "owner": self.owner,
+                    }
+                    if board_id:
+                        payload["board_id"] = board_id
+                    try:
+                        # One slow host must not consume the entire multi-host deadline.
+                        lease = self.call(
+                            index, "acquire", payload,
+                            timeout=(
+                                min(10, remaining / (len(self.hosts) - step))
+                                if remaining > 0 else 10
+                            ),
+                        )
+                    except LabError as exc:
+                        address = self.hosts[index].address
+                        if errors.get(address) != str(exc):
+                            logger.warning("Cannot acquire from %s: %s", address, exc)
+                        errors[address] = str(exc)
+                        continue
+                    errors.pop(self.hosts[index].address, None)
+                    if lease is not None:
+                        self._validate_lease(lease)
+                        return {"host_index": index, "lease": lease}
+                if probe_once:
+                    raise LabError(self._unavailable(errors))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LabError(self._unavailable(errors))
+                time.sleep(min(0.5, remaining))
+        finally:
+            budget[0] = max(0, budget[0] - (time.monotonic() - start))
+
+    @staticmethod
+    def _validate_board(board):
+        if (
+            not isinstance(board, dict)
+            or any(not isinstance(board.get(key), str) or not board[key] for key in (
+                "board_id", "host_id", "console_path", "incarnation", "usb_location",
+            ))
+        ):
+            raise LabError("Host returned an invalid board descriptor")
+
+    @classmethod
+    def _validate_lease(cls, lease):
+        if (
+            not isinstance(lease, dict) or not isinstance(lease.get("token"), str)
+            or not lease["token"]
+            or any(
+                type(lease.get(key)) not in (int, float)
+                or not math.isfinite(lease[key]) or lease[key] <= 0
+                for key in ("expires_at", "ttl")
+            )
+        ):
+            raise LabError("Host returned an invalid board lease")
+        cls._validate_board(lease.get("board"))
+
+    @staticmethod
+    def _unavailable(errors):
+        detail = "; ".join(f"{host}: {error}" for host, error in errors.items())
+        return "No free SR board before acquisition timeout" + (f": {detail}" if detail else "")
+
+    def renew(self, reservation):
+        self.validate_reservation(reservation)
+        lease = self.call(reservation["host_index"], "renew", {"lease": reservation["lease"]})
+        self._validate_lease(lease)
+        previous = reservation["lease"]
+        if lease["token"] != previous["token"] or any(
+            lease["board"][field] != previous["board"][field]
+            for field in ("board_id", "incarnation", "host_id")
+        ):
+            raise LabError("Host changed board ownership while renewing a lease")
+        reservation["lease"] = lease
+
+    def release(self, reservation):
+        self.validate_reservation(reservation)
+        self.call(reservation["host_index"], "release", {"lease": reservation["lease"]})
+
+    def create_boards(self, build_version=None, force=False):
+        """Check the pool has a ready board and mark it ready for per-test leases (setup-for-ci)."""
+        self._require_control_file()
+        inventory = self.list_inventory()
+        ready = [
+            board
+            for host in inventory if "error" not in host
+            for board in host["boards"]
+            if board.get("state") == "available"
+        ]
+        if not ready:
+            errors = "; ".join(f"{host['host']}: {host['error']}" for host in inventory if "error" in host)
+            detail = f": {errors}" if errors else ""
+            raise LabError(
+                "No ready SR board found; boot Zephyr until its torq> shell responds before running CI" + detail
+            )
+        with lease_file_lock(self.control_file):
+            _save(Path(self.control_file), {
+                "schema_version": 1, "backend": self.backend_name, "pool": self.config,
+                "acquire_timeout": self.acquire_timeout, "status": "ready", "reservation": None,
+            })
+        print(f"SR CI pool ready; {len(ready)} board(s) available")
+
+    def create_pending_control_file(self):
+        """Write the control file with the pool but no ready board, so SR burn can run before any board is ready."""
+        self._require_control_file()
+        with lease_file_lock(self.control_file):
+            if Path(self.control_file).exists():
+                return
+            _save(Path(self.control_file), {
+                "schema_version": 1, "backend": self.backend_name, "pool": self.config,
+                "acquire_timeout": self.acquire_timeout, "status": "pending", "reservation": None,
+            })
+
+    def acquire_reservation(self, board_id=None):
+        """Lease one board for the control file until `boards release` (acquire)."""
+        self._require_control_file()
+        with lease_file_lock(self.control_file):
+            path = Path(self.control_file)
+            if path.exists() and self._read_document().get("status") == "active":
+                raise LabError("Control file contains an active reservation; release it first")
+            reservation = self.acquire(board_id=board_id)
+            try:
+                _save(path, {
+                    "schema_version": 1, "backend": self.backend_name, "pool": self.config,
+                    "acquire_timeout": self.acquire_timeout, "status": "active", "reservation": reservation,
+                })
+            except OSError:
+                self.release(reservation)
+                raise
+        print(f"Acquired {reservation['lease']['board']['board_id']}; lease: {self.control_file}")
+
+    def renew_reservation(self):
+        """Extend the explicit reservation's lease; an invalid lease is recorded so it is not reused."""
+        self._require_control_file()
+        with lease_file_lock(self.control_file):
+            document = self._read_document()
+            if document.get("status") != "active":
+                raise LabError("Control file does not contain an active SR reservation")
+            try:
+                self.renew(document["reservation"])
+            except SrPoolError as exc:
+                if exc.code in ("invalid_lease", "board_disconnected"):
+                    document.update(status="invalid", reservation=None)
+                    _save(Path(self.control_file), document)
+                raise
+            _save(Path(self.control_file), document)
+        print("SR reservation renew complete")
+
+    def validate_reservation(self, reservation):
+        if (
+            not isinstance(reservation, dict) or type(reservation.get("host_index")) is not int
+            or not 0 <= reservation["host_index"] < len(self.hosts)
+        ):
+            raise LabError("Invalid host index in board reservation")
+        self._validate_lease(reservation.get("lease"))
+
+
+DEFAULT_SR_BOARD_POOL = "/etc/torq/astra-sr-pool-config.json"
+
+
 def main(argv, prog="torq-lab boards"):
-    parser = argparse.ArgumentParser(prog=prog, description="Create and manage Torq boards: local ADB devices (physical or emulated), or Jenkins benches.")
+    parser = argparse.ArgumentParser(prog=prog, description="Create and manage Torq boards: local ADB devices (physical or emulated), Jenkins benches, or SR boards in an sr-cli pool.")
     default_control_file = str(Path.home() / ".config" / "torq-control.json")
     
     subcommands = parser.add_subparsers(dest="command", required=True)
     backend_parent = argparse.ArgumentParser(add_help=False)
-    backend_parent.add_argument("--backend", choices=("jenkins", "adb"), default=None, help="Board backend to use (default: the backend of the control file, else adb).")
+    backend_parent.add_argument("--backend", choices=("jenkins", "adb", "sr-cli"), default=None, help="Board backend to use (default: the backend of the control file, else adb). sr-cli uses --sr-board-pool.")
     backend_parent.add_argument("--adb-device", action="append", default=None, help="ADB device ID to manage for the local backend. Repeat to pin multiple devices.")
+    sr_parent = argparse.ArgumentParser(add_help=False)
+    sr_parent.add_argument("--sr-board-pool", default=DEFAULT_SR_BOARD_POOL, help="SR board pool JSON (sr-cli backend, default: %(default)s)")
+    sr_parent.add_argument("--sr-board-id", help="Acquire this exact SR board (sr-cli backend)")
+    sr_parent.add_argument("--sr-acquire-timeout", type=float, default=2, help="SR acquisition wait in seconds (sr-cli backend, default: %(default)s)")
 
-    create_parser = subcommands.add_parser("acquire", help="Acquire a new set of boards and wait until they are ready", parents=[backend_parent])    
+    create_parser = subcommands.add_parser("acquire", help="Acquire a new set of boards and wait until they are ready", parents=[backend_parent, sr_parent])    
     create_parser.add_argument("--board-build-id", type=int, help="Do not acquire a new set of boards, use the boards from this existing build ID")    
     create_parser.add_argument("--build-version", type=str, help="Optional build version to specify when creating the board, if not provided the default build will be used")
     create_parser.add_argument("--private-key-path", type=str, help="Path to an existing private key to use for board creation, if not provided a new key pair will be generated")    
@@ -1124,10 +1566,10 @@ def main(argv, prog="torq-lab boards"):
     sources.add_argument("--run", type=int, help="GitHub Actions run ID (uses GITHUB_TOKEN or gh auth)")
     sources.add_argument("--archive", type=Path, help="Local astra-release.tar.gz or CI artifact .zip")
 
-    setup_ci_parser = subcommands.add_parser("setup-for-ci", help="Perform all steps to setup a bench for CI testing", parents=[backend_parent])
+    setup_ci_parser = subcommands.add_parser("setup-for-ci", help="Perform all steps to setup a bench for CI testing", parents=[backend_parent, sr_parent])
     setup_ci_parser.add_argument("--force", action="store_true", help="Force update of image even if already present on board")
     setup_ci_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
-    setup_ci_parser.add_argument("--local-runner-path", required=True, help="Path to the local torq-run-module binary")
+    setup_ci_parser.add_argument("--local-runner-path", help="Path to the local torq-run-module binary (required unless SR)")
     setup_ci_parser.add_argument("--local-ko-path", help="Path to the local kernel module (.ko) file")
     setup_ci_parser.add_argument("--build-version", type=str, help="Optional build version to specify when creating the board, if not provided the default build will be used")
 
@@ -1135,10 +1577,20 @@ def main(argv, prog="torq-lab boards"):
     force_release_parser.add_argument("--build-id", required=True, help="The build ID to force release")
 
     subcommands.add_parser("clear-jenkins-queue", help="Clear all queued board creation requests in Jenkins, this can be used to cancel all pending requests")
+    list_parser = subcommands.add_parser("list", help="List the boards of the selected backend", parents=[backend_parent, sr_parent])
+    list_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
+    renew_parser = subcommands.add_parser("renew", help="Renew an explicit SR board reservation", parents=[backend_parent])
+    renew_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
 
     args = parser.parse_args(argv)
 
+    backend = args.backend or _detect_control_backend(getattr(args, "control_file", None))
+    if args.command == "setup-for-ci" and backend != "sr-cli" and not args.local_runner_path:
+        parser.error("--local-runner-path is required for the Jenkins and ADB backends")
+
     if args.command == "setup":
+        if backend == "sr-cli":
+            parser.error("setup is not supported for the sr-cli backend; the torq-cli host installs the runtime when a board is burned")
         local_input = args.soc_build_tree or args.local_runner_path or args.local_ko_path
         if local_input and (args.release is not None or args.run is not None or args.archive is not None or args.repo is not None):
             parser.error("Local build/path options cannot be combined with --release, --run, --archive, or --repo")
@@ -1152,10 +1604,12 @@ def main(argv, prog="torq-lab boards"):
     if args.command == "acquire":
         Path(args.control_file).parent.mkdir(parents=True, exist_ok=True)
 
-    if hasattr(args, "control_file"):
-        control = create_boards_control(args.control_file, backend=getattr(args, "backend", None), adb_devices=getattr(args, "adb_device", None))
-    else:
-        control = create_boards_control(None, backend=getattr(args, "backend", None), adb_devices=getattr(args, "adb_device", None))
+    control = create_boards_control(
+        getattr(args, "control_file", None), backend=backend,
+        adb_devices=getattr(args, "adb_device", None),
+        sr_pool_file=getattr(args, "sr_board_pool", None),
+        sr_acquire_timeout=getattr(args, "sr_acquire_timeout", None),
+    )
 
     if args.command == "acquire":
         if isinstance(control, JenkinsBoardsControl):
@@ -1175,6 +1629,8 @@ def main(argv, prog="torq-lab boards"):
             else:
                 print("Acquiring boards...")
                 control.create_boards(args.build_version)
+        elif isinstance(control, SrBoardsControl):
+            control.acquire_reservation(board_id=args.sr_board_id)
         else:
             if args.private_key_path or args.board_build_id:
                 raise Exception("--private-key-path and --board-build-id are only supported for the Jenkins backend")
@@ -1182,33 +1638,45 @@ def main(argv, prog="torq-lab boards"):
             control.create_boards()
 
     elif args.command == "setup-for-ci":
-        if isinstance(control, JenkinsBoardsControl):
-            if not args.build_version:
-                raise Exception("--build-version is required for the Jenkins backend")
-
-            print("Creating key pair...")
-            control.create_keypair()
-
-            print("Creating board...")
-            control.create_boards(args.build_version, args.force)
-        else:
-            print("Acquiring local ADB boards...")
+        if isinstance(control, SrBoardsControl):
             control.create_boards()
-        
-        try:
-            print("Waiting for board to be ready...")
-            control.wait_boards_ready()
+        else:
+            if isinstance(control, JenkinsBoardsControl):
+                if not args.build_version:
+                    raise Exception("--build-version is required for the Jenkins backend")
 
-            print("Setting up board...")
-            control.setup_boards(args.local_runner_path, args.local_ko_path)
+                print("Creating key pair...")
+                control.create_keypair()
 
-            print("Board setup for CI completed successfully")
+                print("Creating board...")
+                control.create_boards(args.build_version, args.force)
+            else:
+                print("Acquiring local ADB boards...")
+                control.create_boards()
 
-        except BaseException:
-            print("Boards creation job")
-            control.release_boards()
-            raise
-        
+            try:
+                print("Waiting for board to be ready...")
+                control.wait_boards_ready()
+
+                print("Setting up board...")
+                control.setup_boards(args.local_runner_path, args.local_ko_path)
+
+                print("Board setup for CI completed successfully")
+
+            except BaseException:
+                print("Boards creation job")
+                control.release_boards()
+                raise
+
+    elif args.command == "list":
+        inventory = control.list_inventory()
+        print(json.dumps(inventory, indent=2))
+        if any("error" in host for host in inventory):
+            exit(1)
+
+    elif args.command == "renew":
+        control.renew_reservation()
+
     elif args.command == "list-queue":
         if not isinstance(control, JenkinsBoardsControl):
             raise Exception("list-queue is only supported for the Jenkins backend")

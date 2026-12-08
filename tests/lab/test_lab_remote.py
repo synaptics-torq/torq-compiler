@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from torq.lab.pipeline.remote import RemoteExecutor, RemoteStageError, RemoteTarget, parse_board_wall_time
+from torq.lab.pipeline.remote import AstraSLExecutor, RemoteStageError, RemoteTarget, parse_board_wall_time
 from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig
 
 TOSA_MLIR = """
@@ -59,7 +59,7 @@ def test_parse_board_wall_time():
 
 
 def test_rewrite_arg_with_remote_path():
-    ex = RemoteExecutor(RemoteTarget("host"), "/l/model.vmfb", "main", [], [], [])
+    ex = AstraSLExecutor(RemoteTarget("host"), "/l/model.vmfb", "main", [], [], [])
     arg, local, remote = ex._rewrite_arg_with_remote_path("--input=1x4xf32=@/local/in.bin")
     assert arg == "--input=1x4xf32=@/tmp/model/in.bin"
     assert local == Path("/local/in.bin")
@@ -68,7 +68,7 @@ def test_rewrite_arg_with_remote_path():
 
 
 def test_rewrite_runtime_opts():
-    ex = RemoteExecutor(
+    ex = AstraSLExecutor(
         RemoteTarget("host"), "/l/model.vmfb", "main", [], [],
         ["--torq_profile_host=/l/host.csv", "--torq_dump_buffers_dir=/l/buf", "--plain=1"],
     )
@@ -93,7 +93,7 @@ def test_remote_executor_run(tmp_path, monkeypatch):
     fake = FakeRunner()
     monkeypatch.setattr("torq.lab.pipeline.remote.remote_command_runner_factory", lambda *a, **k: fake)
 
-    ex = RemoteExecutor(
+    ex = AstraSLExecutor(
         RemoteTarget(address="user@host", port=2222),
         vmfb, "main",
         [f"--input=1x4xf32=@{in_bin}"],
@@ -130,7 +130,7 @@ def test_stage_model_failure_is_reported_by_stage(tmp_path, monkeypatch):
     fake = FailingRunner()
     monkeypatch.setattr("torq.lab.pipeline.remote.remote_command_runner_factory", lambda *a, **k: fake)
 
-    ex = RemoteExecutor(RemoteTarget(address="user@host"), vmfb, "main", [], [], [])
+    ex = AstraSLExecutor(RemoteTarget(address="user@host"), vmfb, "main", [], [], [])
     with pytest.raises(RemoteStageError) as excinfo:
         ex.run()
     assert excinfo.value.stage == "stage-model"

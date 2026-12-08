@@ -19,7 +19,7 @@ from torq.lab.cli.parser import PROG, _MODEL_SUFFIXES, _build_parser, _config_fr
 from torq.lab.cli.tuning import candidate_list, candidate_work_dir, tune
 from torq.lab import LabError
 from torq.lab.debug import diagnose
-from torq.lab.pipeline.remote import RemoteTarget
+from torq.lab.pipeline.remote import RemoteTarget, validate_remote_options
 from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig, load_config
 
 logger = logging.getLogger("torq.lab.cli")
@@ -57,6 +57,7 @@ def _hint(rest: str) -> str:
 
 
 def _build_plan(command: str, config: PipelineConfig, remote: Optional[RemoteTarget]) -> Plan:
+    validate_remote_options(config, remote, command)
     model_path = Path(config.model_path)
     import_output = Path(config.work_dir) / f"{model_path.stem}.mlir" if model_path.suffix in (".onnx", ".tflite") else None
     if model_path.suffix in (".onnx", ".tflite", ".mlir"):
@@ -74,7 +75,7 @@ def _build_plan(command: str, config: PipelineConfig, remote: Optional[RemoteTar
         model_path=model_path,
         import_output=import_output,
         compile_output=compile_output,
-        execution_target=f"remote:{remote.address}" if remote else config.runtime_hw_type,
+        execution_target=remote.description if remote else config.runtime_hw_type,
         input_source=input_source,
         artifacts_dir=Path(config.work_dir),
         touches_board=remote is not None,
@@ -89,7 +90,9 @@ def _run_summary(
     stages = []
     if compile_result is not None:
         stages.append(StageTime("compile", compile_result.elapsed))
-    if run_result is not None:
+    if run_result is not None and (
+        run_result.wall_time is not None or pipe.remote is None or not pipe.remote.is_sr
+    ):
         stages.append(StageTime("run", run_result.wall_time or 0.0))
     if config.input_npy:
         input_provenance = f"npy: {[str(p) for p in config.input_npy]}"
@@ -104,7 +107,7 @@ def _run_summary(
         command=command,
         status=status,
         stages=stages,
-        target=f"remote:{pipe.remote.address}" if pipe.remote else config.runtime_hw_type,
+        target=pipe.remote.description if pipe.remote else config.runtime_hw_type,
         input_provenance=input_provenance,
         profile_quality=quality,
         reference=reference,
@@ -444,6 +447,14 @@ def _cmd_inspect(args) -> int:
 
 
 def _cmd_burn(args) -> int:
+    if _opt(args, "board_lease"):
+        from torq.lab.burn.sr import burn_board
+
+        return burn_board(args)
+    if _opt(args, "sr_board_id"):
+        raise LabError("--sr-board-id requires --board-lease for SR burn")
+    if _opt(args, "zephyr_image"):
+        raise LabError("--zephyr-image requires --board-lease for SR burn")
     from torq.lab.burn.tool import BurnTool
 
     logger.info("Starting board flashing workflow")

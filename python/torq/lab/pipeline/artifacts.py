@@ -294,6 +294,8 @@ def build_manifest(
             "perfetto_viewer": _s(run_result.perfetto_viewer),
             "wall_time_s": run_result.wall_time,
         }
+        if run_result.execution:
+            results["run"]["execution"] = run_result.execution
 
     if comparison is not None:
         results["comparison"] = {

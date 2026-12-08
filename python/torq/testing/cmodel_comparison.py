@@ -1,9 +1,10 @@
 """
 Bit-exact comparison of the outputs of runs on hardware with the outputs of the C model.
 
-A run on the FPGA (``aws_fpga``) or on an Astra Machina board (``astra_machina``) should give the
-same bits as the C model for the same compiled model and inputs: the tolerance of the comparison
-with the framework reference can hide a difference between them. The C model job
+A run on the FPGA (``aws_fpga``) or on an Astra Machina board (``astra_machina`` or
+``astra_machina_sr``) should give the same bits as the C model for the same compiled model and
+inputs: the tolerance of the comparison with the framework reference can hide a difference between
+them. The C model job
 (``--torq-runtime-hw-type sim``) stores the outputs of each of its runs in the test cache
 (``torq_cmodel_outputs`` in ``iree.py``), and the jobs on hardware fetch them for their own runs.
 They never compute them: a test whose C model outputs aren't in the cache is not compared, or
@@ -18,7 +19,7 @@ from collections import Counter
 import numpy as np
 
 # the hardware types whose runs are compared with the C model
-COMPARED_HW_TYPES = ("aws_fpga", "astra_machina")
+COMPARED_HW_TYPES = ("aws_fpga", "astra_machina", "astra_machina_sr")
 
 EXACT = "bit-exact"
 DIFFERENT = "different"

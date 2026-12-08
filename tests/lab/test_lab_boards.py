@@ -22,6 +22,13 @@ import pytest
 from torq.lab import _download_artifact, boards
 
 
+def test_corrupt_control_file_has_no_backend(tmp_path):
+    control_file = tmp_path / "corrupt-control.json"
+    control_file.write_text("{")
+
+    assert boards._detect_control_backend(str(control_file)) is None
+
+
 def test_boards_cli_does_not_require_requests():
     result = subprocess.run(
         [sys.executable, "-c",

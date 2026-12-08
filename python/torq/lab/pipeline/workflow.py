@@ -13,6 +13,7 @@ orchestration that produces them.
 import json
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,7 +23,7 @@ import numpy as np
 from torq.lab import LabError
 from torq.lab.pipeline import artifacts, io, tools
 from torq.lab.pipeline.io import ConvertIODTypesPolicy
-from torq.lab.pipeline.remote import RemoteTarget
+from torq.lab.pipeline.remote import RemoteTarget, get_executor, validate_remote_options
 
 logger = logging.getLogger("torq.lab.pipeline")
 
@@ -289,6 +290,7 @@ class RunResult:
     perfetto_viewer: Optional[Path] = None
     wall_time: Optional[float] = None
     diagnostics: str = ""
+    execution: dict = field(default_factory=dict)
 
 
 def build_compile_command(config, tool, source, vmfb_path, debug_dir, phases_dir, compile_profile) -> List[str]:
@@ -350,6 +352,8 @@ class ModelPipeline:
     """High-level compile/run/profile orchestration around a PipelineConfig."""
 
     def __init__(self, config: PipelineConfig, remote: Optional[RemoteTarget] = None):
+        if remote is not None:
+            validate_remote_options(config, remote)
         self.config = config
         self.remote = remote
         # Tools run with this directory as their cwd, so artifact paths must
@@ -434,7 +438,8 @@ class ModelPipeline:
     def _resolve_artifact_info(self, compile_result: Optional[CompileResult] = None) -> artifacts.ArtifactInfo:
         """Resolve this pipeline's own artifact facts for the manifest's ``artifact`` section."""
         info = artifacts.describe(self._vmfb_path(), source=self._explicit_source())
-        info.chip = info.chip or self.config.chip
+        if self.remote is None or not self.remote.is_sr:
+            info.chip = info.chip or self.config.chip
         if compile_result is not None:
             info.debug_dir = info.debug_dir or compile_result.debug_dir
             info.compile_command = info.compile_command or list(compile_result.command)
@@ -776,7 +781,9 @@ class ModelPipeline:
             host_profile = self.profiles_dir / "host_profile.csv"
 
         if self.remote is not None:
-            return self._run_remote(vmfb, func_name, input_args, input_paths, output_args, output_paths, runtime_spec)
+            return self._run_remote(
+                vmfb, func_name, inputs, input_args, input_paths, output_args, output_paths, runtime_spec
+            )
 
         tool = tools.find_run_tool(self.config.run_tool)
         cmds = build_run_command(
@@ -801,20 +808,42 @@ class ModelPipeline:
             diagnostics=_diagnostics(proc),
         )
 
-    def _run_remote(self, vmfb, func_name, input_args, input_paths, output_args, output_paths, spec) -> RunResult:
-        from torq.lab.pipeline.remote import RemoteExecutor
+    @contextmanager
+    def _remote_target(self):
+        """Yield ``(remote_target, lease, runner)`` for the executor.
 
+        An SR run with a control file leases its board for the duration of the
+        run; every other remote uses its configured target as-is.
+        """
+        if self.remote.is_sr and self.remote.lease_file is not None:
+            from torq.lab.boards import SrBoardsControl
+
+            with SrBoardsControl(self.remote.lease_file) as controller, controller.board() as (remote_target, lease, runner):
+                yield remote_target, lease, runner
+        else:
+            yield self.remote, None, None
+
+    def _run_remote(self, vmfb, func_name, inputs, input_args, input_paths, output_args, output_paths, spec) -> RunResult:
         self.remote_dir.mkdir(parents=True, exist_ok=True)
+        if self.remote.is_sr:
+            if spec is None or len(inputs) != len(spec.inputs):
+                raise LabError("SR requires a tensor spec and exactly one input per input tensor")
+            for idx, (data, tensor) in enumerate(zip(inputs, spec.inputs)):
+                if list(data.shape) != tensor.shape:
+                    raise LabError(f"SR input {idx} shape {list(data.shape)} does not match {tensor.shape}")
+
         runtime_opts = [f"--torq_hw_type={self.config.runtime_hw_type}", *list(self.config.runtime_options)]
         if self.config.profile_runtime:
             self.profiles_dir.mkdir(parents=True, exist_ok=True)
             runtime_opts.append(f"--torq_profile_host={self.profiles_dir / 'host_profile.csv'}")
 
-        executor = RemoteExecutor(
-            self.remote, vmfb, func_name, input_args, output_args, runtime_opts,
-            timeout=self.config.timeout,
-        )
-        outcome = executor.run()
+        with self._remote_target() as (target, lease, runner):
+            outcome = get_executor(
+                target, vmfb, func_name, timeout=self.config.timeout,
+                input_args=input_args, output_args=output_args, runtime_opts=runtime_opts,
+                input_paths=input_paths, output_paths=output_paths, spec=spec,
+                artifacts_dir=self.remote_dir, lease=lease, runner=runner,
+            ).run()
 
         outputs = io.load_outputs(spec.outputs, output_paths) if (spec and output_paths) else []
         self._finalize_profiles()
@@ -829,6 +858,7 @@ class ModelPipeline:
             perfetto_viewer=self._viewer_path(),
             wall_time=outcome.wall_time,
             diagnostics=outcome.output,
+            execution=outcome.execution,
         )
 
     def compile_run(self) -> Tuple[CompileResult, RunResult]:
@@ -845,6 +875,8 @@ class ModelPipeline:
         (``build_compile_command`` gates that flag on ``profile_runtime``), so
         profiling a source has to compile with it on, not just run with it.
         """
+        if self.remote is not None and self.remote.is_sr:
+            raise LabError("SR profiling is not supported")
         self.config.profile_runtime = True
         compile_result, vmfb = self.ensure_vmfb()
         run_result = self.run(vmfb)

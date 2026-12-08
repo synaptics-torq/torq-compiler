@@ -49,6 +49,7 @@ Source: ``pytest.ini`` (``pytest --markers`` lists them).
 | ``ci`` | Run by the C model CI job |
 | ``fpga_ci`` | Run by the AWS FPGA CI job |
 | ``astra_machina_sl_ci`` | Run by the Astra Machina SL board CI job |
+| ``astra_machina_sr_ci`` | Run by the Astra Machina SR board CI job |
 | ``release_only`` | Run by the CI jobs in the merge queue and on ``main``; on a pull request only with the ``run-release-only`` label |
 | ``not_fpga_ci`` | Not run by the FPGA CI job, even when its test function is ``fpga_ci`` |
 | ``host_sim_smoke`` | Also run by the host_sim smoke job, the only CI job that uses the C model in the host runtime (``host_sim``) |
@@ -189,11 +190,13 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal --slow-tests-first`` |
 | Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
 | host_sim smoke (``test-cmodel.yml``) | ``-m "ci and host_sim_smoke"``, in ``tests/compiler``, ``tests/runtime`` and ``tests/test_torq_wrapper.py`` | ``host_sim``; ``sl2610-v1`` | 8 |
+| Astra Machina SR (``test-astra-machina-sr.yml``) | ``-m astra_machina_sr_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina_sr``; one job per chip of the ``SR_BOARD_TEST_CHIPS`` variable | 4 |
 | torq-lab (``test-torq-lab.yml``) | ``tests/lab/test_lab_*.py``, without the ``torq.testing`` plugin | none | 1 |
 
 - **When:** the C model, host_sim smoke and torq-lab jobs run on every pull request. The FPGA and board jobs run
   in the merge queue and on pushes, and on a pull request only with their label. They start after
-  the C model jobs pass (or are skipped).
+  the C model jobs pass (or are skipped). A failure of the SR board job doesn't block the merge
+  queue for now.
 - **Emulated boards:** The shared test action starts the Astra SL emulators for both the C model
   and AWS FPGA jobs and passes their ADB device IDs to bench setup.
 - **AWS FPGA timing:** The emulated boards multiply FPGA job durations by
@@ -214,7 +217,13 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   store of shared test results (see [Testing Architecture](testing_architecture.md)); the FPGA and
   board jobs only read it, and require the models the C model jobs compiled and their C model
   outputs (``TORQ_TEST_CACHE_REQUIRE``): a test the C model jobs didn't run fails there. With
-  ``skip-test-cmodel``, that means every test whose compile changed.
+  ``skip-test-cmodel``, that means every test whose compile changed. The SR job doesn't require
+  them yet: it compiles its own models (see [Testing Architecture](testing_architecture.md)).
+- **SR host:** the SR job runs in the test container on the Linux PC that is connected to the
+  boards, using local transport. The board pool is read from ``/etc/torq/astra-sr-pool-config.json``,
+  and ``ASTRA_MACHINA_SR_DOCKER_OPTIONS`` mounts it with the ``torq-cli`` assets and passes through
+  the JTAG and console devices. The job doesn't flash or boot boards, so each one must already show
+  the ``torq>`` prompt. Tests run with ``-n 4``; the board lease serializes board access.
 - **All jobs** pass ``--tflite-layer-test-generate-full-model-only``. They check out ``extras``
   at the commit of ``scripts/extras.gitlink`` (update it with ``scripts/pin_extras.sh``), and
   upload their results to the test dashboard.
@@ -234,6 +243,7 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 |---|---|
 | ``test-aws`` | Run the FPGA jobs |
 | ``test-astra-machina-sl`` | Run the Astra Machina board job |
+| ``test-astra-machina-sr`` | Run the Astra Machina SR board job |
 | ``skip-test-cmodel`` | Don't run the C model jobs; the FPGA and board jobs still run if labeled |
 | ``skip-test-torq-lab`` | Don't run the torq-lab job |
 | ``run-release-only`` | Run the ``release_only`` tests in the C model, FPGA and board jobs |

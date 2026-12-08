@@ -156,6 +156,7 @@ def test_alternative_engine(
 @pytest.mark.ci
 @pytest.mark.fpga_ci
 @pytest.mark.astra_machina_sl_ci
+@pytest.mark.astra_machina_sr_ci
 def test_mbv2_tflite_torq(
     request,
     tflite_reference_results,

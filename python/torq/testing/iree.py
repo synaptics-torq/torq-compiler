@@ -20,6 +20,7 @@ import pytest
 import json
 
 from torq.lab.boards import create_boards_control
+from torq.lab.pipeline.remote import get_executor
 from filelock import FileLock
 
 try:
@@ -97,7 +98,7 @@ def pytest_addoption(parser):
     parser.addoption("--debug-torq-compiler", type=int, default=0, help="Run torq compiler under gdb")
     parser.addoption("--torq-verify-ir", action="store_true", default=False, help="Verify the IR after each pass when compiling with the torq backend (torq-compile doesn't by default)")
     parser.addoption("--trace-buffers", action="store_true", default=False, help="Enable tracing of buffers in the torq runtime")
-    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (host_sim, sim, host_aws_fpga, aws_fpga, astra_machina)")
+    parser.addoption("--torq-runtime-hw-type", action="store", default="sim", help="Command separate list of target hw to use for torq tests (host_sim, sim, host_aws_fpga, aws_fpga, astra_machina, astra_machina_sr)")
     parser.addoption("--torq-chips", action="store", default="sl2610-v1", help="Comma-separated list of chips to compile models for, or all")
     parser.addoption("--torq-compiler-timeout", type=int, default=60*5, help="Timeout in seconds for torq compiler invocations")
     parser.addoption("--torq-runtime-timeout", type=int, default=60*4, help="Timeout in seconds for torq runtime invocations")
@@ -595,15 +596,19 @@ def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
 
 
 @versioned_hashable_object_fixture
-def base_torq_compiler_options(request, case_config):
+def base_torq_compiler_options(request, case_config, chip_config, runtime_hw_type):
 
-    cmds = case_config.get("torq_compiler_options", [])
+    cmds = list(case_config.get("torq_compiler_options", []))
 
     if request.config.getoption("--extra-torq-compiler-options"):
         cmds.extend(request.config.getoption("--extra-torq-compiler-options").split())
     
     if request.config.getoption("--trace-buffers"):
         cmds.append('--torq-enable-buffer-debug-info')
+
+    # SR200 on the Astra Machina SR board: build the models without host execution
+    if chip_config.data.get("chip_name") == "sr200-v1" and runtime_hw_type.data == "astra_machina_sr":
+        cmds.append("--torq-disable-host")
 
     return cmds
 
@@ -819,6 +824,9 @@ def get_bench_control_file(request, runtime_hw_type):
     if default_control_file.exists():
         return str(default_control_file)
 
+    if runtime_hw_type == "astra_machina_sr":
+        raise ValueError("SR tests require --torq-bench-control-file from boards setup-for-ci")
+
     raise Exception("No bench control file found for runtime hardware type " + runtime_hw_type)
 
 
@@ -845,7 +853,7 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
                         enable_hw_test_vectors, torq_runtime_timeout, chip_config, torq_mlir_func_name,
                         enable_runtime_profiling, skip_profile_annotation, torq_compiled_model_debug_info,
                         torq_benchmark, benchmark_output_dir, torq_runtime_runs, torq_runtime_runs_timing,
-                        torq_board_software):
+                        torq_board_software, torq_input_data, convert_io_dtypes_policy):
 
     clear_measurements(versioned_dir)
 
@@ -920,6 +928,23 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
             wall_time_file = versioned_dir / 'wall_time.txt'
             wall_time_file.write_text(f"{wall_time:.3f}")
 
+    def run_sr_module(remote_target, lease, runner):
+        sr_spec = convert_io_dtypes_policy.convert_io_spec(mlir_io_spec)
+        input_paths = [
+            Path(torq_input_data) / f"in_rnd_{index}.bin"
+            for index in range(len(sr_spec.inputs))
+        ]
+        output_paths = [Path(path) for path in create_output_paths(versioned_dir, sr_spec.outputs)]
+        started = time.perf_counter()
+        with measure_time(versioned_dir, "e2e_inference_time"):
+            get_executor(
+                remote_target, torq_compiled_model, torq_mlir_func_name,
+                timeout=torq_runtime_timeout, input_paths=input_paths, output_paths=output_paths,
+                spec=sr_spec, artifacts_dir=versioned_dir / "sr-bridge",
+                lease=lease, runner=runner,
+            ).run()
+        record_step(request, "board: SR bridge run", time.perf_counter() - started)
+
     def run_module():
             
         cmds = ['--module=' + str(torq_compiled_model),
@@ -950,6 +975,25 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
     remote_addr = request.config.getoption("--torq-addr")
     remote_port = request.config.getoption("--torq-port")
 
+    if runtime_hw_type == "astra_machina_sr":
+        unsupported = []
+        if remote_addr:
+            unsupported.append("--torq-addr")
+        if torq_runtime_runs > 1:
+            unsupported.append("--torq-runtime-runs > 1")
+        if enable_runtime_profiling:
+            unsupported.append("runtime profiling")
+        if benchmark_output_dir is not None:
+            unsupported.append("benchmarking")
+        if torq_runtime_options:
+            unsupported.append("runtime options")
+        if enable_hw_test_vectors or enable_torq_buffer_tracing:
+            unsupported.append("test-vector/buffer tracing")
+        if unsupported:
+            raise ValueError(
+                "SR runtime does not support " + ", ".join(unsupported)
+            )
+
     if remote_addr:
 
         update_runtime = request.config.getoption("--update-astra-runtime")
@@ -962,10 +1006,14 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
         controller = create_boards_control(bench_control_file)
 
         wait_start = time.perf_counter()
-        with controller.board() as (user, ip, private_key):
+        with controller.board() as board:
             record_step(request, 'board: wait for a free board', time.perf_counter() - wait_start)
-            remote_run_module(controller.get_remote_address(user, ip), 22, controller.remote_runner_path,
-                              update_runtime=False, private_key=private_key)
+            if runtime_hw_type == "astra_machina_sr":
+                run_sr_module(*board)
+            else:
+                user, ip, private_key = board
+                remote_run_module(controller.get_remote_address(user, ip), 22, controller.remote_runner_path,
+                                  update_runtime=False, private_key=private_key)
     else:       
 
         if runtime_hw_type == 'host_aws_fpga':

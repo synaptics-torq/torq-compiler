@@ -1,0 +1,116 @@
+name: Astra Machina SR
+
+on:
+  workflow_call:
+    inputs:
+      docker_image_tests_name:
+        type: string
+        required: true
+    secrets:
+      CI_APP_PRIVATE_KEY:
+        required: true
+      HF_TOKEN:
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  RUN_RELEASE_ONLY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-release-only')) && 'true' || 'false' }}
+  GENERATE_STATUS_REPORT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name || '', 'generate-test-status-report') && 'true' || 'false' }}
+  DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
+
+jobs:
+  test_astra_machina_sr:
+    name: Test on Astra Machina SR for ${{ matrix.chip }}
+    # The self-hosted runner on the Astra Machina SR Linux host, which reaches the boards directly
+    runs-on: astra-machina-sr-bg
+    timeout-minutes: 50
+    container:
+      image: ${{ inputs.docker_image_tests_name }}
+      # the host options mount the pool config and pass the board devices (see testing_reference.md)
+      options: ${{ vars.ASTRA_MACHINA_SR_DOCKER_OPTIONS }}
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: ${{ vars.SR_BOARD_TEST_CHIPS && fromJSON(vars.SR_BOARD_TEST_CHIPS) || fromJSON('["sr200-v1"]') }}
+    env:
+      # the pool config mounted into the job container (see testing_reference.md)
+      ASTRA_SR_POOL_CONFIG_FILE: /etc/torq/astra-sr-pool-config.json
+      RUNTIME_PROFILING_OUTPUT_DIR: astra_machina_sr_logs_${{ matrix.chip }}
+      TEST_STATUS_REPORT_PATH: astra_machina_sr_test_status_${{ matrix.chip }}.json
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+          submodules: false
+
+      - name: Configure AWS credentials
+        uses: ./.github/actions/configure-aws-credentials
+        id: configure-aws-credentials
+        with:
+          aws_region: ${{ vars.AWS_REGION }}
+          protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
+          non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
+
+      - name: Run Astra Machina SR tests
+        uses: ./.github/actions/tests
+        env:
+          # read the store of test results shared across jobs (see test-cmodel.yml), mainly for the
+          # models the C model jobs compiled: they have the same compile options. On a tag, only the
+          # store of the C model job of this run (see test-cmodel.yml). This job doesn't write to
+          # it: what it computes stays local, and its runs measure the hardware
+          TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (startsWith(github.ref, 'refs/tags/') && format('s3://{0}/torq-test-cache/runs/{1}', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET, github.run_id) || steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/torq-test-cache', vars.ARTIFACT_BUCKET) || format('s3://{0}/torq-test-cache,s3://{1}/torq-test-cache', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET)) || '' }}
+          # not required for now: the board run's cache keys don't match the C model job's for sr200-v1
+          # yet (see _is_emulated_sr200 in python/torq/testing/iree.py). Restore the requirement
+          # (torq_compiled_model_dir,torq_cmodel_outputs, as in the SL job) once they match
+          TORQ_TEST_CACHE_REQUIRE: ''
+        with:
+          # where the build job copied the wheels (see build-torq.yml)
+          wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}
+          app_id: ${{ vars.CI_APP_ID }}
+          app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          extra_repo: ${{ vars.EXTRAS_REPO }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          use_bench: true
+          bench_backend: sr-cli
+          pytest_args: >-
+            -m "astra_machina_sr_ci${{ env.RUN_RELEASE_ONLY != 'true' && ' and not release_only' || '' }}" -n 4
+            --torq-runtime-hw-type astra_machina_sr
+            --torq-runtime-timeout=120
+            --torq-chips ${{ matrix.chip }}
+            --torq-step-timings=${{ env.RUNTIME_PROFILING_OUTPUT_DIR }}/step_timings.json
+            --tflite-layer-test-generate-full-model-only
+            --cmodel-comparison-summary=$GITHUB_STEP_SUMMARY
+            --test-cache-summary=$GITHUB_STEP_SUMMARY
+            ${{ env.GENERATE_STATUS_REPORT == 'true' && format('--try-xfails --save-test-status-report-to {0}', env.TEST_STATUS_REPORT_PATH) || '' }}
+          ignore_failures: ${{ env.GENERATE_STATUS_REPORT }}
+          torq_perf_server: ${{ env.DASHBOARD_SERVER }}
+          batch_name: astra-machina-sr-${{ matrix.chip }}
+          s3_hf_cache_bucket: ${{ vars.SCCACHE_BUCKET }}
+          s3_hf_cache_dir: hf_cache
+
+      - name: Summarize the board runs
+        if: always()
+        shell: bash
+        run: |
+          python3 scripts/summarize_board_runs.py ${{ env.RUNTIME_PROFILING_OUTPUT_DIR }} \
+            --step-timings ${{ env.RUNTIME_PROFILING_OUTPUT_DIR }}/step_timings.json >> $GITHUB_STEP_SUMMARY || true
+
+      - name: Upload Astra Machina SR logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: astra_machina_sr_logs_${{ matrix.chip }}
+          path: ${{ env.RUNTIME_PROFILING_OUTPUT_DIR }}
+          retention-days: 60
+
+      - name: Upload Astra Machina SR test status report
+        if: env.GENERATE_STATUS_REPORT == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: astra_machina_sr_test_status_${{ matrix.chip }}
+          path: ${{ env.TEST_STATUS_REPORT_PATH }}
+          retention-days: 60
