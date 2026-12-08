@@ -481,6 +481,17 @@ static bool isLinalgDW(Operation *op) {
 
 namespace {
 
+// Only these operand pairs have Torq HL Conv2D/Depthwise lowering.
+static auto dataTypeCapable() {
+    return [](auto op) -> bool {
+        Type inputType = cast<ShapedType>(op.image().getType()).getElementType();
+        Type weightType = cast<ShapedType>(op.filter().getType()).getElementType();
+        return (inputType.isInteger(8) && weightType.isInteger(8)) ||
+               (inputType.isInteger(8) && weightType.isInteger(16)) ||
+               (inputType.isInteger(16) && weightType.isInteger(8)) ||
+               (inputType.isBF16() && weightType.isBF16());
+    };
+}
 // Dilation is intentionally not checked here: dilations > 1 are folded into
 // the weight tensor by `getDilatedWts` later in the rewrite phase.
 static auto depthwiseStridesCapable() {
@@ -617,6 +628,7 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
 
         TorqStructuredOpMatcher<LinalgConvOp> matcher;
         if (!matcher.addPredicate(notMarkedFuseGroupIf(_markFuseGroups))
+                 .addPredicate(dataTypeCapable())
                  .addPredicate(depthwiseStridesCapable())
                  .addPredicate(tallKernelIsLowerable())
                  .addPredicate(shapeMatchOrPass(_matchFn))

@@ -4444,29 +4444,31 @@ static FailureOr<Value> pickGroupResultInt8(Value value, Operation *stopBefore =
 }
 
 static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore = nullptr) {
-    // Float path mirrors the int path but uses float rescale/clamp markers.
+    // Float fusion ends at a truncation or clamp generic. Shape/layout ops are
+    // traversed speculatively while looking for that terminal. If the chain ends
+    // first, or reaches a generic that merges in runtime data, fall back to the
+    // last generic result so those ops stay outside the fuse group; when there is
+    // no generic, the anchor remains the fallback.
     std::optional<ArrayRef<int64_t>> filterShape = anchorFilterShape(value);
+    Value fallbackResult = value;
     while (true) {
-        auto consumer = getLinearChainConsumer(value);
+        Operation *consumer = getLinearChainConsumer(value);
         if (!consumer) {
-            if (value.use_empty()) {
+            if (value.use_empty())
                 return failure();
-            }
-            // Fan-out terminal: see pickGroupResultInt8.
-            return value;
+            return fallbackResult;
         }
         if (stopBefore && consumer == stopBefore)
             return value;
         if (auto genericOp = dyn_cast<linalg::GenericOp>(consumer)) {
             if (hasNonEpilogueOtherInput(genericOp, value, filterShape))
-                return value;
+                return fallbackResult;
             value = genericOp.getResult(0);
-            for (auto &op : genericOp.getRegion().getOps()) {
-                if (isa<linalg::YieldOp>(op)) {
+            fallbackResult = value;
+            for (Operation &bodyOp : genericOp.getRegion().getOps()) {
+                if (isa<linalg::YieldOp>(bodyOp))
                     continue;
-                }
-                if (isa<arith::TruncFOp>(op) || isa<arith::MaximumFOp>(op) ||
-                    isa<arith::MinimumFOp>(op)) {
+                if (isa<arith::TruncFOp, arith::MaximumFOp, arith::MinimumFOp>(bodyOp)) {
                     // Found float rescale tail (clamp/trunc boundary).
                     return value;
                 }
@@ -4476,10 +4478,9 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
             value = consumer->getResult(0);
         }
         else {
-            return value;
+            return fallbackResult;
         }
     }
-    return value;
 }
 
 static FailureOr<Value> pickGroupResult(Value value, Operation *stopBefore = nullptr) {

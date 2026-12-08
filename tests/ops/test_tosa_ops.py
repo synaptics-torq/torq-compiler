@@ -32,6 +32,8 @@ CONFIG = {
     # Identity op is expected to be a no-op, we need to enforce conversion to TorqHL to see the
     # benefits of the pattern and also to test some special features of the ALU and ACT blocks.
     "identity-*": {"torq_compiler_options": ["--torq-enable-tosa-identity=true"]},
+    # f32 convs are not lowered to the NPU: convert them to bf16
+    "conv1x1-fp32-reshape*": {"torq_compiler_options": ["--torq-convert-dtypes"]},
     # Note: "yolov8_block_mul_rescale" might need
     # "--torq-tile-and-fuse-producers-fuse-mode=max-producers"
 }

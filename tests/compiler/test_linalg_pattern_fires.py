@@ -731,6 +731,50 @@ func.func @main(%lhs: {input_type}, %rhs: {rhs_type}) -> {output_type} {{
 
 
 @pytest.mark.ci
+@pytest.mark.parametrize("op,weights,out_channels", [
+    ("conv_2d_nchw_fchw", "4x2x3x3", 4),
+    ("depthwise_conv_2d_nchw_chw", "2x3x3", 2),
+])
+@pytest.mark.parametrize("image_dtype,filter_dtype,output_dtype,supported", [
+    ("i8", "i8", "i32", True),
+    ("i16", "i8", "i48", True),
+    ("bf16", "bf16", "bf16", True),
+    ("f32", "f32", "f32", False),
+    ("bf16", "f32", "f32", False),
+    ("i8", "i16", "i32", True),
+    ("i16", "i16", "i48", False),
+])
+def test_conv2d_operand_types(
+    torq_compiler, tmp_path, op, weights, out_channels,
+    image_dtype, filter_dtype, output_dtype, supported,
+):
+    """Check the Conv2D datatype guard.
+
+    The TorqHL conversion supports i8*i8, i16*i8, i8*i16, and bf16*bf16
+    input/filter pairs. Unsupported combinations must remain in linalg rather
+    than being lowered to a TorqHL convolution with an invalid datatype layout.
+    This covers the regression fixed by the convolution datatype guard.
+    """
+    output = f"tensor<1x{out_channels}x3x3x{output_dtype}>"
+    module = f"""
+func.func @main(%image: tensor<1x2x5x5x{image_dtype}>, %filter: tensor<{weights}x{filter_dtype}>)
+    -> {output} {{
+  %init = arith.constant dense<{"0.0" if output_dtype in ("f32", "bf16") else "0"}> : {output}
+  %conv = linalg.{op} {{strides = dense<[1, 1]> : vector<2xi64>,
+                         dilations = dense<[1, 1]> : vector<2xi64>}}
+      ins(%image, %filter : tensor<1x2x5x5x{image_dtype}>, tensor<{weights}x{filter_dtype}>)
+      outs(%init : {output}) -> {output}
+  return %conv : {output}
+}}
+"""
+    out = run_optimize_pass_standalone(
+        torq_compiler, tmp_path, module, "torq-linalg-to-torqhl-pre-conversion"
+    )
+    assert (f"linalg.{op}" in out) != supported, out
+    assert ('"torq_hl.' in out and "conv2d" in out) == supported, out
+
+
+@pytest.mark.ci
 @pytest.mark.parametrize("variant", ["sum", "extended", "commuted", "square", "duplicate", "permuted", "nonzero_init", "buffer"])
 def test_generic_reduce_sum_host_routing(torq_compiler, tmp_path, variant):
     module = """

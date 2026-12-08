@@ -576,8 +576,30 @@ LogicalResult convertCluster(
     //------------------------------------------------------------------
     for (Operation *op : cluster.neededOps) {
         auto genericOp = dyn_cast_or_null<linalg::GenericOp>(op);
-        if (!genericOp)
-            continue;
+
+        // A non-generic consumer is the cluster boundary. Reconnect its input
+        // to the converted chain through NCHW->NHWC when the types allow it,
+        // then stop converting. The boundary op and all later generics,
+        // including cluster.outputOp, intentionally keep their NHWC versions.
+        if (!genericOp) {
+            if (op->getNumOperands() == 0)
+                continue;
+            Value oldInput = op->getOperand(0);
+            auto converted = valMap.find(oldInput);
+            if (converted == valMap.end())
+                continue;
+            auto inputType = dyn_cast<RankedTensorType>(oldInput.getType());
+            auto convertedType = dyn_cast<RankedTensorType>(converted->second.getType());
+            if (!inputType || !convertedType || convertedType.getRank() != 4 ||
+                transposeType(convertedType, Permutation::nchw2nhwc()) != inputType)
+                break;
+
+            rewriter.setInsertionPoint(op);
+            Value nhwc =
+                transposeValue(converted->second, Permutation::nchw2nhwc(), op->getLoc(), rewriter);
+            rewriter.modifyOpInPlace(op, [&] { op->setOperand(0, nhwc); });
+            break;
+        }
 
         Value oldResult = genericOp.getResult(0);
 
