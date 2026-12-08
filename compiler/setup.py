@@ -395,12 +395,13 @@ setup(
             "tokenizers==0.22.2",
         ],
         "tflite": [
-            "tosa-converter-for-tflite==2026.2.0",
+            'tosa-converter-for-tflite==2026.2.0; sys_platform != "darwin"',
+            'tosa-converter-for-tflite; sys_platform == "darwin"',
         ],
         # Needed by torq-convert-static tflite (the TFLite flatbuffer schema) and
         # iree-import-tf. Keep the pin in sync with ./requirements.txt.
         "tf": [
-            "tensorflow==2.21.0",
+            "tensorflow==2.22.0",
         ],
         # Optional profiling path (torq.lab.profiling).
         # Kept out of install_requires so the base wheel stays lean; the helpers

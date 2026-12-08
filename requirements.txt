@@ -7,16 +7,16 @@ pytest-json-report==1.5.0
 lit==23.1.5
 
 # Connection to huggingface
-huggingface_hub==1.33.0
-transformers==5.17.0
+huggingface_hub==2.6.0
+transformers==5.27.0
 
 # Used for apps
 streamlit==1.57.0
 
-tensorflow==2.21.0
+tensorflow==2.22.0
 
 # for conversion from tflite to TOSA 1.0 compliant MLIR
-tosa-converter-for-tflite==2026.2.0
+tosa-converter-for-tflite==2026.2.0; sys_platform != "darwin"
 
 # we depend on this specific version of keras at the moment
 keras==3.14.1
@@ -29,23 +29,25 @@ onnxscript==0.6.1
 onnx_graphsurgeon==0.6.1
 # for torq.lab.quantization.onnx.weights sensitivity analysis (--tokenizer)
 # (also a transformers dependency: transformers 5.17 requires >=0.23.1,<0.24)
-tokenizers==0.23.2
+tokenizers==0.23.3
 
 # torch (used for bf16 reference execution in testing)
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.11.0+cpu
+torch==2.14.1+cpu; sys_platform != "darwin"
+torch==2.14.1; sys_platform == "darwin"
 
 # torchvision (for torch model zoo tests)
-torchvision==0.26.0
+torchvision==0.29.1
 
 # torq-turbine dependencies (installed from PyPI; torq-compiler/runtime
 # are provided by the release tarball via iree.pth, not from PyPI).
 decorator==5.2.1
 Jinja2==3.1.4
-typing_extensions==4.12.2
+typing_extensions==4.16.0
 
 # Used by torq-image-to-tensor (the image extra of the compiler wheel)
-opencv-python-headless==4.12.0.88
+# OpenCV 4.x caps NumPy below 2.3; use 5.0 on macOS with NumPy 2.5.
+opencv-python-headless==5.0.0.93
 
 # for diff-tensors.py
 matplotlib==3.10.5
@@ -74,7 +76,7 @@ sphinx-autobuild==2025.8.25
 pip>=21.3
 setuptools>=62.4.0
 nanobind==2.0
-numpy>=2.0.0b1
+numpy==2.5.4
 ml_dtypes>=0.4.0
 requests>=2.28.0
 wheel>=0.36.2

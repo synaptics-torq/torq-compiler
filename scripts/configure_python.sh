@@ -21,8 +21,33 @@ if [[ -z "$2" ]] ; then
     exit 1
 fi
 
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [[ -z "${TOSA_CONVERTER_FILE:-}" ]]; then
+        echo "Set TOSA_CONVERTER_FILE to the local TOSA converter package file on macOS." >&2
+        exit 1
+    fi
+    if [[ ! -f "$TOSA_CONVERTER_FILE" ]]; then
+        echo "TOSA converter package file not found: $TOSA_CONVERTER_FILE" >&2
+        exit 1
+    fi
+    TOSA_CONVERTER_FILE="$(realpath "$TOSA_CONVERTER_FILE")"
+fi
+
 if [[ -z "$3" ]] ; then
-    PYTHON_CMD=python3
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if ! command -v brew >/dev/null 2>&1; then
+            echo "Homebrew is required to select Python 3.14 on macOS." >&2
+            exit 1
+        fi
+
+        PYTHON_CMD="$(brew --prefix python@3.14)/bin/python3.14"
+        if [[ ! -x "$PYTHON_CMD" ]]; then
+            echo "Python 3.14 was not found. Install it with: brew install python@3.14" >&2
+            exit 1
+        fi
+    else
+        PYTHON_CMD=python3
+    fi
 else
     PYTHON_CMD=$3
     echo "using ${PYTHON_CMD}"
@@ -38,6 +63,12 @@ fi
 VENV_DIR=$(readlink -f $1)
 BUILD_DIR=$(readlink -f $2)
 
+if [[ "$(uname -s)" == "Darwin" && -z "$3" ]] &&
+    ! "$VENV_DIR/bin/python" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 14))'; then
+    echo "The existing virtual environment does not use Python 3.14. Recreate it to use the macOS default." >&2
+    exit 1
+fi
+
 
 # activate the virtual env
 source $VENV_DIR/bin/activate
@@ -50,6 +81,9 @@ pip install -r requirements.txt || {
     echo "Dependency resolution failed. Check requirements.txt for version conflicts."
     exit 1
 }
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    pip install "$TOSA_CONVERTER_FILE"
+fi
 pip install third_party/iree/integrations/tensorflow/python_projects/iree_tf
 pip install third_party/iree/integrations/tensorflow/python_projects/iree_tflite
 
