@@ -121,6 +121,8 @@ For loops with at least three iterations, the probe pipeline retains a represent
 
 The size search starts from the full parallel domain. It first shrinks dimensions to their minimum valid sizes until the probe accepts a tile, then grows shrunk dimensions back using a binary search for the largest fitting sizes. For `max-producers`, producer discovery happens before this search. If the consumer and optional producers do not fit together, the pass retries while retaining only producers required by pattern fuse groups.
 
+The tiling at the chosen size can still leave out some of the discovered producers, for example one that an enclosing tile loop would recompute. The tile was sized for them anyway, so `max-producers` then searches again without them (and without the producers that only they feed). It keeps the new tile only if its loop reads no more bytes than the previous one and still fuses every producer the previous one fused. A larger tile can otherwise leave more producers out, and each one left out writes its whole result to XRAM. `--torq-disable-tnf-refit-unfused-producers` keeps the first tile.
+
 | Producer mode | Effect |
 | --- | --- |
 | `max-producers` (default) | Discover eligible producers at a small tile, then find a size that accommodates them. If necessary, retry with only pattern producers. |

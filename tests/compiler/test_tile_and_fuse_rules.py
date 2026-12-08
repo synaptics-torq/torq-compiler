@@ -107,6 +107,48 @@ def test_shared_transpose_with_padding_side_user_is_tiled(torq_compiler, tmp_pat
     )
 
 
+# VGG16 block 3 in small: a 2x2 max pool, then two 3x3 convs to 256 channels.
+POOL_CONV_CHAIN = """
+module {
+  func.func @main(%x: tensor<1x112x112x128xi8>) -> tensor<1x56x56x256xi8> {
+    %zp = "tosa.const"() <{values = dense<0> : tensor<1xi8>}> : () -> tensor<1xi8>
+    %m = "tosa.const"() <{values = dense<1073741824> : tensor<1xi32>}> : () -> tensor<1xi32>
+    %s = "tosa.const"() <{values = dense<38> : tensor<1xi8>}> : () -> tensor<1xi8>
+    %z32 = "tosa.const"() <{values = dense<0> : tensor<1xi32>}> : () -> tensor<1xi32>
+    %b = "tosa.const"() <{values = dense<7> : tensor<256xi32>}> : () -> tensor<256xi32>
+    %p = tosa.max_pool2d %x kernel([2, 2]) stride([2, 2]) pad([0, 0, 0, 0]) : (tensor<1x112x112x128xi8>) -> tensor<1x56x56x128xi8>
+    %w0 = "tosa.const"() <{values = dense<2> : tensor<256x3x3x128xi8>}> : () -> tensor<256x3x3x128xi8>
+    %c0 = tosa.conv2d %p, %w0, %b, %zp, %zp pad([1, 1, 1, 1]) stride([1, 1]) dilation([1, 1]) acc_type(i32) : (tensor<1x56x56x128xi8>, tensor<256x3x3x128xi8>, tensor<256xi32>, tensor<1xi8>, tensor<1xi8>) -> tensor<1x56x56x256xi32>
+    %r0 = tosa.rescale %c0, %m, %s, %z32, %zp scale32(true) rounding_mode<DOUBLE_ROUND> per_channel(false) input_unsigned(false) output_unsigned(false) : (tensor<1x56x56x256xi32>, tensor<1xi32>, tensor<1xi8>, tensor<1xi32>, tensor<1xi8>) -> tensor<1x56x56x256xi8>
+    %w1 = "tosa.const"() <{values = dense<3> : tensor<256x3x3x256xi8>}> : () -> tensor<256x3x3x256xi8>
+    %c1 = tosa.conv2d %r0, %w1, %b, %zp, %zp pad([1, 1, 1, 1]) stride([1, 1]) dilation([1, 1]) acc_type(i32) : (tensor<1x56x56x256xi8>, tensor<256x3x3x256xi8>, tensor<256xi32>, tensor<1xi8>, tensor<1xi8>) -> tensor<1x56x56x256xi32>
+    %r1 = tosa.rescale %c1, %m, %s, %z32, %zp scale32(true) rounding_mode<DOUBLE_ROUND> per_channel(false) input_unsigned(false) output_unsigned(false) : (tensor<1x56x56x256xi32>, tensor<1xi32>, tensor<1xi8>, tensor<1xi32>, tensor<1xi8>) -> tensor<1x56x56x256xi8>
+    return %r1 : tensor<1x56x56x256xi8>
+  }
+}
+"""
+
+
+@pytest.mark.ci
+def test_tile_is_not_sized_for_producers_left_unfused(torq_compiler, tmp_path):
+    """max-producers sizes the tile for every producer its smallest-tile probe fused, but here
+    the tiling then leaves one of them out (it would be recomputed in an enclosing tile loop).
+    Fitted again without it, the tiles get larger (8 rows instead of 4 when this was written)."""
+
+    def loop_trips(flags):
+        dump = dispatch_dump_after(
+            torq_compiler, tmp_path, POOL_CONV_CHAIN, "torq-tile-and-fuse", flags=flags
+        )
+        return sum(-(-upper // step) for upper, step in _heavy_conv_loop_steps(dump))
+
+    refitted = loop_trips(COMMON_FLAGS)
+    sized_for_all = loop_trips([*COMMON_FLAGS, "--torq-disable-tnf-refit-unfused-producers"])
+    assert refitted < sized_for_all, (
+        f"the tiles did not grow without the unfused producer: {refitted} loop iterations, "
+        f"{sized_for_all} when sized for it"
+    )
+
+
 # Two batch matmuls of the same shape. CSE gives them one zero init.
 SHARED_INIT_MATMULS = """
 module {

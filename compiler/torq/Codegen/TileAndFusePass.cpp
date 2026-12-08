@@ -246,6 +246,13 @@ static llvm::cl::opt<bool> clDisableAvoidProducerRecompute(
     llvm::cl::init(false) // Default value
 );
 
+static llvm::cl::opt<bool> clDisableRefitUnfusedProducers(
+    "torq-disable-tnf-refit-unfused-producers",
+    llvm::cl::desc("In max-producers mode, keep the tile fitted for producers that the tiling "
+                   "then does not fuse, instead of fitting it again without them"),
+    llvm::cl::init(false)
+);
+
 const std::string TORQ_TNF_DISTANCE = "torq-tnf-distance";
 
 void setSourcesDistance(Operation *op, std::optional<int64_t> distance) {
@@ -1153,6 +1160,12 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         SetVector<Operation *> &producerOps, TilingInfo &tilingInfo
     );
 
+    std::optional<llvm::SmallPtrSet<Operation *, 8>> findUnfusedProducers(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+        ArrayRef<OpFoldResult> tileSizes, SetVector<Operation *> &producerOps,
+        const SetVector<Operation *> &requiredProducers, const DenseSet<TilingInterface> &toTileOps
+    );
+
     TileFit fitSliceTile(
         TilingInterface tiOp, const SetVector<Operation *> &producerOps,
         const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainConstSizes,
@@ -1166,6 +1179,29 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         ArrayRef<int64_t> iterDomainConstSizes, ArrayRef<OpFoldResult> iterDomainOffsets,
         ArrayRef<OpFoldResult> iterDomainSizes, TileFit tileFit,
         SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+    );
+
+    TileFit finishTileFit(
+        TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+        ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+        const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+        SmallVector<Operation *> &heavyConvs, TileFit tileFit,
+        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+    );
+
+    void refitWithoutUnfusedProducers(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+        ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+        const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> &producerOps,
+        TilingInfo &tilingInfo, SmallVector<Operation *> &heavyConvs, TileFit tileFit,
+        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+    );
+
+    bool isRefitBetter(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+        ArrayRef<int64_t> iterDomainConstSizes, const DenseSet<TilingInterface> &toTileOps,
+        SetVector<Operation *> &producerOps, const SetVector<Operation *> &requiredProducers,
+        TileFit refit, ArrayRef<OpFoldResult> previousSizes, ArrayRef<OpFoldResult> tileSizes
     );
 
     TileFit fitTileToMemory(
@@ -3112,6 +3148,91 @@ void TileAndFusePass::resetTilingInfoAndProducerOps(
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
 }
 
+// The producers in `producerOps` that `root` still reaches without going through one in
+// `dropped`, plus `required`.
+static SetVector<Operation *> producersReachableWithout(
+    Operation *root, const SetVector<Operation *> &producerOps,
+    const llvm::SmallPtrSetImpl<Operation *> &dropped, const SetVector<Operation *> &required
+) {
+    SetVector<Operation *> kept(required.begin(), required.end());
+    // The root reaches its producers through its pattern group too.
+    SmallVector<Operation *> worklist(required.begin(), required.end());
+    worklist.push_back(root);
+    while (!worklist.empty()) {
+        Operation *op = worklist.pop_back_val();
+        for (Value operand : op->getOperands()) {
+            Operation *producer = operand.getDefiningOp();
+            if (producer && producerOps.contains(producer) && !dropped.contains(producer) &&
+                kept.insert(producer))
+                worklist.push_back(producer);
+        }
+    }
+    return kept;
+}
+
+// Bytes the tile loop of `linalgOp` reads with `tileSizes`: each input's slice, once per tile.
+// Only to compare two tile shapes of the same op: thin channel tiles read the whole input again
+// for each channel tile, one-row tiles load the weights again for each row.
+static std::optional<int64_t> estimateTileLoopReadBytes(
+    linalg::LinalgOp linalgOp, ArrayRef<int64_t> iterDomainSizes, ArrayRef<OpFoldResult> tileSizes
+) {
+    if (linalgOp.getNumLoops() != tileSizes.size())
+        return std::nullopt;
+    SmallVector<int64_t> lastIndex;
+    int64_t tiles = 1;
+    for (auto [whole, size] : llvm::zip_equal(iterDomainSizes, tileSizes)) {
+        std::optional<int64_t> tile = getConstantIntValue(size);
+        int64_t extent = tile && *tile > 0 ? std::min(*tile, whole) : whole;
+        if (extent <= 0)
+            return std::nullopt;
+        lastIndex.push_back(extent - 1);
+        tiles *= llvm::divideCeil(whole, extent);
+    }
+    int64_t bits = 0;
+    for (OpOperand *input : linalgOp.getDpsInputOperands()) {
+        auto type = dyn_cast<ShapedType>(input->get().getType());
+        if (!type)
+            continue;
+        // The slice extent of each operand dimension: its index expression at the last index
+        // of the tile, plus one (the expressions grow with the loop indices: h * stride + kh).
+        int64_t elements = 1;
+        for (int64_t last : linalgOp.getMatchingIndexingMap(input).compose(lastIndex))
+            elements *= last + 1;
+        bits += elements * type.getElementTypeBitWidth();
+    }
+    return tiles * llvm::divideCeil(bits, 8);
+}
+
+// Tile `tiOp` to `tileSizes` in max-producers mode, return the producers of `producerOps` the
+// tiling does not fuse, and throw the loop nest away. Pattern fuse group members follow their
+// group's output, so they are not returned; neither are `requiredProducers`.
+std::optional<llvm::SmallPtrSet<Operation *, 8>> TileAndFusePass::findUnfusedProducers(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+    ArrayRef<OpFoldResult> tileSizes, SetVector<Operation *> &producerOps,
+    const SetVector<Operation *> &requiredProducers, const DenseSet<TilingInterface> &toTileOps
+) {
+    FailureOr<scf::SCFTileAndFuseResult> tiled = tileAndFuseToSize(
+        rewriter, tiOp, iterDomainSizes, SmallVector<OpFoldResult>(tileSizes),
+        TileAndFuseProducersFuseMode::MaxProducers, &producerOps, toTileOps
+    );
+    if (failed(tiled) || tiled->loops.empty() || !tiled->loops.front()->use_empty())
+        return std::nullopt;
+    llvm::SmallPtrSet<Operation *, 8> unfused;
+    for (Operation *producer : producerOps) {
+        if (requiredProducers.contains(producer) ||
+            (isMarkedFuseGroup(producer) && !isFuseGroupOutput(producer)))
+            continue;
+        if (!tiled->fusedProducers.contains(producer))
+            unfused.insert(producer);
+    }
+    LLVM_DEBUG(
+        llvm::dbgs() << "  tiling fuses " << tiled->fusedProducers.size() << " of "
+                     << producerOps.size() << " producers\n"
+    );
+    rewriter.eraseOp(tiled->loops.front());
+    return unfused;
+}
+
 // Find a tile size that fits `tiOp` and `producerOps` in memory. Sets
 // `heavyConvs` to the convs modeled with dual slicing, or clears it for
 // single-slice execution.
@@ -3225,6 +3346,142 @@ TileFit TileAndFusePass::probeSingleSliceTile(
     return tileFit;
 }
 
+// The last steps of a fit, after fitSliceTile: the matmul tile budget and the single- versus
+// dual-slice choice. Returns the fit; `tileOffsets` and `tileSizes` hold its tile.
+TileFit TileAndFusePass::finishTileFit(
+    TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+    ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+    const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+    SmallVector<Operation *> &heavyConvs, TileFit tileFit, SmallVector<OpFoldResult> &tileOffsets,
+    SmallVector<OpFoldResult> &tileSizes
+) {
+    // The smaller budget pays only when the matmul streams its weight once. If the tile
+    // also splits the rows (the domains the weight does not index), every row tile loads
+    // the whole weight again: fit against the whole LRAM instead.
+    auto linalgRoot = dyn_cast<linalg::LinalgOp>(tiOp.getOperation());
+    if (getsMatmulTileBudget(tiOp) && tileFit == TileFit::FitsShrunk &&
+        countMatmulWeightLoads(linalgRoot, iterDomainConstSizes, tileSizes) > 1) {
+        tileBudgetPercent_ = -1;
+        tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
+        tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
+        tileFit = fitSliceTile(
+            tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+        );
+    }
+
+    // Dual-sliced heavy convs keep a weight copy per slice; keep them on one
+    // slice instead when that needs fewer tiles.
+    return probeSingleSliceTile(
+        tiOp, heavyConvs, producerOps, tilingInfo, iterDomainConstSizes, iterDomainOffsets,
+        iterDomainSizes, tileFit, tileOffsets, tileSizes
+    );
+}
+
+// True if `tileSizes`, fitted again with fewer producers, is better than `previousSizes`, which
+// still fits with them:
+// - its loop reads no more bytes: the search shrinks dimensions in an order that depends on the
+//   producers, so it can settle on another shape, e.g. a few channels per tile that read the
+//   whole input again for each channel tile;
+// - it still fuses every producer in `producerOps`: a larger tile can make the tiling refuse
+//   more of them, and each one refused writes its whole result to XRAM.
+bool TileAndFusePass::isRefitBetter(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+    ArrayRef<int64_t> iterDomainConstSizes, const DenseSet<TilingInterface> &toTileOps,
+    SetVector<Operation *> &producerOps, const SetVector<Operation *> &requiredProducers,
+    TileFit refit, ArrayRef<OpFoldResult> previousSizes, ArrayRef<OpFoldResult> tileSizes
+) {
+    auto linalgRoot = dyn_cast<linalg::LinalgOp>(tiOp.getOperation());
+    if (refit != TileFit::FitsShrunk || !linalgRoot)
+        return false;
+    std::optional<int64_t> before =
+        estimateTileLoopReadBytes(linalgRoot, iterDomainConstSizes, previousSizes);
+    std::optional<int64_t> after =
+        estimateTileLoopReadBytes(linalgRoot, iterDomainConstSizes, tileSizes);
+    LLVM_DEBUG(
+        llvm::dbgs() << "  tile loop reads " << (before ? *before : -1) << " bytes before, "
+                     << (after ? *after : -1) << " after\n"
+    );
+    if (!before || !after || *after > *before)
+        return false;
+    std::optional<llvm::SmallPtrSet<Operation *, 8>> lost = findUnfusedProducers(
+        rewriter, tiOp, iterDomainSizes, tileSizes, producerOps, requiredProducers, toTileOps
+    );
+    return lost && lost->empty();
+}
+
+// MaxProducers fitted the tile for every producer the smallest-tile probe fused, but the tiling
+// at that size can refuse some of them, for example a producer that a channel tile loop would
+// recompute (see wouldRecomputeProducer). Those producers only made the tile smaller: drop them
+// (and the producers only they feed) and fit again. Keep the new fit if isRefitBetter, else
+// restore the previous one, including its single-slice choice.
+void TileAndFusePass::refitWithoutUnfusedProducers(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+    ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+    const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> &producerOps,
+    TilingInfo &tilingInfo, SmallVector<Operation *> &heavyConvs, TileFit tileFit,
+    SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+) {
+    if (tileFit != TileFit::FitsShrunk)
+        return;
+    SetVector<Operation *> requiredProducers;
+    updatePatternProducers(tiOp, requiredProducers);
+    std::optional<llvm::SmallPtrSet<Operation *, 8>> unfused = findUnfusedProducers(
+        rewriter, tiOp, iterDomainSizes, tileSizes, producerOps, requiredProducers, toTileOps
+    );
+    if (!unfused || unfused->empty())
+        return;
+
+    SetVector<Operation *> savedProducerOps = producerOps;
+    TilingInfo savedTilingInfo = tilingInfo;
+    SmallVector<Operation *> savedHeavyConvs = heavyConvs;
+    SmallVector<OpFoldResult> savedOffsets = tileOffsets, savedSizes = tileSizes;
+    int savedBudgetPercent = tileBudgetPercent_;
+    SmallVector<Operation *> savedSingleSliceConvs =
+        llvm::filter_to_vector(heavyConvs, [](Operation *conv) {
+            return conv->hasAttr(kSingleSliceAttr);
+        });
+
+    LLVM_DEBUG(
+        llvm::dbgs() << "  fitting again without " << unfused->size()
+                     << " producers the tiling does not fuse\n"
+    );
+    for (Operation *conv : heavyConvs)
+        conv->removeAttr(kSingleSliceAttr);
+    producerOps =
+        producersReachableWithout(tiOp.getOperation(), producerOps, *unfused, requiredProducers);
+    tilingInfo = getTilingInfo(tiOp, this->sliceCount);
+    applyMatmulTilingHeuristics(tilingInfo, tiOp, iterDomainConstSizes, producerOps);
+    applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
+    tileBudgetPercent_ =
+        getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
+    tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
+    tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
+    TileFit refit = fitSliceTile(
+        tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+    );
+    refit = finishTileFit(
+        tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, producerOps, tilingInfo,
+        heavyConvs, refit, tileOffsets, tileSizes
+    );
+    if (isRefitBetter(
+            rewriter, tiOp, iterDomainSizes, iterDomainConstSizes, toTileOps, producerOps,
+            requiredProducers, refit, savedSizes, tileSizes
+        ))
+        return;
+
+    LLVM_DEBUG(llvm::dbgs() << "  keeping the previous tile\n");
+    for (Operation *conv : heavyConvs)
+        conv->removeAttr(kSingleSliceAttr);
+    for (Operation *conv : savedSingleSliceConvs)
+        conv->setAttr(kSingleSliceAttr, UnitAttr::get(conv->getContext()));
+    producerOps = std::move(savedProducerOps);
+    tilingInfo = std::move(savedTilingInfo);
+    heavyConvs = std::move(savedHeavyConvs);
+    tileOffsets = std::move(savedOffsets);
+    tileSizes = std::move(savedSizes);
+    tileBudgetPercent_ = savedBudgetPercent;
+}
+
 void TileAndFusePass::tileAndFuse(
     TilingInterface tiOp, const DenseSet<TilingInterface> &toTileOps
 ) {
@@ -3336,7 +3593,6 @@ void TileAndFusePass::tileAndFuse(
     // LRAM fits against a smaller budget: the rest of LRAM stays free, so the next weights
     // load while this tile computes. A matmul loop has its own budget: it has no sliding
     // window, so a smaller tile costs it no halo.
-    auto linalgRoot = dyn_cast<linalg::LinalgOp>(tiOp.getOperation());
     bool matmulLoop = getsMatmulTileBudget(tiOp);
     tileBudgetPercent_ = matmulLoop ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
     llvm::scope_exit resetTileBudget([&] { tileBudgetPercent_ = defaultBudgetPercent_; });
@@ -3371,25 +3627,15 @@ void TileAndFusePass::tileAndFuse(
         );
     }
 
-    // The smaller budget pays only when the matmul streams its weight once. If the tile
-    // also splits the rows (the domains the weight does not index), every row tile loads
-    // the whole weight again: fit against the whole LRAM instead.
-    if (matmulLoop && tileFit == TileFit::FitsShrunk &&
-        countMatmulWeightLoads(linalgRoot, *iterDomainConstSizes, tileSizes) > 1) {
-        tileBudgetPercent_ = -1;
-        tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
-        tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
-        tileFit = fitSliceTile(
-            tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
-        );
-    }
-
-    // Dual-sliced heavy convs keep a weight copy per slice; keep them on one
-    // slice instead when that needs fewer tiles.
-    tileFit = probeSingleSliceTile(
-        tiOp, heavyConvs, producerOps, tilingInfo, *iterDomainConstSizes, iterDomainOffsets,
-        iterDomainSizes, tileFit, tileOffsets, tileSizes
+    tileFit = finishTileFit(
+        tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, producerOps, tilingInfo,
+        heavyConvs, tileFit, tileOffsets, tileSizes
     );
+    if (!clDisableRefitUnfusedProducers && fuseMode == TileAndFuseProducersFuseMode::MaxProducers)
+        refitWithoutUnfusedProducers(
+            rewriter, tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, toTileOps,
+            producerOps, tilingInfo, heavyConvs, tileFit, tileOffsets, tileSizes
+        );
 
     // The decision holds only for convs that end up in this tile loop: tiOp, its
     // pattern group, and the producers the tiling fuses. A candidate producer left
