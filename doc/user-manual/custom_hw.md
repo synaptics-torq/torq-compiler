@@ -77,10 +77,12 @@ $ torq-compile ... --torq-hw=<hw_id>:<lram_size_kb>:<slice_count>:<css_features>
 - `<slice_count>`: number of SLICE blocks.
 - `<css_features>`: CSS core features, `coral_v1` or `coral_v2`.
 - `<nss_features>`: NSS features, `nss_v1` or `nss_v2`.
-- `<dma_throughput>` (default 8): DMA theoretical throughput in bytes per cycle, used by the
-  compiler's cost estimates.
-- `<dma_factor>` (default 1.0): fraction of the theoretical DMA throughput reached in practice.
-  SL2610 uses 0.65, measured with 6.4 GB/s of DDR bandwidth. SR200 has 3.2 GB/s and uses 0.33.
+- `<dma_throughput>` (default 8): DMA theoretical (peak) throughput in bytes per cycle, used by
+  the compiler's cost estimates. Both built-in SoCs use 8.
+- `<dma_factor>` (default 1.0): fraction of the theoretical DMA throughput reached in practice;
+  the cost estimates use throughput x factor. SL2610 uses 0.65, measured on the board: 6.4 GB/s
+  peak at 800 MHz, about 4.2 GB/s effective. SR200 uses 0.5, fitted to its board inference
+  times: 3.2 GB/s effective at 800 MHz.
 - `<host_triple>`, `<host_cpu>`, `<host_cpu_features>` (defaults `native`, `host`, `host`): the
   LLVM target of the host CPU that runs the operations the NPU does not support. `native` compiles
   them for the machine running `torq-compile`. The built-in SoCs set their own host: SL2610 an
@@ -100,7 +102,7 @@ $ torq-compile ... --torq-hw=0x0:512:1:coral_v1:nss_v1
 **SR200 NPU with 512 KB of LRAM**
 
 ```{code} shell
-$ torq-compile ... --torq-hw=0x1:512:1:coral_v2:nss_v2:8:0.33:thumbv8.1m.main-none-eabihf:cortex-m85:+mve,+mve.fp,+fp-armv8d16,+fullfp16,+dsp
+$ torq-compile ... --torq-hw=0x1:512:1:coral_v2:nss_v2:8:0.5:thumbv8.1m.main-none-eabihf:cortex-m85:+mve,+mve.fp,+fp-armv8d16,+fullfp16,+dsp
 ```
 
 ## Host CPU Override
