@@ -63,6 +63,8 @@ void populateEliminateTransposePatterns(MLIRContext *ctx, RewritePatternSet &pat
 
 void populateOptimizeMatmuOpPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Rewrite the batch_matmul ops whose lhs or rhs map has no batch dim (IREE 3.14 folds broadcasts
+// into the indexing maps) to forms that the Torq matmul patterns lower.
 void populateCollapseBroadcastWeightBatchMatmulPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns
 );

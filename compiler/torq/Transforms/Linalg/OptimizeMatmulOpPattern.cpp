@@ -1924,10 +1924,71 @@ class CollapseBroadcastWeightBatchMatmulPattern : public OpRewritePattern<linalg
     }
 };
 
+// Rewrite a batch_matmul whose lhs map has no batch dim,
+//   batch_matmul indexing_maps = [(b, m, n, k) -> (m, k), (b, k, n), (b, m, n)]
+// into a broadcast generic [M, K] -> [B, M, K] and a batch_matmul with the default maps, the form
+// before IREE 3.14. BatchMatmulOpPattern then replaces both by a generic that broadcasts the lhs in
+// its indexing maps, which the reduction tiling and the Torq matmul patterns handle.
+class UnfoldBroadcastLhsBatchMatmulPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
+  public:
+    using OpRewritePattern::OpRewritePattern;
+
+    LogicalResult
+    matchAndRewrite(linalg::BatchMatmulOp srcOp, PatternRewriter &rewriter) const override {
+        if (!srcOp.hasPureTensorSemantics())
+            return failure();
+
+        MLIRContext *ctx = srcOp.getContext();
+        AffineExpr b, m, n, k;
+        bindDims(ctx, b, m, n, k);
+        SmallVector<AffineMap> expectedMaps = {
+            AffineMap::get(4, 0, {m, k}, ctx), AffineMap::get(4, 0, {b, k, n}, ctx),
+            AffineMap::get(4, 0, {b, m, n}, ctx)
+        };
+        if (srcOp.getIndexingMapsArray() != expectedMaps)
+            return failure();
+
+        Value lhs = srcOp.getDpsInputOperand(0)->get();
+        Value rhs = srcOp.getDpsInputOperand(1)->get();
+        Value init = srcOp.getDpsInitOperand(0)->get();
+        auto lhsType = cast<RankedTensorType>(lhs.getType());
+        auto outType = cast<RankedTensorType>(init.getType());
+        if (!lhsType.hasStaticShape() || !outType.hasStaticShape())
+            return failure();
+
+        Location loc = srcOp.getLoc();
+        auto broadcastType = RankedTensorType::get(
+            {outType.getDimSize(0), lhsType.getDimSize(0), lhsType.getDimSize(1)},
+            lhsType.getElementType()
+        );
+        Value empty = tensor::EmptyOp::create(
+            rewriter, loc, broadcastType.getShape(), broadcastType.getElementType()
+        );
+        AffineExpr d0, d1, d2;
+        bindDims(ctx, d0, d1, d2);
+        Value broadcast =
+            linalg::GenericOp::create(
+                rewriter, loc, TypeRange{broadcastType}, ValueRange{lhs}, ValueRange{empty},
+                ArrayRef<AffineMap>{
+                    AffineMap::get(3, 0, {d1, d2}, ctx), AffineMap::getMultiDimIdentityMap(3, ctx)
+                },
+                SmallVector<utils::IteratorType>(3, utils::IteratorType::parallel),
+                [](OpBuilder &builder, Location loc, ValueRange args) {
+                    linalg::YieldOp::create(builder, loc, args[0]);
+                }
+            ).getResult(0);
+        rewriter.replaceOpWithNewOp<linalg::BatchMatmulOp>(
+            srcOp, TypeRange{outType}, ValueRange{broadcast, rhs}, ValueRange{init}
+        );
+        return success();
+    }
+};
+
 void populateCollapseBroadcastWeightBatchMatmulPatterns(
     MLIRContext *context, RewritePatternSet &patterns
 ) {
     patterns.add<CollapseBroadcastWeightBatchMatmulPattern>(context);
+    patterns.add<UnfoldBroadcastLhsBatchMatmulPattern>(context);
 }
 
 void populateOptimizeMatmuOpPatterns(MLIRContext *context, RewritePatternSet &patterns) {

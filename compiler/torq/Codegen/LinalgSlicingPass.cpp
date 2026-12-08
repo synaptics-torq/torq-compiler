@@ -677,7 +677,12 @@ getElementwiseSlicingDim(Operation *op, int64_t sliceCount, StringRef *reason) {
                                          return WalkResult::advance();
                                      })
                                      .wasInterrupted();
-        if (hasNarrowingTrunc && !isMarkedFuseGroup(genericOp))
+        // A bf16 op that computes in f32 inside its body (since IREE 3.14, torch-mlir computes a
+        // bf16 GELU in f32 and truncates the result) is not a rescale: slice it like its bf16 form.
+        auto isBF16 = [](Value value) { return getElementTypeOrSelf(value.getType()).isBF16(); };
+        bool isBF16ComputedInF32 = llvm::all_of(genericOp.getDpsInputs(), isBF16) &&
+                                   llvm::all_of(genericOp.getDpsInits(), isBF16);
+        if (hasNarrowingTrunc && !isBF16ComputedInF32 && !isMarkedFuseGroup(genericOp))
             return skip("standalone op with trunci/truncf not in any fuse group, skipping slicing");
 
         // A conv TileAndFuse keeps on one slice must not have its single-use i32
