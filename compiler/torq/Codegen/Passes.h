@@ -63,6 +63,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createConvPoolKernelLayoutPa
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createCheckCssStackSizePass();
 
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createSortInPlacePass();
+
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createFoldBindingCastsIntoGenericPass();
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createNarrowFloatSelectPass();

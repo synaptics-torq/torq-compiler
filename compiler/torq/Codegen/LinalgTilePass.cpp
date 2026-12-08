@@ -460,7 +460,7 @@ class CheckSortOpMemory : public OpRewritePattern<mlir::iree_compiler::IREE::Lin
         }
 
         int totalSize = 0;
-        for (auto result : sortOp.getResults()) {
+        for (auto [input, result] : llvm::zip_equal(sortOp.getDpsInputs(), sortOp.getResults())) {
             auto rankedType = dyn_cast<RankedTensorType>(result.getType());
             if (!rankedType || !rankedType.hasStaticShape()) {
                 LLVM_DEBUG({
@@ -472,8 +472,13 @@ class CheckSortOpMemory : public OpRewritePattern<mlir::iree_compiler::IREE::Lin
                 });
                 return success();
             }
-            totalSize +=
-                rankedType.getNumElements() * div_ceil(rankedType.getElementTypeBitWidth(), 8);
+            // One buffer for each operand: the CSS program sorts the stack copy of the input in
+            // place (SortInPlacePass), so the output does not need a buffer of its own. When the
+            // input has other users, the CSS program may read its copy after the sort: count a
+            // second buffer, as SortInPlacePass then keeps the output buffer.
+            int buffers = input.hasOneUse() ? 1 : 2;
+            totalSize += buffers * rankedType.getNumElements() *
+                         div_ceil(rankedType.getElementTypeBitWidth(), 8);
         }
 
         LLVM_DEBUG({

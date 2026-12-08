@@ -186,6 +186,28 @@ def CheckCssStackSize
   ];
 }
 
+def SortInPlace
+    : InterfacePass<"torq-sort-in-place", "mlir::FunctionOpInterface"> {
+
+  let summary = "Make a bufferized sort write its result over its input buffer";
+
+  let description = [{
+    A bufferized iree_linalg_ext.sort reads its ins buffers and writes its outs
+    buffers. For each operand whose input buffer and output buffer are
+    memref.alloca values of the same type, where nothing uses the input buffer
+    after the sort and nothing uses the output buffer before the sort, the pass
+    replaces the output buffer with the input buffer. The sort then sorts the
+    input buffer in place, and a CSS program needs one stack buffer for each
+    operand instead of two.
+  }];
+
+  let constructor = "mlir::syna::torq::createSortInPlacePass()";
+
+  let dependentDialects = [
+    "mlir::memref::MemRefDialect"
+  ];
+}
+
 def FoldBindingCastsIntoGeneric
     : InterfacePass<"torq-fold-binding-casts-into-generic", "mlir::FunctionOpInterface"> {
 

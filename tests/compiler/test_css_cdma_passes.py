@@ -1541,3 +1541,112 @@ module {
     assert len(inplace_invs) == 1, f"Expected 1 full-tile CSS invocation, got:\n{inplace_invs}"
     # Only 2 buffer args (in-place 10x55x55xi32 + bias), not 3.
     assert inplace_invs[0].count("#torq_hl.buffer<") == 2, inplace_invs[0]
+
+
+_SORT_IN_PLACE_IR = """
+func.func @main(%arg_in: memref<8xi32>, %arg_out: memref<8xi32>) {{
+  %in = memref.alloca() : memref<8xi32>
+  %out = memref.alloca() : memref<8xi32>
+  memref.copy %arg_in, %in : memref<8xi32> to memref<8xi32>
+  iree_linalg_ext.sort dimension(0) ins(%in : memref<8xi32>) outs(%out : memref<8xi32>) {{
+  ^bb0(%a: i32, %b: i32):
+    %lt = arith.cmpi slt, %a, %b : i32
+    iree_linalg_ext.yield %lt : i1
+  }}
+  memref.copy %out, %arg_out : memref<8xi32> to memref<8xi32>
+  {after_sort}
+  return
+}}
+"""
+
+
+@pytest.mark.ci
+def test_sort_in_place_reuses_input_buffer(torq_compiler, tmp_path):
+    """A sort whose input stack buffer is dead after it must write its result over that buffer."""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "sort-in-place",
+        _SORT_IN_PLACE_IR.format(after_sort=""),
+        "builtin.module(func.func(torq-sort-in-place))",
+    )
+    assert proc.stdout.count("memref.alloca") == 1, proc.stdout
+    assert re.search(r"ins\((%\w+) : memref<8xi32>\) outs\(\1 : memref<8xi32>\)", proc.stdout), proc.stdout
+
+
+@pytest.mark.ci
+def test_sort_in_place_keeps_input_read_after_sort(torq_compiler, tmp_path):
+    """A sort must keep its output buffer when the input buffer is read after the sort."""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "sort-in-place-input-read",
+        _SORT_IN_PLACE_IR.format(after_sort="memref.copy %in, %arg_in : memref<8xi32> to memref<8xi32>"),
+        "builtin.module(func.func(torq-sort-in-place))",
+    )
+    assert proc.stdout.count("memref.alloca") == 2, proc.stdout
+    assert re.search(r"ins\((%\w+) : memref<8xi32>\) outs\((?!\1\b)%\w+ : memref<8xi32>\)", proc.stdout), proc.stdout
+
+
+# A two-operand sort (values and indices), like a topk: the pass handles each operand separately.
+_SORT_IN_PLACE_TWO_OPERANDS_IR = """
+func.func @main(%arg_v: memref<8xi32>, %arg_i: memref<8xi32>, %res_v: memref<8xi32>,
+                %res_i: memref<8xi32>) {{
+  %in_v = memref.alloca() : memref<8xi32>
+  %in_i = memref.alloca() : memref<8xi32>
+  %out_v = memref.alloca() : memref<8xi32>
+  %out_i = memref.alloca() : memref<8xi32>
+  memref.copy %arg_v, %in_v : memref<8xi32> to memref<8xi32>
+  memref.copy %arg_i, %in_i : memref<8xi32> to memref<8xi32>
+  iree_linalg_ext.sort dimension(0) ins(%in_v, %in_i : memref<8xi32>, memref<8xi32>)
+      outs(%out_v, %out_i : memref<8xi32>, memref<8xi32>) {{
+  ^bb0(%a: i32, %b: i32, %ia: i32, %ib: i32):
+    %lt = arith.cmpi slt, %a, %b : i32
+    iree_linalg_ext.yield %lt : i1
+  }}
+  memref.copy %out_v, %res_v : memref<8xi32> to memref<8xi32>
+  memref.copy %out_i, %res_i : memref<8xi32> to memref<8xi32>
+  {after_sort}
+  return
+}}
+"""
+
+_SORT_OPERANDS = re.compile(
+    r"ins\((%\w+), (%\w+) : memref<8xi32>, memref<8xi32>\)\s+outs\((%\w+), (%\w+) :"
+)
+
+
+@pytest.mark.ci
+def test_sort_in_place_two_operands(torq_compiler, tmp_path):
+    """Both operands of a two-operand sort must write their results over their input buffers."""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "sort-in-place-two-operands",
+        _SORT_IN_PLACE_TWO_OPERANDS_IR.format(after_sort=""),
+        "builtin.module(func.func(torq-sort-in-place))",
+    )
+    assert proc.stdout.count("memref.alloca") == 2, proc.stdout
+    match = _SORT_OPERANDS.search(proc.stdout)
+    assert match, proc.stdout
+    in_v, in_i, out_v, out_i = match.groups()
+    assert (out_v, out_i) == (in_v, in_i), proc.stdout
+
+
+@pytest.mark.ci
+def test_sort_in_place_two_operands_one_input_read_after_sort(torq_compiler, tmp_path):
+    """Only the operand whose input buffer is dead after the sort must be sorted in place."""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "sort-in-place-two-operands-input-read",
+        _SORT_IN_PLACE_TWO_OPERANDS_IR.format(
+            after_sort="memref.copy %in_i, %arg_i : memref<8xi32> to memref<8xi32>"
+        ),
+        "builtin.module(func.func(torq-sort-in-place))",
+    )
+    assert proc.stdout.count("memref.alloca") == 3, proc.stdout
+    match = _SORT_OPERANDS.search(proc.stdout)
+    assert match, proc.stdout
+    in_v, in_i, out_v, out_i = match.groups()
+    assert out_v == in_v and out_i != in_i, proc.stdout

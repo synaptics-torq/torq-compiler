@@ -16,6 +16,7 @@ set(sources
     BufferizationUtils.cpp
     BufferizePeeledForallInPlacePass.cpp
     CheckCssStackSizePass.cpp
+    SortInPlacePass.cpp
     NarrowFloatSelectPass.cpp
     SwapSelectsToIfPass.cpp
     CoalesceElementwiseChainsPass.cpp

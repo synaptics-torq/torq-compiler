@@ -437,7 +437,9 @@ static void addCssLoweringPasses(OpPassManager &pipeline) {
 
     FunctionLikeNest(modulePassManager).addPass(createLLVMCPULowerExecutableTargetPass);
 
-    FunctionLikeNest(modulePassManager).addPass(createEraseHALDescriptorTypeFromMemRefPass);
+    FunctionLikeNest(modulePassManager)
+        .addPass(createEraseHALDescriptorTypeFromMemRefPass)
+        .addPass(createSortInPlacePass);
 
     // Lower the CDMA copies while the buffers have their element types: the bf16 conversion
     // below puts a bitcast in front of the operands of the ops that it does not know, and the
