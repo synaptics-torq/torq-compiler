@@ -6,6 +6,7 @@
 
 #include "InputConversionPassPipelines.h"
 
+#include "torq/Codegen/Passes.h"
 #include "torq/Conversions/LinalgToTorqHL/Passes.h"
 #include "torq/Conversions/TosaToLinalg/Passes.h"
 #include "torq/Conversions/TosaToTorqHL/Passes.h"
@@ -76,6 +77,10 @@ void buildTosaTransformPassPipeline(OpPassManager &passManager) {
 
     // use the standard tosa pipeline
     iree_compiler::buildTOSAInputConversionPassPipeline(passManager);
+
+    // tosa-to-tensor lowers tosa.concat to tensor.concat (insert_slice ops before IREE 3.14):
+    // decompose it again, so that each concat operand is written in place into the result
+    passManager.addNestedPass<func::FuncOp>(createDecomposeTensorConcatPass());
 
     // TFLite FULLY_CONNECTED arrives as a 1x1 convolution over one pixel;
     // turn it back into a matmul so it lowers to the fully-connected kernel.

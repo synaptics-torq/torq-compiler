@@ -84,6 +84,9 @@ namespace {
 class EliminateEmptyTensorsPass final
     : public impl::EliminateEmptyTensorsPassBase<EliminateEmptyTensorsPass> {
   public:
+    using impl::EliminateEmptyTensorsPassBase<
+        EliminateEmptyTensorsPass>::EliminateEmptyTensorsPassBase;
+
     void getDependentDialects(DialectRegistry &registry) const override {
         // BufferizationDialect is needed for using type interfaces, like
         // TensorLikeType. Because the builtin types, e.g., RankedTensorType, etc.,

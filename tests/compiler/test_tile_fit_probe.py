@@ -344,8 +344,11 @@ def test_probe_keeps_spills_of_non_elementwise_groups(torq_compiler, tmp_path):
     assert default == disabled
 
 
-# The same GELU on SL2610: the largest tile that fits, 1024 rows (4 tiles), spills, and the first
-# tiles that don't are 7 tiles of 584 rows, more than 50% more tiles.
+# The tanh GELU on 1x7168x40 bf16 on SL2610: the largest tile that fits, 1792 rows (4 tiles),
+# spills, and the first tiles that don't are 7 tiles of 1024 rows, more than 50% more tiles.
+SPILL_MODEL_SL2610 = MODELS_DIR / "tiling" / "gelu-tanh-1x7168x40-bf16.mlir"
+
+
 @pytest.mark.ci
 def test_elementwise_group_may_double_its_tiles_to_avoid_spills(torq_compiler, tmp_path):
     """An elementwise group must accept up to twice the tiles to avoid a spill."""
@@ -353,14 +356,14 @@ def test_elementwise_group_may_double_its_tiles_to_avoid_spills(torq_compiler, t
     spilling = tile_loop_step(
         torq_compiler,
         tmp_path,
-        SPILL_MODEL,
+        SPILL_MODEL_SL2610,
         "SL2610",
         flags + ["--torq-probe-avoid-spills=false"],
-        4096,
+        7168,
     )
-    default = tile_loop_step(torq_compiler, tmp_path, SPILL_MODEL, "SL2610", flags, 4096)
-    # 50% more tiles than 4 would be 6 tiles of 683 rows
-    assert default < 683, f"tile of {default} rows (spilling tile: {spilling} rows)"
+    default = tile_loop_step(torq_compiler, tmp_path, SPILL_MODEL_SL2610, "SL2610", flags, 7168)
+    # 50% more tiles than 4 would be 6 tiles of 1195 rows
+    assert default < 1195, f"tile of {default} rows (spilling tile: {spilling} rows)"
 
 
 # Tile-and-fuse must not fuse a producer that a tiled loop would recompute on every

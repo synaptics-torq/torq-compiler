@@ -202,6 +202,18 @@ class OptimizeLinalgForTorqPass
 
         IRRewriter rewriter(ctx);
 
+        {
+            SmallVector<Operation *> batchMatmuls;
+            funcOp.walk([&](linalg::BatchMatmulOp op) { batchMatmuls.push_back(op); });
+            RewritePatternSet patterns(ctx);
+            populateCollapseBroadcastWeightBatchMatmulPatterns(ctx, patterns);
+            GreedyRewriteConfig config;
+            config.setStrictness(GreedyRewriteStrictness::ExistingOps);
+            if (failed(applyOpPatternsGreedily(batchMatmuls, std::move(patterns), config))) {
+                return signalPassFailure();
+            }
+        }
+
         // Expand pow(x, n) with a constant n by MLIR's patterns:
         // - PowFStrengthReduction and PowIStrengthReduction rewrite the pow into
         //   multiplications, a sqrt or an rsqrt.

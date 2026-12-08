@@ -33,14 +33,21 @@ class GeluOpPattern : public OpRewritePattern<linalg::GenericOp> {
     matchAndRewrite(linalg::GenericOp srcOp, PatternRewriter &rewriter) const override {
         auto isBF16 = [](Type t) { return t.isBF16(); };
         // GELU body: yield(mul(mul(add(tanh(...), _), mul(add(mul(pow(x,3), _), x), _)), _))
-        TorqStructuredOpMatcher<> matcher;
-        if (!matcher.numInputs(1)
-                 .numOutputs(1)
-                 .inputElementType(0, isBF16)
-                 .yieldChain<
-                     arith::MulFOp, arith::MulFOp, arith::AddFOp, math::TanhOp, arith::MulFOp,
-                     arith::AddFOp, arith::MulFOp, math::FPowIOp>()
-                 .match(srcOp)) {
+        TorqStructuredOpMatcher<> bf16Matcher;
+        bf16Matcher.numInputs(1)
+            .numOutputs(1)
+            .inputElementType(0, isBF16)
+            .yieldChain<
+                arith::MulFOp, arith::MulFOp, arith::AddFOp, math::TanhOp, arith::MulFOp,
+                arith::AddFOp, arith::MulFOp, math::FPowIOp>();
+        TorqStructuredOpMatcher<> f32Matcher;
+        f32Matcher.numInputs(1)
+            .numOutputs(1)
+            .inputElementType(0, isBF16)
+            .yieldChain<
+                arith::TruncFOp, arith::MulFOp, arith::MulFOp, arith::AddFOp, math::TanhOp,
+                arith::MulFOp, arith::AddFOp, arith::MulFOp, math::FPowIOp>();
+        if (!bf16Matcher.match(srcOp) && !f32Matcher.match(srcOp)) {
             return rewriter.notifyMatchFailure(srcOp, "not a GELU pattern");
         }
 

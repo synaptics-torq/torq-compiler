@@ -508,9 +508,11 @@ def test_depthwise_on_tiled_input_is_sliced(torq_compiler, tmp_path):
     )
 
 
-# 1x1 conv and rescale, then the two H halves swap with slice + concat. The
+# 1x1 conv and rescale, then the two H halves swap with slice + insert_slice. The
 # trailing NHWC transpose reads the rescale output only through the fixed
 # halves, which feed tensor.insert_slice outside its tile loop (issue #2673).
+# tosa.concat would not do: tosa-to-tensor lowers it to tensor.concat, which
+# gives each half a transpose of its own.
 CONV_SLICE_CONCAT = """
 module {
   func.func @main(%x: tensor<1x120x160x16xi8>) -> tensor<1x120x160x64xi8> {
@@ -527,7 +529,9 @@ module {
     %sz = tosa.const_shape values(dense<[1, 60, 160, 64]> : tensor<4xindex>) : () -> !tosa.shape<4>
     %lo = tosa.slice %r, %s0, %sz : (tensor<1x120x160x64xi8>, !tosa.shape<4>, !tosa.shape<4>) -> tensor<1x60x160x64xi8>
     %hi = tosa.slice %r, %s1, %sz : (tensor<1x120x160x64xi8>, !tosa.shape<4>, !tosa.shape<4>) -> tensor<1x60x160x64xi8>
-    %cat = tosa.concat %hi, %lo axis(1) : (tensor<1x60x160x64xi8>, tensor<1x60x160x64xi8>) -> tensor<1x120x160x64xi8>
+    %e = tensor.empty() : tensor<1x120x160x64xi8>
+    %cat0 = tensor.insert_slice %hi into %e[0, 0, 0, 0] [1, 60, 160, 64] [1, 1, 1, 1] : tensor<1x60x160x64xi8> into tensor<1x120x160x64xi8>
+    %cat = tensor.insert_slice %lo into %cat0[0, 60, 0, 0] [1, 60, 160, 64] [1, 1, 1, 1] : tensor<1x60x160x64xi8> into tensor<1x120x160x64xi8>
     return %cat : tensor<1x120x160x64xi8>
   }
 }

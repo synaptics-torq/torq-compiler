@@ -1874,6 +1874,62 @@ class FoldTruncfIntoFloatMatmulPattern : public OpRewritePattern<linalg::Generic
     }
 };
 
+// Rewrite a batch_matmul whose weight map has no batch dim,
+//   batch_matmul indexing_maps = [(b, m, n, k) -> (b, m, k), (k, n), (b, m, n)]
+// into collapse_shape + matmul + expand_shape, the form that the Torq matmul patterns lower.
+class CollapseBroadcastWeightBatchMatmulPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
+  public:
+    using OpRewritePattern::OpRewritePattern;
+
+    LogicalResult
+    matchAndRewrite(linalg::BatchMatmulOp srcOp, PatternRewriter &rewriter) const override {
+        if (!srcOp.hasPureTensorSemantics())
+            return failure();
+
+        MLIRContext *ctx = srcOp.getContext();
+        AffineExpr b, m, n, k;
+        bindDims(ctx, b, m, n, k);
+        SmallVector<AffineMap> expectedMaps = {
+            AffineMap::get(4, 0, {b, m, k}, ctx), AffineMap::get(4, 0, {k, n}, ctx),
+            AffineMap::get(4, 0, {b, m, n}, ctx)
+        };
+        if (srcOp.getIndexingMapsArray() != expectedMaps)
+            return failure();
+
+        Value lhs = srcOp.getDpsInputOperand(0)->get();
+        Value rhs = srcOp.getDpsInputOperand(1)->get();
+        Value init = srcOp.getDpsInitOperand(0)->get();
+        auto lhsType = cast<RankedTensorType>(lhs.getType());
+        auto outType = cast<RankedTensorType>(init.getType());
+        if (!lhsType.hasStaticShape() || !outType.hasStaticShape())
+            return failure();
+
+        Location loc = srcOp.getLoc();
+        SmallVector<ReassociationIndices> reassoc = {{0, 1}, {2}};
+        auto collapse = [&](Value value, RankedTensorType type) -> Value {
+            auto collapsedType = RankedTensorType::get(
+                {type.getDimSize(0) * type.getDimSize(1), type.getDimSize(2)}, type.getElementType()
+            );
+            return tensor::CollapseShapeOp::create(rewriter, loc, collapsedType, value, reassoc);
+        };
+        Value collapsedLhs = collapse(lhs, lhsType);
+        Value collapsedInit = collapse(init, outType);
+        Value matmul = linalg::MatmulOp::create(
+                           rewriter, loc, TypeRange{collapsedInit.getType()},
+                           ValueRange{collapsedLhs, rhs}, ValueRange{collapsedInit}
+        )
+                           .getResult(0);
+        rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(srcOp, outType, matmul, reassoc);
+        return success();
+    }
+};
+
+void populateCollapseBroadcastWeightBatchMatmulPatterns(
+    MLIRContext *context, RewritePatternSet &patterns
+) {
+    patterns.add<CollapseBroadcastWeightBatchMatmulPattern>(context);
+}
+
 void populateOptimizeMatmuOpPatterns(MLIRContext *context, RewritePatternSet &patterns) {
     patterns.add<RaiseUnitBatchMatmulPattern>(context);
     patterns.add<BatchMatmulOpPattern>(context);

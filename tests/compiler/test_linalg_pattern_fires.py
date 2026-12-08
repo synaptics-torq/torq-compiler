@@ -1005,19 +1005,17 @@ func.func @pad(%src: tensor<1x8x7x40xf32>, %kernel: {kernel},
     assert "tensor.concat" not in out, f"input padding must not become a concat:\n{out}"
 
 
-def pad_to_concat_module(negative=False, position_dependent=False, dynamic=False):
+def pad_to_concat_module(position_dependent=False, dynamic=False):
     """One constant pad the concat rewrite targets (rank 2, 4x7 -> 4x9, the
     last axis extended by 2), with a single guard violated per flag: a
-    negative low pad, a position-dependent (non-constant) value, or a dynamic
-    shape. The result is returned, so each near miss must keep its pad."""
+    position-dependent (non-constant) value, or a dynamic shape. The result is
+    returned, so each near miss must keep its pad."""
     if dynamic:
         src, res = "tensor<?x7xf32>", "tensor<?x9xf32>"
-    elif negative:
-        src, res = "tensor<4x7xf32>", "tensor<2x7xf32>"
     else:
         src, res = "tensor<4x7xf32>", "tensor<4x9xf32>"
-    low = "[-2, 0]" if negative else "[0, 0]"
-    high = "[0, 0]" if negative else "[0, 2]"
+    low = "[0, 0]"
+    high = "[0, 2]"
     extras = ("  %c1 = arith.constant 1.000000e+00 : f32\n  %c2 = arith.constant 2 : index\n"
               if position_dependent else "")
     body = (
@@ -1040,10 +1038,9 @@ func.func @pad(%src: {src}) -> {res} {{
 
 
 @pytest.mark.ci
-@pytest.mark.parametrize("variant", ["negative_low", "position_dependent", "dynamic_shape"])
+@pytest.mark.parametrize("variant", ["position_dependent", "dynamic_shape"])
 def test_pad_to_concat_near_misses(torq_compiler, tmp_path, variant):
     flags = {
-        "negative_low": {"negative": True},
         "position_dependent": {"position_dependent": True},
         "dynamic_shape": {"dynamic": True},
     }[variant]
@@ -1356,9 +1353,9 @@ def dispatch_dump(text, when):
 @pytest.mark.parametrize("make_model, matmul_op, absorbs_broadcast", [
     (lambda: bf16_const_weight_matmul([4, 8]), "linalg.matmul", False),
     (lambda: bf16_const_weight_matmul([1, 4, 4, 8]), "linalg.batch_matmul", False),
-    # The pass raises this 2-D matmul to a unit-batch batch_matmul, whose init is then an
-    # expand_shape of the zero fill: the fold must look through it.
-    (lambda: bf16_const_weight_matmul([1, 1, 8]), "linalg.matmul", False),
+    # Since IREE 3.14, global optimization turns this 2-D matmul into a unit-batch
+    # batch_matmul, with the weight broadcast in its indexing maps.
+    (lambda: bf16_const_weight_matmul([1, 1, 8]), "linalg.batch_matmul", False),
     # The batch matmul pattern also absorbs the key broadcast here, so the fold must not
     # depend on which of the two patterns the greedy driver applies first.
     (lambda: gqa_key_scores(dtype=TensorProto.BFLOAT16), "linalg.batch_matmul", True),

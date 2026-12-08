@@ -1602,8 +1602,8 @@ static LogicalResult encodeSpecializedProbePayloads(func::FuncOp funcOp) {
         auto loc = dyn_cast<NameLoc>(alloc.getLoc());
         if (!loc || loc.getName().getValue() != kProbePayloadLocation)
             return;
-        auto ty = alloc.getType();
-        if (!ty.hasStaticShape()) {
+        auto ty = dyn_cast<RankedTensorType>(alloc.getType());
+        if (!ty || !ty.hasStaticShape()) {
             unresolved = true;
             return;
         }
@@ -1617,7 +1617,7 @@ static LogicalResult encodeSpecializedProbePayloads(func::FuncOp funcOp) {
             if (dps && dps.isDpsInit(&use))
                 return;
         }
-        alloc.getResult().setType(RankedTensorType::get(
+        alloc->getResult(0).setType(RankedTensorType::get(
             ty.getShape(), ty.getElementType(), createDenseEncoding(ty, torq_hl::MemorySpace::Lram)
         ));
     });
