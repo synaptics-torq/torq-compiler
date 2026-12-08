@@ -131,6 +131,10 @@ The tiling at the chosen size can still leave out some of the discovered produce
 
 Set these with `--torq-tile-and-fuse-producers-fuse-mode`. The `internal-max-size-all-domains` value is a producer-discovery step used by `max-producers`, not a separate user policy. Fusion also respects executor assignments, supported producer slices, and other safety checks in the control functions.
 
+The cost-aware producer-fusion check is enabled by default for `max-producers` and `max-size`. On the selected grid, it counts the output elements computed by an optional INT8 NCHW convolution producer, including overlapping and clipped edge tiles. It rejects fusion if the estimated redundant MAC cycles exceed the cost of writing and rereading the producer output in XRAM. Required pattern fusion and destination operands are not subject to this check. When the grid or producer cannot be modeled, the existing decision applies. The check runs on the selected tile: in `max-producers`, a producer it rejects is then left out like the others above, so the tile is fitted again without it.
+
+`--torq-disable-tnf-cost-aware-fusion` turns the check off, for debugging: it restores the previous fusion decisions, to compare with them when a model gets slower. It is not a mode to choose: each producer the check leaves out also lowers the LRAM the tile needs, and without the check `max-size` fails to allocate LRAM for VGG16 on SR200.
+
 ## Why reductions have a preparatory pass
 
 A `linalg.generic` reduction has **parallel** dimensions that identify independent output elements and **reduction** dimensions whose values combine into each output. For a `[N, K] -> [N]` sum, `N` is parallel and `K` is a reduction dimension. Shrinking `N` makes fewer outputs per tile; shrinking `K` changes the accumulation and requires combining partial results.

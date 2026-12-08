@@ -44,6 +44,70 @@ def dispatch_dump_after(torq_compiler, tmp_path, mlir, pass_arg, timeout=None, f
     return dumps[-1]
 
 
+def _two_int8_convs(channels):
+    activation = f"tensor<1x112x112x{channels}xi8>"
+    accumulator = f"tensor<1x112x112x{channels}xi32>"
+    weight = f"tensor<{channels}x3x3x{channels}xi8>"
+    bias = f"tensor<{channels}xi32>"
+    shift = f"tensor<{channels}xi8>"
+    lines = [
+        f"func.func @main(%input: {activation}) -> {activation} {{",
+        "  %z8 = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>",
+        "  %zp = tosa.const values(dense<-128> : tensor<1xi8>) : () -> tensor<1xi8>",
+        "  %z32 = tosa.const values(dense<0> : tensor<1xi32>) : () -> tensor<1xi32>",
+        f"  %bias = tosa.const values(dense<0> : {bias}) : () -> {bias}",
+        f"  %mult = tosa.const values(dense<1073741824> : {bias}) : () -> {bias}",
+        f"  %shift = tosa.const values(dense<36> : {shift}) : () -> {shift}",
+    ]
+    value = "%input"
+    for i in range(2):
+        lines += [
+            f"  %w{i} = tosa.const values(dense<{i + 1}> : {weight}) : () -> {weight}",
+            f"  %c{i} = tosa.conv2d {value}, %w{i}, %bias, %zp, %z8 "
+            "pad([1, 1, 1, 1]) stride([1, 1]) dilation([1, 1]) acc_type(i32) "
+            f": ({activation}, {weight}, {bias}, tensor<1xi8>, tensor<1xi8>) -> {accumulator}",
+            f"  %r{i} = tosa.rescale %c{i}, %mult, %shift, %z32, %zp scale32(true) "
+            "rounding_mode<DOUBLE_ROUND> per_channel(true) "
+            "input_unsigned(false) output_unsigned(false) "
+            f": ({accumulator}, {bias}, {shift}, tensor<1xi32>, tensor<1xi8>) -> {activation}",
+        ]
+        value = f"%r{i}"
+    return "\n".join([*lines, f"  return {value} : {activation}", "}"])
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("channels, cost_check, fused", [
+    (128, True, False),
+    (64, True, True),
+    (128, False, True),
+])
+def test_cost_aware_conv_producer_fusion(torq_compiler, tmp_path, channels, cost_check, fused):
+    # At 128 channels the tiles are shorter and repeating their halos costs
+    # more than materializing the producer. At 64 channels fusion still pays.
+    flags = ["--torq-hw=SL2610", "--mlir-disable-threading"]
+    if not cost_check:
+        flags.append("--torq-disable-tnf-cost-aware-fusion")
+    dump = dispatch_dump_after(
+        torq_compiler, tmp_path, _two_int8_convs(channels), "torq-tile-and-fuse", flags=flags
+    )
+
+    # Compare the outer tile-loop identity, not just the nesting depth: the
+    # fused producer can sit in an additional halo-computation loop.
+    loops = []
+    conv_loops = []
+    for i, line in enumerate(dump.splitlines()):
+        indent = len(line) - len(line.lstrip())
+        while loops and indent <= loops[-1][0]:
+            loops.pop()
+        if re.search(r"\bscf\.for\s", line):
+            loops.append((indent, i))
+        if " = linalg.conv_2d_nchw_fchw" in line:
+            assert loops, dump
+            conv_loops.append(loops[0][1])
+    assert len(conv_loops) == 2, dump
+    assert (conv_loops[0] == conv_loops[1]) == fused, dump
+
+
 # First layer of a CNN: 3 input channels, pad 1. Tile-and-fuse splits the 32
 # output channels, so every tile reads the whole input.
 CIN3_CONV = """

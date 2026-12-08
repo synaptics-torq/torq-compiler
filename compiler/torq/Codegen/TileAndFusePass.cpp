@@ -253,6 +253,14 @@ static llvm::cl::opt<bool> clDisableRefitUnfusedProducers(
     llvm::cl::init(false)
 );
 
+static llvm::cl::opt<bool> clDisableCostAwareFusion(
+    "torq-disable-tnf-cost-aware-fusion",
+    llvm::cl::desc("For debugging: fuse optional int8 conv producers even when recomputing the "
+                   "overlap between tiles costs more than writing their result to XRAM and "
+                   "reading it back, as before the check existed"),
+    llvm::cl::init(false)
+);
+
 const std::string TORQ_TNF_DISTANCE = "torq-tnf-distance";
 
 void setSourcesDistance(Operation *op, std::optional<int64_t> distance) {
@@ -2738,6 +2746,150 @@ static bool wouldRecomputeProducer(Operation *producerOp, tensor::ExtractSliceOp
            isRecomputedInEnclosingLoop(candidateSliceOp, producerOp);
 }
 
+// The value of the slice size `extent` when the induction variable of `loop` is `iv` and the
+// other loops are at their first iteration (`loop` and `iv` may be empty).
+static std::optional<int64_t>
+evaluateSliceSize(OpFoldResult extent, scf::ForOp loop, std::optional<int64_t> iv) {
+    if (std::optional<int64_t> constant = getConstantIntValue(extent))
+        return constant;
+    llvm::DenseMap<Value, Attribute> values;
+    if (loop && iv)
+        values[loop.getInductionVar()] = IntegerAttr::get(IndexType::get(loop.getContext()), *iv);
+    FailureOr<Attribute> result = computeValueAtFirstIteration(cast<Value>(extent), values);
+    if (failed(result))
+        return std::nullopt;
+    if (auto integer = dyn_cast<IntegerAttr>(*result))
+        return integer.getInt();
+    return std::nullopt;
+}
+
+// Count the result elements computed across the new loop nest, including halo overlap and
+// clipped edge tiles. Keep the estimate cheap: each slice dimension must depend on at most
+// one loop, and each loop must affect exactly one dimension. Then the total work is the
+// product of per-dimension sums, not a traversal of the Cartesian product of the tiles.
+static std::optional<double>
+estimateFusedResultElements(tensor::ExtractSliceOp slice, Operation *producer) {
+    struct TileLoop {
+        scf::ForOp op;
+        int64_t lower;
+        int64_t upper;
+        int64_t step;
+        bool accountedFor = false;
+    };
+    SmallVector<TileLoop> loops;
+    for (auto loop = slice->getParentOfType<scf::ForOp>(); loop;
+         loop = loop->getParentOfType<scf::ForOp>()) {
+        if (loop->isAncestor(producer))
+            break;
+        auto lower = getConstantIntValue(loop.getLowerBound());
+        auto upper = getConstantIntValue(loop.getUpperBound());
+        auto step = getConstantIntValue(loop.getStep());
+        if (!lower || !upper || !step || *lower < 0 || *upper <= *lower || *step <= 0)
+            return std::nullopt;
+        if (*upper - *lower > *step)
+            loops.push_back({loop, *lower, *upper, *step});
+    }
+
+    double elements = 1;
+    unsigned samplesLeft = 256;
+    auto offsets = slice.getMixedOffsets();
+    auto sizes = slice.getMixedSizes();
+    for (auto [offset, size] : llvm::zip_equal(offsets, sizes)) {
+        TileLoop *dimensionLoop = nullptr;
+        for (TileLoop &loop : loops) {
+            auto dependsOnLoop = [&](OpFoldResult expr) {
+                DenseSet<Value> visited;
+                Value value = expr.dyn_cast<Value>();
+                return value && variesWithLoop(value, loop.op, visited);
+            };
+            if (!dependsOnLoop(offset) && !dependsOnLoop(size))
+                continue;
+            if (dimensionLoop || loop.accountedFor)
+                return std::nullopt;
+            dimensionLoop = &loop;
+        }
+
+        if (!dimensionLoop) {
+            auto extent = evaluateSliceSize(size, scf::ForOp(), std::nullopt);
+            if (!extent || *extent <= 0)
+                return std::nullopt;
+            elements *= static_cast<double>(*extent);
+            continue;
+        }
+
+        dimensionLoop->accountedFor = true;
+        double extentSum = 0;
+        for (int64_t iv = dimensionLoop->lower;; iv += dimensionLoop->step) {
+            if (samplesLeft == 0)
+                return std::nullopt;
+            --samplesLeft;
+            auto extent = evaluateSliceSize(size, dimensionLoop->op, iv);
+            if (!extent || *extent <= 0)
+                return std::nullopt;
+            extentSum += static_cast<double>(*extent);
+            if (dimensionLoop->upper - iv <= dimensionLoop->step)
+                break;
+        }
+        elements *= extentSum;
+    }
+    if (llvm::any_of(loops, [](const TileLoop &loop) { return !loop.accountedFor; }))
+        return std::nullopt;
+    return elements;
+}
+
+static bool
+costsMoreToRecompute(OpResult producerResult, tensor::ExtractSliceOp slice, int64_t sliceCount) {
+    Operation *producer = producerResult.getOwner();
+    Operation *principal = producer;
+    if (isMarkedFuseGroup(producer))
+        principal = getFuseGroupPrincipalOpBackward(producer);
+    if (!isa_and_present<linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp>(principal) ||
+        principal->getNumResults() != 1)
+        return false;
+
+    auto conv = cast<linalg::LinalgOp>(principal);
+    auto input = dyn_cast<RankedTensorType>(conv.getDpsInputs().front().getType());
+    auto weight = dyn_cast<RankedTensorType>(conv.getDpsInputs()[1].getType());
+    auto result = dyn_cast<RankedTensorType>(producerResult.getType());
+    auto convResult = dyn_cast<RankedTensorType>(principal->getResult(0).getType());
+    if (!input || !input.getElementType().isInteger(8) || !weight ||
+        !weight.getElementType().isInteger(8) || !result || !result.hasStaticShape() ||
+        !isa<IntegerType>(result.getElementType()) || !convResult || !convResult.hasStaticShape() ||
+        result.getNumElements() <= 0 || result.getNumElements() != convResult.getNumElements())
+        return false;
+
+    double macsPerElement = 1;
+    auto ranges = conv.getStaticLoopRanges();
+    for (auto [extent, iterator] : llvm::zip_equal(ranges, conv.getIteratorTypesArray())) {
+        if (extent <= 0)
+            return false;
+        if (iterator == utils::IteratorType::reduction)
+            macsPerElement *= static_cast<double>(extent);
+    }
+
+    auto fusedElements = estimateFusedResultElements(slice, producer);
+    double dmaRate = TorqHw::get().getDmaThroughputBytesPerCycle();
+    if (!fusedElements || !(dmaRate > 0))
+        return false;
+    double elements = static_cast<double>(result.getNumElements());
+    // Use peak compute throughput and charge a full write + reload. These favor retaining
+    // fusion when a decision is close. This model does not include weight reloads or DMA overlap.
+    constexpr double int8MacsPerSliceCycle = 256;
+    double macRate = int8MacsPerSliceCycle * sliceCount;
+    if (!(macRate > 0))
+        return false;
+    double recomputeCycles = std::max(0.0, *fusedElements - elements) * macsPerElement / macRate;
+    double dmaCycles = 2 * elements * result.getElementTypeBitWidth() / (8 * dmaRate);
+    bool reject = recomputeCycles > dmaCycles;
+    LLVM_DEBUG(
+        llvm::dbgs() << "  cost-aware producer fusion: " << principal->getName() << ", work factor "
+                     << *fusedElements / elements << ", recompute " << recomputeCycles
+                     << " cycles vs XRAM " << dmaCycles
+                     << " cycles: " << (reject ? "reject" : "keep") << "\n"
+    );
+    return reject;
+}
+
 // an SCFTileAndFuseOptions::ControlFnTy for the max-size fuse mode.
 std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> TileAndFusePass::fuseControlMaxSize(
     IRRewriter &rewriter, bool allDomains, const DenseSet<TilingInterface> &toTileOps,
@@ -2867,6 +3019,10 @@ std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> TileAndFusePass::fuse
     if (!*producerFits)
         return doNotFuse();
 
+    if (!clDisableCostAwareFusion && !allDomains && !isDestinationOperand &&
+        costsMoreToRecompute(producerOpResult, candidateSliceOp, this->sliceCount))
+        return doNotFuse();
+
     // Fuse iff producer fits in the tile
     return fuseAndDoNotYieldProducer;
 }
@@ -2970,6 +3126,9 @@ std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> fuseControlMaxProduce
     }
 
     if (distance && *distance <= 0)
+        return doNotFuse();
+    if (!clDisableCostAwareFusion && !isDestinationOperand &&
+        costsMoreToRecompute(producerOpResult, candidateSliceOp, sliceCount))
         return doNotFuse();
     setSourcesDistance(producerOp, distance);
 
