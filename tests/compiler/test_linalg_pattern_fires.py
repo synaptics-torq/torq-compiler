@@ -99,6 +99,31 @@ def test_broadcast_matmul_skips_forked_key_chain(torq_compiler, tmp_path):
     assert "torq-broadcast-matmul" not in on, f"the broadcast was absorbed through a forked chain:\n{on}"
 
 
+# The linalg_ops cases of the batch-broadcast map gate: only a (d0,d2,d3) source map is a
+# batch-invariant operand; the others have the same shapes but a different product.
+BROADCAST_GATE_CASES = {
+    "batch-mm-broadcast-lhs-bf16": True,
+    "batch-mm-broadcast-transpose-scale-bf16": True,
+    "batch-mm-broadcast-along-k-bf16": False,
+    "batch-mm-broadcast-along-n-bf16": False,
+    "batch-mm-broadcast-transposed-source-bf16": False,
+}
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case", BROADCAST_GATE_CASES)
+def test_broadcast_matmul_source_map_gate(torq_compiler, tmp_path, case):
+    path = Path(__file__).parent.parent / "testdata" / "linalg_ops" / f"{case}.mlir"
+    out = run_optimize_pass_standalone(torq_compiler, tmp_path, path.read_text(),
+                                       "torq-optimize-linalg-for-torq")
+    if BROADCAST_GATE_CASES[case]:
+        assert "torq-broadcast-matmul" in out, f"the batch broadcast was not absorbed:\n{out}"
+        assert "linalg.batch_matmul" not in out, out
+    else:
+        assert "torq-broadcast-matmul" not in out, f"a non-batch broadcast was absorbed:\n{out}"
+        assert "linalg.batch_matmul" in out, f"the matmul must survive:\n{out}"
+
+
 # --- Grouped head broadcast (the rank-4 cache source) -----------------------
 #
 # BatchMatmulOpPattern absorbs a batch matmul operand built by repeating the

@@ -60,8 +60,9 @@ static llvm::cl::opt<HeadBroadcastMode> clHeadBroadcastMode(
     llvm::cl::init(HeadBroadcastMode::Enable)
 );
 
-static bool isMapWithResults(AffineMap map, ArrayRef<AffineExpr> expectedResults) {
-    if (!map || map.getNumDims() != 3 || map.getNumSymbols() != 0 ||
+static bool
+isMapWithResults(AffineMap map, ArrayRef<AffineExpr> expectedResults, unsigned numDims = 3) {
+    if (!map || map.getNumDims() != numDims || map.getNumSymbols() != 0 ||
         map.getNumResults() != expectedResults.size()) {
         return false;
     }
@@ -81,7 +82,7 @@ static bool isIdentityMap(AffineMap map, int64_t rank) {
     for (int64_t i = 0; i < rank; ++i) {
         identityResults.push_back(getAffineDimExpr(i, map.getContext()));
     }
-    return isMapWithResults(map, identityResults);
+    return isMapWithResults(map, identityResults, rank);
 }
 
 static bool isPrefix2DMap(AffineMap map) {
@@ -100,6 +101,17 @@ static bool isFinalMatmulRhsBroadcastMap(AffineMap map) {
     auto d1 = getAffineDimExpr(1, map.getContext());
     auto d2 = getAffineDimExpr(2, map.getContext());
     return isMapWithResults(map, {d1, d2});
+}
+
+/// (d0,d1,d2,d3) -> (d0,d2,d3): a [1,K,N] source repeated over B into [1,B,K,N]. Any other
+/// projection (e.g. a broadcast along K) is not a batch-invariant weight, whatever the shapes.
+static bool isBatchBroadcastSourceMap(AffineMap map) {
+    if (!map)
+        return false;
+    MLIRContext *ctx = map.getContext();
+    return isMapWithResults(
+        map, {getAffineDimExpr(0, ctx), getAffineDimExpr(2, ctx), getAffineDimExpr(3, ctx)}, 4
+    );
 }
 
 static bool isThirdDimZeroMap(AffineMap map) {
@@ -1228,39 +1240,18 @@ static int detectBroadcastBatchInput(
         auto genericOp = value.getDefiningOp<linalg::GenericOp>();
         if (!genericOp || genericOp.getNumDpsInputs() != 1 || genericOp.getNumResults() != 1)
             continue;
-        // identity body: only a yield op
-        if (genericOp.getBody()->getOperations().size() != 1)
+        // identity body: only a yield of the single input block argument
+        if (genericOp.getBody()->getOperations().size() != 1 ||
+            !isYieldedBlockArgument(genericOp, 0))
             continue;
-        // verify indexing maps are projected permutations (no transpose or shuffle)
+        // The consumers read the source as a [1,K,N] operand repeated over the batch, so the
+        // maps must say exactly that; shapes alone cannot tell it from a broadcast along K.
         auto maps = genericOp.getIndexingMapsArray();
-        bool validMaps = true;
-        for (auto &map : maps) {
-            if (!map.isProjectedPermutation()) {
-                validMaps = false;
-                break;
-            }
-        }
-        if (!validMaps)
+        if (!maps[1].isIdentity() || !isBatchBroadcastSourceMap(maps[0]))
             continue;
-        // verify it's actually a broadcast (output has more elements than input)
-        auto inputType = cast<RankedTensorType>(genericOp.getInputs()[0].getType());
-        auto outputType = cast<RankedTensorType>(genericOp.getResultTypes()[0]);
-        if (inputType.getNumElements() >= outputType.getNumElements())
+        // the links run on the un-broadcast source, so nothing else may read the chain
+        if (!links.empty() && !value.hasOneUse())
             continue;
-        // the links may only move dims 2 and 3, so the broadcast must be over
-        // dim 1 alone: [1,K,N] -> [1,B,K,N], and nothing else may read it
-        if (!links.empty()) {
-            MLIRContext *ctx = genericOp.getContext();
-            if (!value.hasOneUse() || !isYieldedBlockArgument(genericOp, 0) ||
-                !maps[1].isIdentity() ||
-                maps[0] != AffineMap::get(
-                               4, 0,
-                               {getAffineDimExpr(0, ctx), getAffineDimExpr(2, ctx),
-                                getAffineDimExpr(3, ctx)},
-                               ctx
-                           ))
-                continue;
-        }
 
         broadcastSource = genericOp.getInputs()[0];
         return i;
@@ -1696,18 +1687,12 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
         int broadcastIdx =
             hasDefaultMaps ? detectBroadcastBatchInput(srcOp, broadcastSource, links) : -1;
         if (broadcastIdx >= 0) {
-            // Only apply when the broadcast source is rank 3 ([1,K,N]).
-            // Rank-2 sources ([K,N]) would produce a linalg.generic with a
-            // rank-2 operand that the TORQ backend cannot convert back to
-            // torq_hl::MatMulOp (findBatchMatmulBcastIdx expects 3-result maps).
-            auto broadcastType = dyn_cast<RankedTensorType>(broadcastSource.getType());
-            if (broadcastType && broadcastType.getRank() == 3) {
-                rewriter.setInsertionPoint(srcOp);
-                broadcastSource = replayLinksBeforeBroadcast(broadcastSource, links, rewriter);
-                return replaceBatchMatmulWithBroadcastGeneric(
-                    srcOp, broadcastSource, broadcastIdx, rewriter
-                );
-            }
+            // The source map gate only admits a rank-3 [1,K,N] source.
+            rewriter.setInsertionPoint(srcOp);
+            broadcastSource = replayLinksBeforeBroadcast(broadcastSource, links, rewriter);
+            return replaceBatchMatmulWithBroadcastGeneric(
+                srcOp, broadcastSource, broadcastIdx, rewriter
+            );
         }
 
         // Detect the repeated-head cache form: a [1,KV,S,D] cache head tensor

@@ -140,6 +140,9 @@ CASES = {
     "batched_const_matmul_broadcast-bf16": partial(
         _make_matmul, [2, 1, 16], [16, 8], weight_range=(-2.28125, 2.265625)
     ),
+    # A [1,1,K,N] weight shared by every head lowers to a (d0,d2,d3) broadcast to [1,B,K,N]
+    # collapsed into the batch_matmul RHS: the batch-invariant form the map gate must accept.
+    "batch-matmul-broadcast-weight-bf16": partial(_make_matmul, [1, 4, 8, 16], [1, 1, 16, 8]),
     "dequant_matmul_zp_n6": partial(
         _make_block_dequant_matmul, [32, 6], 32, zero_point_range=(16, 90)
     ),
