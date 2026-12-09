@@ -253,13 +253,49 @@ static llvm::cl::opt<bool> clDisableRefitUnfusedProducers(
     llvm::cl::init(false)
 );
 
+// The cycles a fused int8 conv producer spends recomputing the overlap of its tiles, and the
+// cycles of writing its result to XRAM and reading it back.
+struct RecomputeCost {
+    Operation *principal;
+    double workFactor, recomputeCycles, xramCycles;
+};
+
+// The int8 conv producers that the probe (see probeConvFusion) decided not to fuse. While
+// `recompute` is set, the fuse control records there the recompute cost of each such producer
+// it fuses, instead of applying the cost check.
+struct ConvFusionDecisions {
+    llvm::SmallPtrSet<Operation *, 8> rejected;
+    llvm::MapVector<Operation *, RecomputeCost> *recompute = nullptr;
+};
+
+// The estimated cost of a tile loop nest (or of an untiled group): the bytes it reads from XRAM,
+// its MACs, the cycles its int8 conv producers spend recomputing the overlap of their tiles, its
+// number of tiles, and the producers it fuses.
+struct NestCost {
+    double reads = 0, macs = 0, recompute = 0, tiles = 1;
+    llvm::SmallPtrSet<Operation *, 16> fused;
+};
+
 static llvm::cl::opt<bool> clDisableCostAwareFusion(
     "torq-disable-tnf-cost-aware-fusion",
     llvm::cl::desc("For debugging: fuse optional int8 conv producers even when recomputing the "
                    "overlap between tiles costs more than writing their result to XRAM and "
-                   "reading it back, as before the check existed"),
+                   "reading it back, as before the check existed. Also turns off the probe of "
+                   "--torq-disable-tnf-probe-conv-fusion"),
     llvm::cl::init(false)
 );
+
+static llvm::cl::opt<bool> clDisableProbeConvFusion(
+    "torq-disable-tnf-probe-conv-fusion",
+    llvm::cl::desc("Decide whether to fuse each int8 conv producer with the recompute cost check "
+                   "alone, without tiling the loop with and without it to compare the estimated "
+                   "cycles (faster compile)"),
+    llvm::cl::init(false)
+);
+
+// True when TileAndFuse decides the fusion of each int8 conv producer by tiling the loop with and
+// without it (see decideConvProducersByProbe).
+static bool probeConvFusion() { return !clDisableProbeConvFusion && !clDisableCostAwareFusion; }
 
 const std::string TORQ_TNF_DISTANCE = "torq-tnf-distance";
 
@@ -1119,6 +1155,9 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     // again.
     llvm::DenseSet<Operation *> untiledTiledOps_;
 
+    // With probeConvFusion(): see ConvFusionDecisions.
+    ConvFusionDecisions convDecisions_;
+
   public:
     TileAndFusePass() {}
 
@@ -1210,6 +1249,31 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         ArrayRef<int64_t> iterDomainConstSizes, const DenseSet<TilingInterface> &toTileOps,
         SetVector<Operation *> &producerOps, const SetVector<Operation *> &requiredProducers,
         TileFit refit, ArrayRef<OpFoldResult> previousSizes, ArrayRef<OpFoldResult> tileSizes
+    );
+
+    std::optional<NestCost> measureTiling(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+        ArrayRef<OpFoldResult> tileSizes, TileAndFuseProducersFuseMode fuseMode,
+        SetVector<Operation *> &producerOps, const DenseSet<TilingInterface> &toTileOps,
+        llvm::MapVector<Operation *, RecomputeCost> *recomputeCosts = nullptr
+    );
+
+    std::optional<NestCost> measureWithout(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+        ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+        const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> kept
+    );
+
+    std::optional<NestCost> measureAlone(
+        IRRewriter &rewriter, Operation *producer, const SetVector<Operation *> &chain,
+        const DenseSet<TilingInterface> &toTileOps
+    );
+
+    void decideConvProducersByProbe(
+        IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+        ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+        const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> &producerOps,
+        ArrayRef<OpFoldResult> tileSizes
     );
 
     TileFit fitTileToMemory(
@@ -2837,15 +2901,15 @@ estimateFusedResultElements(tensor::ExtractSliceOp slice, Operation *producer) {
     return elements;
 }
 
-static bool
-costsMoreToRecompute(OpResult producerResult, tensor::ExtractSliceOp slice, int64_t sliceCount) {
+static std::optional<RecomputeCost>
+estimateRecomputeCost(OpResult producerResult, tensor::ExtractSliceOp slice, int64_t sliceCount) {
     Operation *producer = producerResult.getOwner();
     Operation *principal = producer;
     if (isMarkedFuseGroup(producer))
         principal = getFuseGroupPrincipalOpBackward(producer);
     if (!isa_and_present<linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp>(principal) ||
         principal->getNumResults() != 1)
-        return false;
+        return std::nullopt;
 
     auto conv = cast<linalg::LinalgOp>(principal);
     auto input = dyn_cast<RankedTensorType>(conv.getDpsInputs().front().getType());
@@ -2856,13 +2920,13 @@ costsMoreToRecompute(OpResult producerResult, tensor::ExtractSliceOp slice, int6
         !weight.getElementType().isInteger(8) || !result || !result.hasStaticShape() ||
         !isa<IntegerType>(result.getElementType()) || !convResult || !convResult.hasStaticShape() ||
         result.getNumElements() <= 0 || result.getNumElements() != convResult.getNumElements())
-        return false;
+        return std::nullopt;
 
     double macsPerElement = 1;
     auto ranges = conv.getStaticLoopRanges();
     for (auto [extent, iterator] : llvm::zip_equal(ranges, conv.getIteratorTypesArray())) {
         if (extent <= 0)
-            return false;
+            return std::nullopt;
         if (iterator == utils::IteratorType::reduction)
             macsPerElement *= static_cast<double>(extent);
     }
@@ -2870,21 +2934,29 @@ costsMoreToRecompute(OpResult producerResult, tensor::ExtractSliceOp slice, int6
     auto fusedElements = estimateFusedResultElements(slice, producer);
     double dmaRate = TorqHw::get().getDmaThroughputBytesPerCycle();
     if (!fusedElements || !(dmaRate > 0))
-        return false;
+        return std::nullopt;
     double elements = static_cast<double>(result.getNumElements());
     // Use peak compute throughput and charge a full write + reload. These favor retaining
     // fusion when a decision is close. This model does not include weight reloads or DMA overlap.
     constexpr double int8MacsPerSliceCycle = 256;
     double macRate = int8MacsPerSliceCycle * sliceCount;
     if (!(macRate > 0))
-        return false;
+        return std::nullopt;
     double recomputeCycles = std::max(0.0, *fusedElements - elements) * macsPerElement / macRate;
     double dmaCycles = 2 * elements * result.getElementTypeBitWidth() / (8 * dmaRate);
-    bool reject = recomputeCycles > dmaCycles;
+    return RecomputeCost{principal, *fusedElements / elements, recomputeCycles, dmaCycles};
+}
+
+static bool
+costsMoreToRecompute(OpResult producerResult, tensor::ExtractSliceOp slice, int64_t sliceCount) {
+    std::optional<RecomputeCost> cost = estimateRecomputeCost(producerResult, slice, sliceCount);
+    if (!cost)
+        return false;
+    bool reject = cost->recomputeCycles > cost->xramCycles;
     LLVM_DEBUG(
-        llvm::dbgs() << "  cost-aware producer fusion: " << principal->getName() << ", work factor "
-                     << *fusedElements / elements << ", recompute " << recomputeCycles
-                     << " cycles vs XRAM " << dmaCycles
+        llvm::dbgs() << "  cost-aware producer fusion: " << cost->principal->getName()
+                     << ", work factor " << cost->workFactor << ", recompute "
+                     << cost->recomputeCycles << " cycles vs XRAM " << cost->xramCycles
                      << " cycles: " << (reject ? "reject" : "keep") << "\n"
     );
     return reject;
@@ -3027,11 +3099,213 @@ std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> TileAndFusePass::fuse
     return fuseAndDoNotYieldProducer;
 }
 
+// The iterations of a loop with constant bounds, or nullopt.
+static std::optional<int64_t> loopTrips(OpFoldResult lb, OpFoldResult ub, OpFoldResult step) {
+    auto l = getConstantIntValue(lb), u = getConstantIntValue(ub), s = getConstantIntValue(step);
+    if (!l || !u || !s || *s <= 0)
+        return std::nullopt;
+    return (*u - *l + *s - 1) / *s;
+}
+
+// The iterations of the loops around `op`, up to and including `outer`.
+static std::optional<double> tripsAround(Operation *op, Operation *outer) {
+    double trips = 1;
+    for (Operation *parent = op->getParentOp(); parent; parent = parent->getParentOp()) {
+        if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+            auto n = loopTrips(forOp.getLowerBound(), forOp.getUpperBound(), forOp.getStep());
+            if (!n)
+                return std::nullopt;
+            trips *= static_cast<double>(*n);
+        }
+        else if (auto forall = dyn_cast<scf::ForallOp>(parent)) {
+            for (auto [lb, ub, step] : llvm::zip_equal(
+                     forall.getMixedLowerBound(), forall.getMixedUpperBound(), forall.getMixedStep()
+                 )) {
+                auto n = loopTrips(lb, ub, step);
+                if (!n)
+                    return std::nullopt;
+                trips *= static_cast<double>(*n);
+            }
+        }
+        if (parent == outer)
+            break;
+    }
+    return trips;
+}
+
+static double typeBytes(RankedTensorType type) {
+    return static_cast<double>(type.getNumElements()) * type.getElementTypeBitWidth() / 8;
+}
+
+// The MACs of a whole conv or matmul (any linalg op with reductions but a pool).
+static double opMacs(Operation *op) {
+    auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
+    if (!linalgOp || linalgOp.getNumReductionLoops() == 0 ||
+        isa<linalg::PoolingNchwMaxOp, linalg::PoolingNhwcMaxOp, linalg::PoolingNchwSumOp,
+            linalg::PoolingNhwcSumOp>(op))
+        return 0;
+    double macs = 1;
+    for (int64_t extent : linalgOp.getStaticLoopRanges()) {
+        if (ShapedType::isDynamic(extent) || extent <= 0)
+            return 0;
+        macs *= static_cast<double>(extent);
+    }
+    return macs;
+}
+
+// True for the result of a broadcast (e.g. a bias spread over the whole output): a linalg op
+// without reductions whose inputs are much smaller than its result.
+static bool isBroadcastResult(Value value) {
+    auto linalgOp = value.getDefiningOp<linalg::LinalgOp>();
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!linalgOp || linalgOp.getNumReductionLoops() != 0 || !type || !type.hasStaticShape())
+        return false;
+    int64_t inputElements = 0;
+    for (Value input : linalgOp.getDpsInputs()) {
+        auto inputType = dyn_cast<RankedTensorType>(input.getType());
+        if (inputType && inputType.hasStaticShape())
+            inputElements += inputType.getNumElements();
+    }
+    return isa<linalg::BroadcastOp>(linalgOp.getOperation()) ||
+           inputElements * 4 <= type.getNumElements();
+}
+
+// The cycles of the ops of `producerOps` outside `covered`, each run on its own: its compute, and
+// a write and a read of its result (once per fuse group).
+static double producersAloneCycles(
+    const SetVector<Operation *> &producerOps, const llvm::SmallPtrSetImpl<Operation *> &covered,
+    double dmaRate, double macRate
+) {
+    double cycles = 0;
+    for (Operation *op : producerOps) {
+        if (covered.contains(op))
+            continue;
+        cycles += opMacs(op) / macRate;
+        if (isMarkedFuseGroup(op) && !isFuseGroupOutput(op))
+            continue;
+        for (Value result : op->getResults()) {
+            auto type = dyn_cast<RankedTensorType>(result.getType());
+            if (type && type.hasStaticShape())
+                cycles += 2 * typeBytes(type) / dmaRate;
+        }
+    }
+    return cycles;
+}
+
+// The fewest bytes any tiling of `root` and `fused` can read: each tensor they use from outside,
+// once. Inits, empties and broadcasts are not read, as in measureNestReadBytes.
+static double minReadBytes(Operation *root, const llvm::SmallPtrSetImpl<Operation *> &fused) {
+    llvm::DenseSet<Value> seen;
+    double bytes = 0;
+    SmallVector<Operation *> ops(fused.begin(), fused.end());
+    ops.push_back(root);
+    for (Operation *op : ops) {
+        auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+        for (Value operand : op->getOperands()) {
+            auto type = dyn_cast<RankedTensorType>(operand.getType());
+            Operation *def = operand.getDefiningOp();
+            if (!type || !type.hasStaticShape() || (def && (def == root || fused.contains(def))) ||
+                (dps && llvm::is_contained(dps.getDpsInits(), operand)) ||
+                isa_and_present<tensor::EmptyOp>(def) || isBroadcastResult(operand) ||
+                !seen.insert(operand).second)
+                continue;
+            bytes += typeBytes(type);
+        }
+    }
+    return bytes;
+}
+
+// True when `value` is defined outside the loop nest `outer`.
+static bool isOutsideNest(Value value, Operation *outer) {
+    Operation *owner = value.getDefiningOp();
+    if (!owner)
+        owner = cast<BlockArgument>(value).getOwner()->getParentOp();
+    return !outer->isAncestor(owner);
+}
+
+// True when `a` and `b` take the same tile of the same tensor in the same block.
+static bool isSameSlice(tensor::ExtractSliceOp a, tensor::ExtractSliceOp b) {
+    return a.getSource() == b.getSource() && a->getBlock() == b->getBlock() &&
+           llvm::equal(a.getMixedOffsets(), b.getMixedOffsets()) &&
+           llvm::equal(a.getMixedSizes(), b.getMixedSizes()) &&
+           llvm::equal(a.getMixedStrides(), b.getMixedStrides());
+}
+
+// The bytes `slice`, in the loop nest `outer`, loads from outside the nest at each iteration, at
+// the sizes of the first one. Nothing when its source is inside the nest, empty or a broadcast,
+// when it only gives an op its output buffer, or when a slice of `counted` already loads the same
+// tile (several ops of a group take it). Nullopt when a size is unknown.
+static std::optional<double> sliceReadBytes(
+    tensor::ExtractSliceOp slice, Operation *outer, SmallVectorImpl<tensor::ExtractSliceOp> &counted
+) {
+    bool onlyInit = llvm::all_of(slice->getUses(), [](OpOperand &use) {
+        auto dps = dyn_cast<DestinationStyleOpInterface>(use.getOwner());
+        return dps && dps.isDpsInit(&use);
+    });
+    if (!isOutsideNest(slice.getSource(), outer) || onlyInit ||
+        slice.getSource().getDefiningOp<tensor::EmptyOp>() ||
+        isBroadcastResult(slice.getSource()) ||
+        llvm::any_of(counted, [&](auto other) { return isSameSlice(slice, other); }))
+        return 0.0;
+    counted.push_back(slice);
+    double elements = 1;
+    for (OpFoldResult size : slice.getMixedSizes()) {
+        FailureOr<int64_t> extent = computeSizeAtFirstIteration(size);
+        if (failed(extent) || *extent <= 0)
+            return std::nullopt;
+        elements *= static_cast<double>(*extent);
+    }
+    return elements * slice.getSourceType().getElementTypeBitWidth() / 8;
+}
+
+// The bytes `op`, in the loop nest `outer`, reads whole from outside the nest (e.g. weights).
+static double wholeReadBytes(Operation *op, Operation *outer) {
+    auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+    double bytes = 0;
+    for (Value operand : op->getOperands()) {
+        auto type = dyn_cast<RankedTensorType>(operand.getType());
+        bool init = dps && llvm::is_contained(dps.getDpsInits(), operand);
+        if (type && type.hasStaticShape() && isOutsideNest(operand, outer) && !init &&
+            !operand.getDefiningOp<tensor::EmptyOp>() && !isBroadcastResult(operand))
+            bytes += typeBytes(type);
+    }
+    return bytes;
+}
+
+// True for the ops that only build the loop nest structure: they read no data.
+static bool isNestStructureOp(Operation *op) {
+    return isa<
+        scf::ForOp, scf::ForallOp, scf::YieldOp, scf::InParallelOp, tensor::InsertSliceOp,
+        tensor::ParallelInsertSliceOp, tensor::EmptyOp, tensor::DimOp>(op);
+}
+
+// The bytes the loop nest `outer` reads from outside it: the slices of outside tensors, and the
+// outside tensors that ops use whole, times the iterations of the loops around them.
+static std::optional<double> measureNestReadBytes(Operation *outer) {
+    double bytes = 0;
+    SmallVector<tensor::ExtractSliceOp> counted;
+    WalkResult walk = outer->walk([&](Operation *op) {
+        if (op == outer || isNestStructureOp(op))
+            return WalkResult::advance();
+        auto slice = dyn_cast<tensor::ExtractSliceOp>(op);
+        std::optional<double> perTrip = slice ? sliceReadBytes(slice, outer, counted)
+                                              : std::optional<double>(wholeReadBytes(op, outer));
+        std::optional<double> trips = tripsAround(op, outer);
+        if (!perTrip || !trips)
+            return WalkResult::interrupt();
+        bytes += *perTrip * *trips;
+        return WalkResult::advance();
+    });
+    if (walk.wasInterrupted())
+        return std::nullopt;
+    return bytes;
+}
+
 // an SCFTileAndFuseOptions::ControlFnTy for the max-producers fuse mode.
 std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> fuseControlMaxProducers(
     IRRewriter &rewriter, std::optional<llvm::SetVector<Operation *> *> producerOps,
     mlir::tensor::ExtractSliceOp candidateSliceOp, OpResult producerOpResult,
-    bool isDestinationOperand, int64_t sliceCount
+    bool isDestinationOperand, int64_t sliceCount, ConvFusionDecisions *convDecisions
 ) {
     Operation *producerOp = producerOpResult.getOwner();
 
@@ -3127,8 +3401,16 @@ std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> fuseControlMaxProduce
 
     if (distance && *distance <= 0)
         return doNotFuse();
-    if (!clDisableCostAwareFusion && !isDestinationOperand &&
-        costsMoreToRecompute(producerOpResult, candidateSliceOp, sliceCount))
+    if (convDecisions) {
+        if (convDecisions->rejected.contains(producerOp))
+            return doNotFuse();
+        if (convDecisions->recompute && !isDestinationOperand) {
+            if (auto cost = estimateRecomputeCost(producerOpResult, candidateSliceOp, sliceCount))
+                (*convDecisions->recompute)[producerOp] = *cost;
+        }
+    }
+    else if (!clDisableCostAwareFusion && !isDestinationOperand &&
+             costsMoreToRecompute(producerOpResult, candidateSliceOp, sliceCount))
         return doNotFuse();
     setSourcesDistance(producerOp, distance);
 
@@ -3197,7 +3479,7 @@ FailureOr<scf::SCFTileAndFuseResult> TileAndFusePass::tileAndFuseToSize(
                               OpResult producerOpResult, bool isDestinationOperand) {
             return fuseControlMaxProducers(
                 rewriter, producerOps, candidateSliceOp, producerOpResult, isDestinationOperand,
-                this->sliceCount
+                this->sliceCount, probeConvFusion() ? &convDecisions_ : nullptr
             );
         };
         break;
@@ -3641,6 +3923,257 @@ void TileAndFusePass::refitWithoutUnfusedProducers(
     tileBudgetPercent_ = savedBudgetPercent;
 }
 
+// Restores kSingleSliceAttr on the ops of a function as it was when constructed: the fits of the
+// probe set and remove it.
+class SingleSliceAttrs {
+  public:
+    explicit SingleSliceAttrs(Operation *funcOp) : funcOp_(funcOp) {
+        funcOp->walk([&](Operation *op) {
+            if (op->hasAttr(kSingleSliceAttr))
+                ops_.push_back(op);
+        });
+    }
+    void restore() {
+        funcOp_->walk([](Operation *op) { op->removeAttr(kSingleSliceAttr); });
+        for (Operation *op : ops_)
+            op->setAttr(kSingleSliceAttr, UnitAttr::get(op->getContext()));
+    }
+
+  private:
+    Operation *funcOp_;
+    SmallVector<Operation *> ops_;
+};
+
+// Tiles `tiOp` to `tileSizes`, measures the cost of its loop nest (each int8 conv producer's
+// recompute cost goes to `recomputeCosts` if given), and throws the nest away.
+std::optional<NestCost> TileAndFusePass::measureTiling(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainSizes,
+    ArrayRef<OpFoldResult> tileSizes, TileAndFuseProducersFuseMode fuseMode,
+    SetVector<Operation *> &producerOps, const DenseSet<TilingInterface> &toTileOps,
+    llvm::MapVector<Operation *, RecomputeCost> *recomputeCosts
+) {
+    llvm::MapVector<Operation *, RecomputeCost> recompute;
+    convDecisions_.recompute = &recompute;
+    FailureOr<scf::SCFTileAndFuseResult> tiled = tileAndFuseToSize(
+        rewriter, tiOp, iterDomainSizes, SmallVector<OpFoldResult>(tileSizes), fuseMode,
+        &producerOps, toTileOps
+    );
+    convDecisions_.recompute = nullptr;
+    if (failed(tiled) || tiled->loops.empty() || !tiled->loops.front()->use_empty())
+        return std::nullopt;
+    std::optional<double> bytes = measureNestReadBytes(tiled->loops.front());
+    std::optional<double> tiles = tripsAround(
+        tiled->loops.back()->getRegion(0).front().getTerminator(), tiled->loops.front()
+    );
+    NestCost cost;
+    cost.tiles = std::max(1.0, tiles.value_or(1.0));
+    cost.macs = opMacs(tiOp);
+    for (Operation *producer : tiled->fusedProducers) {
+        cost.macs += opMacs(producer);
+        cost.fused.insert(producer);
+    }
+    recompute.remove_if([&](auto &entry) { return !cost.fused.contains(entry.first); });
+    for (auto &entry : recompute)
+        cost.recompute += entry.second.recomputeCycles;
+    if (recomputeCosts)
+        *recomputeCosts = std::move(recompute);
+    rewriter.eraseOp(tiled->loops.front());
+    if (!bytes)
+        return std::nullopt;
+    cost.reads = *bytes;
+    return cost;
+}
+
+// The cost of the tile loop of `tiOp` when it fuses only `kept`, at the tile it then fits.
+std::optional<NestCost> TileAndFusePass::measureWithout(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+    ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+    const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> kept
+) {
+    TilingInfo tilingInfo = getTilingInfo(tiOp, this->sliceCount);
+    applyMatmulTilingHeuristics(tilingInfo, tiOp, iterDomainConstSizes, kept);
+    applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
+    tileBudgetPercent_ =
+        getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
+    SmallVector<OpFoldResult> offsets(iterDomainOffsets), sizes(iterDomainSizes);
+    SmallVector<Operation *> heavyConvs;
+    TileFit fit =
+        fitSliceTile(tiOp, kept, tilingInfo, iterDomainConstSizes, heavyConvs, offsets, sizes);
+    fit = finishTileFit(
+        tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, kept, tilingInfo,
+        heavyConvs, fit, offsets, sizes
+    );
+    if (fit != TileFit::FitsShrunk || llvm::equal(sizes, iterDomainSizes))
+        return std::nullopt;
+    return measureTiling(
+        rewriter, tiOp, iterDomainSizes, sizes, TileAndFuseProducersFuseMode::MaxProducers, kept,
+        toTileOps
+    );
+}
+
+// The cost of `producer` tiled alone, fusing its pattern group and `chain` (the producers the
+// consumer loop fused only through it).
+std::optional<NestCost> TileAndFusePass::measureAlone(
+    IRRewriter &rewriter, Operation *producer, const SetVector<Operation *> &chain,
+    const DenseSet<TilingInterface> &toTileOps
+) {
+    auto tiOp = dyn_cast<TilingInterface>(producer);
+    if (!tiOp)
+        return std::nullopt;
+    auto [domainOffsets, domainSizes, domainStrides] =
+        getOffsetsSizesAndStrides(tiOp.getIterationDomain(rewriter));
+    std::optional<SmallVector<int64_t>> constSizes = getConstantIntValues(domainSizes);
+    if (!constSizes)
+        return std::nullopt;
+    // The consumer loop may have left out pattern members it read whole (e.g. the weight sum of
+    // a zero-point correction), which this tile can cut: collect each group in a fresh set, as
+    // updatePatternProducers stops at ops already in its set.
+    SetVector<Operation *> groupOps;
+    updatePatternProducers(tiOp, groupOps);
+    for (Operation *op : chain) {
+        SetVector<Operation *> members;
+        if (auto chainOp = dyn_cast<TilingInterface>(op))
+            updatePatternProducers(chainOp, members);
+        groupOps.insert(op);
+        groupOps.insert(members.begin(), members.end());
+    }
+    TilingInfo tilingInfo = getTilingInfo(tiOp, this->sliceCount);
+    applyMatmulTilingHeuristics(tilingInfo, tiOp, *constSizes, groupOps);
+    applySliceAlignedTiles(tilingInfo, tiOp, *constSizes, this->sliceCount);
+    tileBudgetPercent_ =
+        getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
+    SmallVector<OpFoldResult> offsets(domainOffsets), sizes(domainSizes);
+    SmallVector<Operation *> heavyConvs;
+    TileFit fit = fitSliceTile(tiOp, groupOps, tilingInfo, *constSizes, heavyConvs, offsets, sizes);
+    fit = finishTileFit(
+        tiOp, domainOffsets, domainSizes, *constSizes, groupOps, tilingInfo, heavyConvs, fit,
+        offsets, sizes
+    );
+    if (fit == TileFit::FitsUnchanged || llvm::equal(sizes, domainSizes)) {
+        // Untiled, the group reads each of its inputs once.
+        NestCost cost;
+        groupOps.insert(producer);
+        for (Operation *op : groupOps) {
+            cost.macs += opMacs(op);
+            cost.fused.insert(op);
+            for (Value operand : op->getOperands()) {
+                auto type = dyn_cast<RankedTensorType>(operand.getType());
+                Operation *def = operand.getDefiningOp();
+                if (type && type.hasStaticShape() && !(def && groupOps.contains(def)) &&
+                    !operand.getDefiningOp<tensor::EmptyOp>())
+                    cost.reads += typeBytes(type);
+            }
+        }
+        return cost;
+    }
+    if (fit != TileFit::FitsShrunk)
+        return std::nullopt;
+    return measureTiling(
+        rewriter, tiOp, domainSizes, sizes, TileAndFuseProducersFuseMode::MaxProducers, groupOps,
+        toTileOps
+    );
+}
+
+// Decides, for each int8 conv producer that the tile loop of `tiOp` fuses at `tileSizes`, whether
+// to keep it fused: compares the loop as it is with the loop fitted without the producer plus the
+// producer tiled alone (plus the write of its result). A loop costs the longer of its DMA and its
+// compute, which overlap, plus the shorter of the two for one tile (the first tile's load and the
+// last tile's store, or its compute, run alone). Its compute includes the recompute of the
+// overlap of its producers' tiles: dropping a producer also drops the producers fused through it,
+// and changes the tiles of the others. Producers cheaper apart go to convDecisions_.rejected.
+void TileAndFusePass::decideConvProducersByProbe(
+    IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+    ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+    const DenseSet<TilingInterface> &toTileOps, SetVector<Operation *> &producerOps,
+    ArrayRef<OpFoldResult> tileSizes
+) {
+    convDecisions_.rejected.clear();
+    llvm::MapVector<Operation *, RecomputeCost> recompute;
+    std::optional<NestCost> fused = measureTiling(
+        rewriter, tiOp, iterDomainSizes, tileSizes, TileAndFuseProducersFuseMode::MaxProducers,
+        producerOps, toTileOps, &recompute
+    );
+    double dmaRate = TorqHw::get().getDmaThroughputBytesPerCycle();
+    double macRate = 256.0 * std::max<int64_t>(1, this->sliceCount);
+    if (!fused || recompute.empty() || !(dmaRate > 0))
+        return;
+    auto loopCycles = [&](double reads, double writes, const NestCost &nest) {
+        double dma = (reads + writes) / dmaRate;
+        double compute = nest.macs / macRate + nest.recompute;
+        return std::max(dma, compute) + std::min(dma, compute) / nest.tiles;
+    };
+    double consumerWrite = 0;
+    for (Value result : tiOp->getResults()) {
+        if (auto type = dyn_cast<RankedTensorType>(result.getType()); type && type.hasStaticShape())
+            consumerWrite += typeBytes(type);
+    }
+
+    SingleSliceAttrs singleSlice(tiOp->getParentOfType<func::FuncOp>());
+    int savedBudgetPercent = tileBudgetPercent_;
+    SetVector<Operation *> required;
+    updatePatternProducers(tiOp, required);
+    double minReads = minReadBytes(tiOp.getOperation(), fused->fused);
+    // The producers an option leaves out of its loops run on their own later
+    double fusedCycles = loopCycles(fused->reads, consumerWrite, *fused) +
+                         producersAloneCycles(producerOps, fused->fused, dmaRate, macRate);
+    for (auto &[producer, analytic] : recompute) {
+        // Recomputing costs more than the write and read back of the result: reject without
+        // probing (the probe agreed on 30 of 31 such producers)
+        if (analytic.recomputeCycles > analytic.xramCycles) {
+            LLVM_DEBUG(llvm::dbgs() << "  probe: " << producer->getName() << " analytic reject\n");
+            convDecisions_.rejected.insert(producer);
+            continue;
+        }
+        // Apart can't cost less than reading each outside tensor once, plus writing and reading
+        // back the producer's result and writing the consumer's, nor less than the compute of
+        // both loops. So it saves at most fusedCycles - floorCycles: probe only when positive.
+        double resultBytes = typeBytes(cast<RankedTensorType>(producer->getResult(0).getType()));
+        double floorCycles =
+            std::max((minReads + 2 * resultBytes + consumerWrite) / dmaRate, fused->macs / macRate);
+        if (fusedCycles <= floorCycles) {
+            LLVM_DEBUG(llvm::dbgs() << "  probe: " << producer->getName() << " keep (floor)\n");
+            continue;
+        }
+        llvm::SmallPtrSet<Operation *, 8> dropped;
+        dropped.insert(producer);
+        SetVector<Operation *> kept =
+            producersReachableWithout(tiOp.getOperation(), producerOps, dropped, required);
+        SetVector<Operation *> chain;
+        for (Operation *op : producerOps) {
+            if (op != producer && !kept.contains(op))
+                chain.insert(op);
+        }
+        std::optional<NestCost> without = measureWithout(
+            rewriter, tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, toTileOps,
+            kept
+        );
+        std::optional<NestCost> alone = measureAlone(rewriter, producer, chain, toTileOps);
+        singleSlice.restore();
+        tileBudgetPercent_ = savedBudgetPercent;
+        if (!without || !alone) {
+            LLVM_DEBUG(llvm::dbgs() << "  probe: " << producer->getName() << " unknown\n");
+            continue;
+        }
+        llvm::SmallPtrSet<Operation *, 16> apartCovered(
+            without->fused.begin(), without->fused.end()
+        );
+        apartCovered.insert(alone->fused.begin(), alone->fused.end());
+        apartCovered.insert(producer);
+        double apartCycles = loopCycles(without->reads, consumerWrite, *without) +
+                             loopCycles(alone->reads, resultBytes, *alone) +
+                             producersAloneCycles(producerOps, apartCovered, dmaRate, macRate);
+        bool reject = apartCycles < fusedCycles;
+        LLVM_DEBUG(
+            llvm::dbgs() << "  probe: " << producer->getName() << " fused " << fusedCycles
+                         << " cycles (" << fused->tiles << " tiles) vs apart " << apartCycles
+                         << " cycles (" << without->tiles << " + " << alone->tiles
+                         << " tiles): " << (reject ? "reject" : "keep") << "\n"
+        );
+        if (reject)
+            convDecisions_.rejected.insert(producer);
+    }
+}
+
 void TileAndFusePass::tileAndFuse(
     TilingInterface tiOp, const DenseSet<TilingInterface> &toTileOps
 ) {
@@ -3790,6 +4323,13 @@ void TileAndFusePass::tileAndFuse(
         tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, producerOps, tilingInfo,
         heavyConvs, tileFit, tileOffsets, tileSizes
     );
+    llvm::scope_exit clearConvDecisions([&] { convDecisions_.rejected.clear(); });
+    if (probeConvFusion() && fuseMode == TileAndFuseProducersFuseMode::MaxProducers &&
+        tileFit == TileFit::FitsShrunk)
+        decideConvProducersByProbe(
+            rewriter, tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, toTileOps,
+            producerOps, tileSizes
+        );
     if (!clDisableRefitUnfusedProducers && fuseMode == TileAndFuseProducersFuseMode::MaxProducers)
         refitWithoutUnfusedProducers(
             rewriter, tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, toTileOps,

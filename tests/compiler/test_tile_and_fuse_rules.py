@@ -84,13 +84,18 @@ def _two_int8_convs(channels):
 def test_cost_aware_conv_producer_fusion(torq_compiler, tmp_path, channels, cost_check, fused):
     # At 128 channels the tiles are shorter and repeating their halos costs
     # more than materializing the producer. At 64 channels fusion still pays.
-    flags = ["--torq-hw=SL2610", "--mlir-disable-threading"]
+    # The recompute cost check alone, without the probe that decides by default.
+    flags = ["--torq-hw=SL2610", "--mlir-disable-threading", "--torq-disable-tnf-probe-conv-fusion"]
     if not cost_check:
         flags.append("--torq-disable-tnf-cost-aware-fusion")
     dump = dispatch_dump_after(
         torq_compiler, tmp_path, _two_int8_convs(channels), "torq-tile-and-fuse", flags=flags
     )
+    assert _convs_in_one_tile_loop(dump) == fused, dump
 
+
+def _convs_in_one_tile_loop(dump):
+    """True when the two convs of `dump` are in the same outer tile loop."""
     # Compare the outer tile-loop identity, not just the nesting depth: the
     # fused producer can sit in an additional halo-computation loop.
     loops = []
@@ -105,7 +110,21 @@ def test_cost_aware_conv_producer_fusion(torq_compiler, tmp_path, channels, cost
             assert loops, dump
             conv_loops.append(loops[0][1])
     assert len(conv_loops) == 2, dump
-    assert (conv_loops[0] == conv_loops[1]) == fused, dump
+    return conv_loops[0] == conv_loops[1]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("channels, fused", [(32, True), (128, False)])
+def test_probe_conv_producer_fusion(torq_compiler, tmp_path, channels, fused):
+    # By default, TileAndFuse tiles the loop with and without each int8 conv
+    # producer. At 32 channels it compares both options and keeps the first
+    # conv fused. At 128 channels it rejects it without tiling, as the
+    # recompute costs more than the round trip through XRAM.
+    flags = ["--torq-hw=SL2610", "--mlir-disable-threading"]
+    dump = dispatch_dump_after(
+        torq_compiler, tmp_path, _two_int8_convs(channels), "torq-tile-and-fuse", flags=flags
+    )
+    assert _convs_in_one_tile_loop(dump) == fused, dump
 
 
 # First layer of a CNN: 3 input channels, pad 1. Tile-and-fuse splits the 32
