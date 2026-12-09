@@ -21,6 +21,11 @@ GELU_MODEL = "gelu-gemma.mlir"
 # tiles, each one into the result of the last.
 MBV2_BLOCKS12_CASE = "mbv2_blocks_1_2_112x112x16"
 
+# A conv and the stride-2 max pool that reads it (tests/testdata/keras_ops/conv_maxpool.py). On
+# SL2610 each slice of the pool reads its channels of the conv output from XRAM, and pads them from
+# 21x21 to 22x22.
+CONV_MAXPOOL_CASE = "conv2d_k3x3_same_21x21x8_oc16_maxpool_k3x3_s2x2_valid"
+
 # A matmul that SL2610 splits on rows over the two slices, with a tail tile of 2 rows. The tail
 # tile reads its init from the result of the 56 rows before it.
 MATMUL_TAIL_MODEL = MODELS_DIR / "tosa_ops" / "matmul-in-int8-out-int32-noalign.mlir"
@@ -72,9 +77,15 @@ def dispatch_after(torq_compiler, tmp_path, model, hw, pass_arg, extra_flags):
     return dispatches_after(torq_compiler, tmp_path, model, hw, pass_arg, extra_flags)[-1]
 
 
-@pytest.fixture(params=[p for p in keras_ops_cases() if p.values[0].name == MBV2_BLOCKS12_CASE])
+def keras_case(name):
+    """The pytest params of the keras_ops case `name`."""
+    return [p for p in keras_ops_cases() if p.values[0].name == name]
+
+
+@pytest.fixture(params=keras_case(MBV2_BLOCKS12_CASE))
 def case_config(request):
-    """The keras_ops case of MBV2_BLOCKS12_CASE, for the tflite_mlir_model_file fixture."""
+    """The keras_ops case of MBV2_BLOCKS12_CASE, or the one a test parametrizes, for the
+    tflite_mlir_model_file fixture."""
     data = request.param.data
     return {
         "_case": data,
@@ -147,3 +158,21 @@ def test_tile_chain_read_by_the_next_tile_stays_in_xram(torq_compiler, tmp_path)
     assert inserts, "no insert_slice found, so this test proves nothing"
     lram = [t for t in inserts if "mem_space = lram" in t]
     assert not lram, f"inserts into LRAM tensors: {lram}"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case_config", keras_case(CONV_MAXPOOL_CASE), indirect=True)
+def test_pad_of_an_xram_input_is_built_in_lram(torq_compiler, tmp_path, tflite_mlir_model_file):
+    """The pool pads its input: an insert of the input into a fill. The input is in XRAM, so the
+    insert must load it into the fill in LRAM, not store the fill to XRAM, insert there and load
+    the result back."""
+    ir = dispatch_after(
+        torq_compiler, tmp_path, tflite_mlir_model_file.file_path, "SL2610", "torq-fold-convert", []
+    )
+    fills = set(re.findall(r'"torq_hl\.fill".* -> tensor<((?:\d+x)+)', ir))
+    inserts = re.findall(r"= tensor\.insert_slice .* into (tensor<((?:\d+x)+).*>)$", ir, re.M)
+    pads = [t for t, shape in inserts if shape in fills]
+    # Without this, the test would pass even if the pool stopped padding its input.
+    assert pads, "no insert into a fill, so this test proves nothing"
+    xram = [t for t in pads if "mem_space = lram" not in t]
+    assert not xram, f"pads built in XRAM: {xram}"

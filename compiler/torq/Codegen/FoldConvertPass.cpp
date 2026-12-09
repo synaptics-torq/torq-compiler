@@ -1286,6 +1286,10 @@ class KeepConcatInLram : public OpRewritePattern<tensor::InsertSliceOp> {
 // only loaded back to LRAM, FoldRoundTripConversion then removes the last store and the load, so
 // the two stores, the copy in XRAM and the load become one copy in LRAM.
 //
+// %x may also be in XRAM already, without a store, e.g. the channels of a pool input that an
+// earlier loop wrote. The convert then loads %x into its place in %d, and the store of %d, the copy
+// in XRAM and the load of %r go away.
+//
 // Only for a dense %d: the users that read the load of %r then read %d, and the load gave them a
 // dense buffer.
 //
@@ -1307,11 +1311,14 @@ class InsertSliceInLram : public OpRewritePattern<tensor::InsertSliceOp> {
 
         auto sourceStore = getStoreOfLram(op.getSource());
         auto destStore = getStoreOfLram(op.getDest());
-        if (!sourceStore || !destStore) {
+        if (!destStore || (!sourceStore && getEncodingMemorySpace(op.getSourceType()) !=
+                                               torq_hl::MemorySpace::Xram)) {
             return failure();
         }
 
-        auto source = cast<TypedValue<RankedTensorType>>(sourceStore.getInput());
+        auto source = cast<TypedValue<RankedTensorType>>(
+            sourceStore ? sourceStore.getInput() : op.getSource()
+        );
         auto dest = cast<TypedValue<RankedTensorType>>(destStore.getInput());
         if (!source.getType().hasStaticShape() || !dest.getType().hasStaticShape()) {
             return failure();
@@ -1322,17 +1329,20 @@ class InsertSliceInLram : public OpRewritePattern<tensor::InsertSliceOp> {
             return rewriter.notifyMatchFailure(op, "dest is not dense");
         }
 
+        // A source in XRAM is first loaded to a dense LRAM buffer, live with %d during the copy.
         int64_t bytes =
             getEncodedTotalSizeBytes(source.getType()) + getEncodedTotalSizeBytes(dest.getType());
         if (bytes > lramSizeFor(op, lramSize_)) {
             return rewriter.notifyMatchFailure(op, "source and dest do not fit in LRAM together");
         }
 
-        if (sourceStore->getBlock() != op->getBlock() || destStore->getBlock() != op->getBlock()) {
+        if ((sourceStore && sourceStore->getBlock() != op->getBlock()) ||
+            destStore->getBlock() != op->getBlock()) {
             return rewriter.notifyMatchFailure(op, "stores and insert are not in the same block");
         }
-        Operation *first =
-            sourceStore->isBeforeInBlock(destStore) ? sourceStore.getOperation() : destStore;
+        Operation *first = sourceStore && sourceStore->isBeforeInBlock(destStore)
+                               ? sourceStore.getOperation()
+                               : destStore.getOperation();
         for (Operation *it = first->getNextNode(); it != op.getOperation();
              it = it->getNextNode()) {
             if (isa<torq_hl::KernelInterface>(it) && !isa<torq_hl::ConvertOp>(it) &&
