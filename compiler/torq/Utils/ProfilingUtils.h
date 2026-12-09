@@ -25,32 +25,6 @@ namespace mlir::syna::torq {
 inline constexpr llvm::StringLiteral kAsyncDurationAttr = "torq-async-duration-cycles";
 inline constexpr llvm::StringLiteral kAsyncBytesAttr = "torq-async-bytes";
 
-/// Compute MTU (Maximum Transfer Unit) efficiency for AXI burst transfers.
-///
-/// Each AXI burst transfers (1 << mtu) beats of 16 bytes each. Every burst
-/// incurs a fixed setup overhead on the AXI bus:
-///
-///   Cycle 1:   ARVALID  – master sends the address
-///   Cycle 2:   ARREADY  – interconnect / DDR controller accepts the request
-///   Cycle 3-6: DDR latency – row open / column access / data fetch
-///   Cycle 7:   first 16 B data beat arrives
-///   Cycle 8+:  continuous 16 B per cycle
-///
-/// As MTU increases, the setup overhead is amortised over more data beats:
-///
-///   MTU 2  (4 beats)  => [setup] 16B 16B 16B 16B              [setup] ...
-///   MTU 3  (8 beats)  => [setup] 16B 16B 16B 16B 16B 16B 16B 16B  [setup] ...
-///   MTU 4  (16 beats) => [setup] 16B x16                          [setup] ...
-///
-/// MTU efficiency captures this overhead:
-///
-///   mtu_efficiency = 2^mtu / (2^mtu + delta)
-///
-/// where delta models the per-burst setup penalty in beat-equivalent cycles
-/// (address phase + DDR latency). delta is typically in the range [1, 3];
-/// we default to 1.5.
-double mtuEfficiency(unsigned mtu, double delta = 1.5);
-
 // TODO: Currently we model DMA as unidirectional (in or out, not both
 // simultaneously). Once bidirectional DMA support is available, the
 // estimation formula must account for shared bandwidth between

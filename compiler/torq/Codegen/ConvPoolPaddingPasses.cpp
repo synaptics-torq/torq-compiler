@@ -21,6 +21,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -247,8 +248,10 @@ static Value insertConstantRow(
         rewriter, loc, DenseElementsAttr::get(rowType, ArrayRef<Attribute>{fillAttr})
     );
     return tensor::InsertSliceOp::create(
-               rewriter, loc, rowConst.getResult(), buffer, createVector({0, 0, row, 0}, rewriter),
-               createVector(rowShape, rewriter), createVector({1, 1, 1, 1}, rewriter)
+               rewriter, loc, rowConst.getResult(), buffer,
+               getAsIndexOpFoldResult(rewriter.getContext(), {0, 0, row, 0}),
+               getAsIndexOpFoldResult(rewriter.getContext(), rowShape),
+               getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1})
     )
         .getResult();
 }
@@ -434,13 +437,12 @@ class ConvertConvValidPadToSamePadPattern : public OpRewritePattern<TorqConvPool
         int64_t offset_h = has_valid_pad_h ? extractOffsetH : 0;
         int64_t offset_w = has_valid_pad_w ? extractOffsetW : 0;
 
-        auto offsets = createVector({0, 0, offset_h, offset_w}, rewriter);
-        auto sizes = createVector(
-            {output_shape[NCHW::N], output_shape[NCHW::C], output_shape[NCHW::H],
-             output_shape[NCHW::W]},
-            rewriter
+        auto offsets = getAsIndexOpFoldResult(rewriter.getContext(), {0, 0, offset_h, offset_w});
+        auto sizes = getAsIndexOpFoldResult(
+            rewriter.getContext(), {output_shape[NCHW::N], output_shape[NCHW::C],
+                                    output_shape[NCHW::H], output_shape[NCHW::W]}
         );
-        auto slice_strides = createVector({1, 1, 1, 1}, rewriter);
+        auto slice_strides = getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1});
         auto extractSliceOp = tensor::ExtractSliceOp::create(
             rewriter, loc, samepadOp.getOutput(), offsets, sizes, slice_strides
         );
@@ -583,9 +585,11 @@ class AlignEvenKernelStride2PaddingPattern : public OpRewritePattern<TorqConvPoo
 
         auto newOp = createWithPadding(rewriter, op, newInput, newPads, newOutShape, padValue);
         rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
-            op, newOp.getOutput(), createVector(dropOffsets, rewriter),
-            createVector({outShape[0], outShape[1], outShape[2], outShape[3]}, rewriter),
-            createVector({1, 1, 1, 1}, rewriter)
+            op, newOp.getOutput(), getAsIndexOpFoldResult(rewriter.getContext(), dropOffsets),
+            getAsIndexOpFoldResult(
+                rewriter.getContext(), {outShape[0], outShape[1], outShape[2], outShape[3]}
+            ),
+            getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1})
         );
         return success();
     }
@@ -794,13 +798,14 @@ class ConvertOddDimensionStrideConvPattern : public OpRewritePattern<TorqConvPoo
         if (sliceOutput) {
             rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
                 op, newOp.getOutput(),
-                createVector({0, 0, shiftH.firstOutput, shiftW.firstOutput}, rewriter),
-                createVector(
-                    {origOutShape[NCHW::N], origOutShape[NCHW::C], origOutShape[NCHW::H],
-                     origOutShape[NCHW::W]},
-                    rewriter
+                getAsIndexOpFoldResult(
+                    rewriter.getContext(), {0, 0, shiftH.firstOutput, shiftW.firstOutput}
                 ),
-                createVector({1, 1, 1, 1}, rewriter)
+                getAsIndexOpFoldResult(
+                    rewriter.getContext(), {origOutShape[NCHW::N], origOutShape[NCHW::C],
+                                            origOutShape[NCHW::H], origOutShape[NCHW::W]}
+                ),
+                getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1})
             );
         }
         else {
@@ -905,16 +910,15 @@ class ConvertMixedPadPhasePoolPattern : public OpRewritePattern<torq_hl::MaxPool
         extractOffsets[axis] = extractOffset;
         rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
             op, newOp.getOutput(),
-            createVector(
-                {extractOffsets[0], extractOffsets[1], extractOffsets[2], extractOffsets[3]},
-                rewriter
+            getAsIndexOpFoldResult(
+                rewriter.getContext(),
+                {extractOffsets[0], extractOffsets[1], extractOffsets[2], extractOffsets[3]}
             ),
-            createVector(
-                {origOutShape[NCHW::N], origOutShape[NCHW::C], origOutShape[NCHW::H],
-                 origOutShape[NCHW::W]},
-                rewriter
+            getAsIndexOpFoldResult(
+                rewriter.getContext(), {origOutShape[NCHW::N], origOutShape[NCHW::C],
+                                        origOutShape[NCHW::H], origOutShape[NCHW::W]}
             ),
-            createVector({1, 1, 1, 1}, rewriter)
+            getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1})
         );
         return success();
     }
@@ -977,9 +981,12 @@ class LegalizeStride2ConvPadPattern : public OpRewritePattern<TorqConvOp> {
         }
         const auto &e = plan->extractOffset;
         rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
-            op, newOp.getOutput(), createVector({e[0], e[1], e[2], e[3]}, rewriter),
-            createVector({outShape[0], outShape[1], outShape[2], outShape[3]}, rewriter),
-            createVector({1, 1, 1, 1}, rewriter)
+            op, newOp.getOutput(),
+            getAsIndexOpFoldResult(rewriter.getContext(), {e[0], e[1], e[2], e[3]}),
+            getAsIndexOpFoldResult(
+                rewriter.getContext(), {outShape[0], outShape[1], outShape[2], outShape[3]}
+            ),
+            getAsIndexOpFoldResult(rewriter.getContext(), {1, 1, 1, 1})
         );
         return success();
     }

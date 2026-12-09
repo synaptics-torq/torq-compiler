@@ -53,7 +53,7 @@ bool isLayoutConversionTranspose(linalg::TransposeOp transposeOp) {
 Value createZeroFilledTensor(
     OpBuilder &rewriter, Location loc, ArrayRef<int64_t> shape, Type elemType
 ) {
-    auto zero = createZeroConstant(rewriter, loc, elemType);
+    Value zero = arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(elemType));
     auto init = tensor::EmptyOp::create(rewriter, loc, shape, elemType);
     return linalg::FillOp::create(rewriter, loc, ValueRange{zero}, ValueRange{init}).getResult(0);
 }

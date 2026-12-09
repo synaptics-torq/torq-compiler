@@ -19,9 +19,6 @@
 
 namespace mlir::syna::torq {
 
-// Convert a vector of integers to a SmallVector of OpFoldResult
-SmallVector<OpFoldResult> createVector(::llvm::ArrayRef<int64_t> values, PatternRewriter &rewriter);
-
 // return the single operation using the value
 // return nullptr if no user or more than one user
 Operation *getSingleUser(Value value);
@@ -56,8 +53,6 @@ Value createInitTensor(T &srcOp, R &rewriter, RankedTensorType type) {
 // supports dynamic dims, reading their sizes from `shapeSource`, which must have
 // the same shape.
 Value createInitTensor(OpBuilder &builder, Location loc, RankedTensorType type, Value shapeSource);
-
-Value createZeroConstant(OpBuilder &b, Location loc, Type elemTy);
 
 inline bool isBF16(const llvm::APFloat &x) { return &x.getSemantics() == &llvm::APFloat::BFloat(); }
 inline bool isF16(const llvm::APFloat &x) {
@@ -447,11 +442,6 @@ struct FusionPlan {
     }
     bool isFusable() const { return !neededOps.empty(); }
 };
-
-Value cloneAndReplaceToBody(
-    OpBuilder &destBuilder, llvm::SmallVectorImpl<Operation *> &ops, IRMapping &mapping,
-    Block *srcBlock = nullptr, Block *destBlock = nullptr
-);
 
 Value createClonedBlock(
     OpBuilder &builder, FusionPlan &fusionPlan, llvm::SmallVectorImpl<Operation *> &values,

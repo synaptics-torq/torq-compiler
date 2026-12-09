@@ -47,12 +47,12 @@ SmallVector<int64_t> adaptPermToRank(ArrayRef<int64_t> perm4D, int64_t rank);
 
 /// Check if permutation is NCHW→NHWC [0,2,3,1].
 inline bool isNchwToNhwcTranspose(ArrayRef<int64_t> perm) {
-    return Permutation(perm.begin(), perm.end()) == Permutation::nchw2nhwc();
+    return perm.equals(Permutation::nchw2nhwc());
 }
 
 /// Check if permutation is NHWC→NCHW [0,3,1,2].
 inline bool isNhwcToNchwTranspose(ArrayRef<int64_t> perm) {
-    return Permutation(perm.begin(), perm.end()) == Permutation::nhwc2nchw();
+    return perm.equals(Permutation::nhwc2nchw());
 }
 
 /// Check if transpose op is a 4D NCHW↔NHWC layout conversion.

@@ -18,6 +18,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <optional>
 
@@ -35,11 +36,11 @@ namespace torq {
 
 /// @return dividend / divisor rounded upward
 constexpr uint32_t div_ceil(uint32_t dividend, uint32_t divisor) {
-    return (dividend + divisor - 1) / divisor;
+    return llvm::divideCeil(dividend, divisor);
 }
 
 /// @return val rounded upward to alignment a
-constexpr uint32_t align_ceil(uint32_t val, uint32_t a) { return ((val + a - 1) / a) * a; }
+constexpr uint32_t align_ceil(uint32_t val, uint32_t a) { return llvm::alignTo(val, a); }
 
 // C++20 std::midpoint: computes average without overflow
 inline int64_t midpoint(int64_t min, int64_t max) { return min + ((max - min) / 2); }

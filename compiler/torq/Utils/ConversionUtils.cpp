@@ -23,15 +23,6 @@ using namespace mlir;
 
 namespace mlir::syna::torq {
 
-SmallVector<OpFoldResult>
-createVector(::llvm::ArrayRef<int64_t> values, PatternRewriter &rewriter) {
-    SmallVector<OpFoldResult> result;
-    for (int i = 0; i < values.size(); i++) {
-        result.push_back(rewriter.getIndexAttr(values[i]));
-    }
-    return result;
-}
-
 Operation *getSingleUser(Value value) {
     if (!value.hasOneUse())
         return {};
@@ -174,24 +165,6 @@ std::optional<llvm::APFloat> convertFloatToType(llvm::APFloat value, Type type) 
     bool losesInfo = false;
     value.convert(floatType.getFloatSemantics(), llvm::APFloat::rmNearestTiesToEven, &losesInfo);
     return value;
-}
-
-Value createZeroConstant(OpBuilder &b, Location loc, Type elemTy) {
-    TypedAttr attr;
-    if (isa<IndexType>(elemTy)) {
-        // builder helper for index attribute
-        attr = b.getIndexAttr(0);
-    }
-    else if (auto intTy = dyn_cast<IntegerType>(elemTy)) {
-        attr = b.getIntegerAttr(intTy, llvm::APInt::getZero(intTy.getWidth()));
-    }
-    else if (auto fTy = dyn_cast<FloatType>(elemTy)) {
-        attr = FloatAttr::get(fTy, llvm::APFloat(fTy.getFloatSemantics()));
-    }
-    else {
-        llvm_unreachable("unsupported element type for zero constant");
-    }
-    return arith::ConstantOp::create(b, loc, attr).getResult();
 }
 
 template <typename T>
@@ -361,14 +334,9 @@ Value createInitTensorNCHW(Operation *srcOp, PatternRewriter &rewriter) {
 }
 
 Permutation Permutation::reverse() const {
-    Permutation reversePerm(size());
-    for (int i = 0; i < size(); i++) {
-        // find position of i in permutation
-        auto it = std::find(begin(), end(), i);
-        assert(it != end() && "Permutation is not a permutation");
-        reversePerm[i] = std::distance(begin(), it);
-    }
-    return reversePerm;
+    assert(isPermutationVector(*this) && "Permutation is not a permutation");
+    auto inverse = invertPermutationVector(*this);
+    return Permutation(inverse.begin(), inverse.end());
 }
 
 const Permutation &Permutation::hwcf2fchw() {
@@ -608,16 +576,10 @@ SmallVector<int64_t> getMaxPoolInputPadding(Value input, int hDim, int wDim) {
     return SmallVector<int64_t>(4, 0);
 }
 
-Value cloneAndReplaceToBody(
-    OpBuilder &destBuilder, llvm::SmallVectorImpl<Operation *> &ops, IRMapping &mapping,
-    Block *srcBlock, Block *destBlock
-) {
+/// Clone the operations in order and return the final result.
+static Value
+cloneAndReplaceToBody(OpBuilder &destBuilder, ArrayRef<Operation *> ops, IRMapping &mapping) {
     Operation *clonedOp = nullptr;
-    if (srcBlock && destBlock) {
-        for (auto bArg : srcBlock->getArguments()) {
-            mapping.map(bArg, destBlock->getArgument(bArg.getArgNumber()));
-        }
-    }
     for (auto op : ops) {
         clonedOp = destBuilder.clone(*op, mapping);
     }
@@ -749,19 +711,14 @@ Value createClonedBlock(
 }
 
 DenseTypedElementsAttr returnDenseElementAttr(Value constV) {
-    auto op = constV.getDefiningOp<arith::ConstantOp>();
-    if (!op) {
-        return nullptr;
-    }
-    return mlir::dyn_cast<DenseTypedElementsAttr>(op.getValue());
+    return dyn_cast_or_null<DenseTypedElementsAttr>(returnAttr(constV));
 }
 
 Attribute returnAttr(Value constV) {
-    auto op = constV.getDefiningOp<arith::ConstantOp>();
-    if (!op) {
-        return nullptr;
+    if (auto op = constV.getDefiningOp<arith::ConstantOp>()) {
+        return op.getValue();
     }
-    return mlir::dyn_cast<Attribute>(op.getValue());
+    return {};
 }
 
 Value getDefaultBiasScale(

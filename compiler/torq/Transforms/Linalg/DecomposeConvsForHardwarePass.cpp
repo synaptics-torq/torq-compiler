@@ -911,12 +911,10 @@ struct Conv1DtoMatmulPattern : public OpRewritePattern<linalg::Conv1DNcwFcwOp> {
         auto mmTy = RankedTensorType::get({rows, O}, outTy.getElementType());
         Value mmInitEmpty =
             tensor::EmptyOp::create(rewriter, info.loc, mmTy, ValueRange{}).getResult();
-        Value mmInit =
-            linalg::FillOp::create(
-                rewriter, info.loc, createZeroConstant(rewriter, info.loc, mmTy.getElementType()),
-                mmInitEmpty
-            )
-                .getResult(0);
+        Value zero = arith::ConstantOp::create(
+            rewriter, info.loc, rewriter.getZeroAttr(mmTy.getElementType())
+        );
+        Value mmInit = linalg::FillOp::create(rewriter, info.loc, zero, mmInitEmpty).getResult(0);
         Value mm =
             linalg::MatmulOp::create(
                 rewriter, info.loc, TypeRange{mmTy}, ValueRange{flatIn, flatW}, ValueRange{mmInit}

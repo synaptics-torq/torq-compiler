@@ -2660,8 +2660,10 @@ PaddingInfo foldBackwardPadding(
             sizes[wDim] -= right;
 
             tensor::ExtractSliceOp newExtractSliceOp = tensor::ExtractSliceOp::create(
-                rewriter, value.getLoc(), val, createVector(offsets, rewriter),
-                createVector(sizes, rewriter), createVector(strides, rewriter)
+                rewriter, value.getLoc(), val,
+                getAsIndexOpFoldResult(rewriter.getContext(), offsets),
+                getAsIndexOpFoldResult(rewriter.getContext(), sizes),
+                getAsIndexOpFoldResult(rewriter.getContext(), strides)
             );
 
             newExtractOps.push_back(newExtractSliceOp);
