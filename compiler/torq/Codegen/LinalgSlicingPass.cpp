@@ -223,6 +223,37 @@ void peelAndSliceToSize(
     }
 }
 
+// True when `value` is constant-like (see isConstantLikeProducer), also when it
+// is a slice of the result of a tile loop that computes a constant-like tensor.
+// A bias broadcast that several fuse groups share stays out of them, and
+// TileAndFuse can tile it in a loop of its own: the groups then read slices of
+// that loop's result.
+static bool isConstantLikeInput(Value value) {
+    if (isConstantLikeProducer(value))
+        return true;
+    while (auto slice = value.getDefiningOp<tensor::ExtractSliceOp>())
+        value = slice.getSource();
+    auto result = dyn_cast<OpResult>(value);
+    if (!result)
+        return false;
+    unsigned i = result.getResultNumber();
+    // Each iteration writes a constant-like tile into the loop's tensor
+    if (auto forOp = dyn_cast<scf::ForOp>(result.getOwner())) {
+        auto insert = forOp.getYieldedValues()[i].getDefiningOp<tensor::InsertSliceOp>();
+        return insert && insert.getDest() == forOp.getRegionIterArgs()[i] &&
+               isConstantLikeInput(insert.getSource());
+    }
+    if (auto forallOp = dyn_cast<scf::ForallOp>(result.getOwner())) {
+        SmallVector<Operation *> combining =
+            forallOp.getCombiningOps(forallOp.getRegionIterArgs()[i]);
+        return !combining.empty() && llvm::all_of(combining, [](Operation *op) {
+            auto insert = dyn_cast<tensor::ParallelInsertSliceOp>(op);
+            return insert && isConstantLikeInput(insert.getSource());
+        });
+    }
+    return false;
+}
+
 // Follows `value` back through slices and elementwise ops with a single live
 // input and returns the value the chain starts from.
 static Value elementwiseChainSource(Value value) {
@@ -236,7 +267,7 @@ static Value elementwiseChainSource(Value value) {
             break;
         SmallVector<Value> liveInputs;
         for (Value input : linalgOp.getDpsInputs()) {
-            if (!isConstantLikeProducer(input))
+            if (!isConstantLikeInput(input))
                 liveInputs.push_back(input);
         }
         if (liveInputs.size() != 1)
@@ -248,10 +279,11 @@ static Value elementwiseChainSource(Value value) {
 
 // True when the fuse group of `op` contains a residual add: an elementwise op
 // with two live activations from different branches. Bias adds (one live input
-// plus a constant-like broadcast) are safe to slice once constant pipelines are
-// kept out of the group, and so are gates like SiLU's x * sigmoid(x), whose live
-// inputs are elementwise functions of one value. Residual groups still break
-// dominance if pulled into scf.forall (ConvTranspose skip-connects).
+// plus a constant-like broadcast, possibly tiled on its own) are safe to slice
+// once constant pipelines are kept out of the group, and so are gates like
+// SiLU's x * sigmoid(x), whose live inputs are elementwise functions of one
+// value. Residual groups still break dominance if pulled into scf.forall
+// (ConvTranspose skip-connects).
 static bool groupHasResidualAdd(Operation *op, IntegerAttr fuseGroup) {
     bool hasResidualAdd = false;
     op->getParentOp()->walk([&](Operation *candidate) {
@@ -262,7 +294,7 @@ static bool groupHasResidualAdd(Operation *op, IntegerAttr fuseGroup) {
             if (linalg::isElementwise(linalgOp) && linalgOp.getNumDpsInputs() > 1) {
                 SmallVector<Value> sources;
                 for (Value input : linalgOp.getDpsInputs()) {
-                    if (!isConstantLikeProducer(input))
+                    if (!isConstantLikeInput(input))
                         sources.push_back(elementwiseChainSource(input));
                 }
                 if (sources.size() > 1 && !llvm::all_equal(sources)) {

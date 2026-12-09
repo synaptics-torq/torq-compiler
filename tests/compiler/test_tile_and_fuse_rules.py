@@ -400,6 +400,22 @@ def test_silu_gate_is_sliced(torq_compiler, tmp_path):
     assert "scf.forall" in dump, f"the SiLU group was not sliced:\n{dump}"
 
 
+@pytest.mark.ci
+def test_conv_with_tiled_bias_broadcast_is_sliced(torq_compiler, tmp_path):
+    """The two convs share one zero bias. Its broadcast stays out of their fuse
+    groups and is tiled in a loop of its own, so each bias add reads a slice of
+    that loop's result. Taking it for a residual add kept the convs on one
+    slice: VGG16 took 1.24x as long on SL2610."""
+    dump = dispatch_dump_after(
+        torq_compiler, tmp_path, _two_int8_convs(128), "torq-linalg-slicing"
+    )
+    assert re.search(r"scf\.for .*-> \(tensor<1x128x112x112xi32>\)", dump), (
+        f"the bias broadcast has no loop of its own, so this test proves nothing:\n{dump}"
+    )
+    convs = in_forall(dump, "linalg.conv_2d_nchw_fchw")
+    assert convs and all(convs), f"a conv was not sliced:\n{dump}"
+
+
 # Ops that read a table with tensor.extract. "i8-table" is the lookup that ExtractOpPattern lowers
 # to an int8 torq_hl.table: index_cast(x) + 128 into a constant int8 table, on a shape with a
 # dimension that the slices divide evenly. "no-divisible-dim" changes the shape, and "i16-table"
