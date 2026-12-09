@@ -43,11 +43,20 @@ torchvision==0.29.1
 # are provided by the release tarball via iree.pth, not from PyPI).
 decorator==5.2.1
 Jinja2==3.1.4
-typing_extensions==4.16.0
+# litert-torch (Ultralytics LiteRT export) needs xdsl==0.28.0, which requires
+# typing_extensions<4.13.
+typing_extensions==4.12.2
 
 # Used by torq-image-to-tensor (the image extra of the compiler wheel)
 # OpenCV 4.x caps NumPy below 2.3; use 5.0 on macOS with NumPy 2.5.
 opencv-python-headless==5.0.0.93
+ultralytics==8.4.211
+litert-torch==0.10.0
+ai-edge-litert==2.3.0
+ai-edge-quantizer==0.10.1
+# transformers needs typer; typer>=0.29 needs pydantic, whose versions that accept
+# typing_extensions<4.13 have no Python 3.14 wheel (macOS).
+typer<0.29.0
 
 # for diff-tensors.py
 matplotlib==3.10.5

@@ -27,6 +27,7 @@ from pathlib import Path
 
 from torq.testing.comparison import compare_test_results
 from torq.testing.hf import get_hf_model_file
+from torq.testing.yolo import bbox_iou, fixture_data, letterbox
 from torq.testing.versioned_fixtures import versioned_cached_data_fixture
 from torq.testing.engines import compile_with_engine
 
@@ -61,27 +62,6 @@ def _is_yolo26(case: TFLiteLayerCase) -> bool:
 # ============================================================================
 # Image preprocessing / post-processing
 # ============================================================================
-
-def _preprocess_image(img, new_shape=(320, 320)):
-    """Letterbox-resize image to new_shape, return (normalized_float32, pad)."""
-    shape = img.shape[:2]
-    r = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
-    new_unpad = int(round(shape[1] * r)), int(round(shape[0] * r))
-    dw = (new_shape[1] - new_unpad[0]) / 2
-    dh = (new_shape[0] - new_unpad[1]) / 2
-    if shape[::-1] != new_unpad:
-        img = cv2.resize(img, new_unpad, interpolation=cv2.INTER_LINEAR)
-    top    = int(round(dh - 0.1))
-    bottom = int(round(dh + 0.1))
-    left   = int(round(dw - 0.1))
-    right  = int(round(dw + 0.1))
-    img = cv2.copyMakeBorder(img, top, bottom, left, right,
-                             cv2.BORDER_CONSTANT, value=(114, 114, 114))
-    pad = (top / img.shape[0], left / img.shape[1])
-    img = img[..., ::-1][None]           # BGR->RGB, add batch dim [1,H,W,C]
-    img = np.ascontiguousarray(img, dtype=np.float32) / 255.0
-    return img, pad
-
 
 def _dequantize(y, scale, zero_point):
     return (y.astype(np.float32) - zero_point) * scale
@@ -130,26 +110,6 @@ def od_postprocess(outputs, original_img_shape, pad,
     return outs
 
 
-def _bbox_iou(a, b):
-    """Compute IoU between two boxes in [x, y, w, h] format."""
-    ax1, ay1 = a[0], a[1]
-    ax2, ay2 = a[0] + a[2], a[1] + a[3]
-    bx1, by1 = b[0], b[1]
-    bx2, by2 = b[0] + b[2], b[1] + b[3]
-
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-
-    inter = max(0, inter_x2 - inter_x1) * max(0, inter_y2 - inter_y1)
-    area_a = a[2] * a[3]
-    area_b = b[2] * b[3]
-    union = area_a + area_b - inter
-
-    return inter / union if union > 0 else 0.0
-
-
 def compare_od_results(ref_outs, tst_outs, iou_threshold=0.5):
     """Assert detected objects match between two backends."""
     assert ref_outs is not None and len(ref_outs) > 0, \
@@ -170,7 +130,7 @@ def compare_od_results(ref_outs, tst_outs, iou_threshold=0.5):
         if ref_cls != tst_cls:
             print(f"Detection {i}: class mismatch ref={ref_cls} vs tst={tst_cls}")
 
-        iou = _bbox_iou(ref_bbox, tst_bbox)
+        iou = bbox_iou(ref_bbox, tst_bbox)
         if iou < iou_threshold:
             print(f"Detection {i}: bbox IoU={iou:.3f} < {iou_threshold} ref={ref_bbox} tst={tst_bbox}")
             # FIXME: assert here but let's relax for now since some layers have output differences that cause bbox shifts
@@ -187,17 +147,13 @@ def download_yolo_od_model(cache, filename="yolov8n_full_integer_quant_320_od.tf
     ))
 
 
-def _fixture_data(value):
-    return value.data if hasattr(value, "data") else value
-
-
 def _compare_full_od_pair(left_results, right_results, left_name, right_name, model_path, cache,
                           conf_thresh=None):
     """Dequantize, post-process, and compare OD detections between two backends."""
     _, _, _, out_scale, out_zp = get_quant_params(model_path)
 
-    left_raw = _fixture_data(left_results)[0]
-    right_raw = _fixture_data(right_results)[0]
+    left_raw = fixture_data(left_results)[0]
+    right_raw = fixture_data(right_results)[0]
 
     left_out = _dequantize(left_raw, out_scale, out_zp)
     right_out = _dequantize(right_raw, out_scale, out_zp)
@@ -205,7 +161,7 @@ def _compare_full_od_pair(left_results, right_results, left_name, right_name, mo
     image_path = get_hf_model_file(cache, DEFAULT_OD_REPO, "bus.jpg")
     img = cv2.imread(image_path)
     assert img is not None
-    _, pad = _preprocess_image(img)
+    _, pad = letterbox(img)
     original_shape = img.shape[:2]
 
     kwargs = {"conf_thresh": conf_thresh} if conf_thresh is not None else {}
@@ -261,7 +217,7 @@ def yolo_od_input_data(request, tflite_layer_model: TFLiteLayerCase, tweaked_ran
     img = cv2.imread(image_path)
     assert img is not None, f"Could not read {image_path}"
 
-    img_float, _ = _preprocess_image(img)    # [1, 320, 320, 3] float32
+    img_float, _ = letterbox(img)    # [1, 320, 320, 3] float32
 
     if is_int8:
         input_tensor = (img_float / in_scale + in_zp).astype(np.int8)
