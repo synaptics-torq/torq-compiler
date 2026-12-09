@@ -82,7 +82,7 @@ class VirtualBuffer : public VirtualObject {
     // The copy of the contents in the swap space, allocated by the first storing swap-out
     // and kept until the buffer dies; the plan says which swaps move the contents.
     Value swappedOutValue_;
-    Operation *fill_ = nullptr;
+    Operation *fill_;
 
     // Every residency change goes through here to keep VirtualMemory::residentBytes.
     void setPhysical(Value physical);
@@ -90,15 +90,7 @@ class VirtualBuffer : public VirtualObject {
     // The load that last filled the buffer. The original is its only torq_hl.load user,
     // since a fill is the buffer's only write; a repeated one writes the physical alloc.
     Operation *fill() {
-        if (!fill_) {
-            for (Operation *user : value().getUsers()) {
-                if (isa<torq_hl::LoadOp>(user)) {
-                    assert(!fill_ && "a filled buffer has one load");
-                    fill_ = user;
-                }
-            }
-            assert(fill_ && "a filled buffer has a load");
-        }
+        assert(fill_ && "a filled buffer has exactly one load");
         return fill_;
     }
 
@@ -258,9 +250,27 @@ class VirtualMemory {
     }
 };
 
+// The only torq_hl.load user of `buffer`, or null if it has none or several. Looked up when
+// the buffer is registered, before any op is rewritten: processing the load points it at the
+// physical alloc, which is a new one when the buffer moved before its fill.
+static Operation *findOriginalFill(Value buffer) {
+    Operation *fill = nullptr;
+    for (Operation *user : buffer.getUsers()) {
+        if (!isa<torq_hl::LoadOp>(user)) {
+            continue;
+        }
+        if (fill) {
+            return nullptr;
+        }
+        fill = user;
+    }
+    return fill;
+}
+
 VirtualBuffer::VirtualBuffer(VirtualMemory &vm, Value value)
     : VirtualObject(vm, value, /*physical=*/value),
-      size_(getEncodedTotalSizeBytes(cast<MemRefType>(value.getType()))) {
+      size_(getEncodedTotalSizeBytes(cast<MemRefType>(value.getType()))),
+      fill_(findOriginalFill(value)) {
     vm.residentBytes += size_;
 }
 

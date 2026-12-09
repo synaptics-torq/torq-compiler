@@ -1,5 +1,5 @@
-"""PreCalcI8TablePattern, which precomputes an i8-in/i8-out elementwise region into a 256-entry
-lookup table.
+"""PreCalcI8TablePattern, which precomputes an i8-in/i8-or-i16-out elementwise region into a
+256-entry lookup table.
 
 - A region whose activation is read through a broadcast map: the elementwise broadcasts are only
   materialized after OptimizeLinalgForTorq, so the multiply of the ConvNeXt LayerNorm scale reads
@@ -7,8 +7,12 @@ lookup table.
   [1,H,W,C] tensor (the full convnext_tiny then failed LRAM allocation on SL2610).
 - Regions with f32 intermediates (a dequantize, f32 ops, a quantize), which otherwise run on the
   host; a region that gives one value for every input (a fill) or gives the input back (removed).
+- An i8-in/i16-out region, and two chains that share a constant table lookup (such as a GRU
+  sigmoid) so both absorb the lookup and the shared lookup goes away; when another reader
+  cannot fold, the shared lookup stays and is not absorbed.
 - A region one elementwise kernel computes faster than a table, which is kept as ops."""
 
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -136,8 +140,8 @@ def _optimize(torq_compiler, tmp_path, module):
 _DEQ = _unary("d", "arg0", "i8", "f32", _DEQUANTIZE)
 
 
-def _tables(dump):
-    return re.findall(r"tensor\.extract %\S+\[%\S+\] : tensor<256xi8>", dump)
+def _tables(dump, elem="i8"):
+    return re.findall(rf"tensor\.extract %\S+\[%\S+\] : tensor<256x{elem}>", dump)
 
 
 @pytest.mark.ci
@@ -223,3 +227,119 @@ def test_int_mul_by_constant_becomes_table(torq_compiler, tmp_path):
            _unary("q", "n", "i32", "i8", _NARROW)]
     dump = _optimize(torq_compiler, tmp_path, _module(*ops, constant="3", constant_type="i32"))
     assert len(_tables(dump)) == 1, f"expected one table lookup:\n{dump}"
+
+
+_NARROW_I16 = """
+    %blo = arith.constant -32768 : i32
+    %bhi = arith.constant 32767 : i32
+    %ba = arith.maxsi %x, %blo : i32
+    %bb = arith.minsi %ba, %bhi : i32
+    %bi = arith.trunci %bb : i32 to i16
+    linalg.yield %bi : i16"""
+
+
+def _lookup(name, src, table_name):
+    return f"""
+  %{name}_e = tensor.empty() : {_T.format('i8')}
+  %{name} = linalg.generic {{indexing_maps = [{_MAP}, {_MAP}], iterator_types = {_PAR}}}
+      ins(%{src} : {_T.format('i8')}) outs(%{name}_e : {_T.format('i8')}) {{
+  ^bb0(%x: i8, %o: i8):
+    %c128 = arith.constant 128 : index
+    %idx = arith.index_cast %x : i8 to index
+    %b = arith.addi %idx, %c128 : index
+    %v = tensor.extract %{table_name}[%b] : tensor<256xi8>
+    linalg.yield %v : i8
+  }} -> {_T.format('i8')}"""
+
+
+@pytest.mark.ci
+def test_i16_result_becomes_one_i16_table(torq_compiler, tmp_path):
+    # An i8-in/i16-out rescale with zero point -128 (offset +128 does not fit in i8) folds into
+    # one 256-entry i16 lookup table
+    ops = [
+        _unary("a", "arg0", "i8", "i32", _WIDEN.format(zp=-128)),
+        _unary("q", "a", "i32", "i16", _NARROW_I16),
+    ]
+    module = f"""func.func @main(%arg0: {_T.format('i8')}) -> {_T.format('i16')} {{{''.join(ops)}
+  return %q : {_T.format('i16')}
+}}
+"""
+    dump = _optimize(torq_compiler, tmp_path, module)
+    assert len(_tables(dump, "i16")) == 1, f"expected one i16 table lookup:\n{dump}"
+    assert not _tables(dump, "i8"), f"unexpected i8 table lookup:\n{dump}"
+    assert "arith.subi" not in dump and "arith.trunci" not in dump, dump
+
+
+@pytest.mark.ci
+def test_shared_lookup_absorbed_by_two_chains(torq_compiler, tmp_path):
+    # A sigmoid lookup feeds two i16 chains (z and 1 - z, as in an int8 GRU gate). Both chains
+    # absorb the shared lookup into their own i16 tables and the shared i8 lookup goes away.
+    sigmoid = [round(255 / (1.0 + math.exp(-(i - 128) / 32.0))) - 128 for i in range(256)]
+    sig_dense = ", ".join(str(v) for v in sigmoid)
+    sub_from_one = """
+    %c255 = arith.constant 255 : i32
+    %br = arith.subi %c255, %x : i32
+    linalg.yield %br : i32"""
+    ops = [
+        _lookup("sig", "arg0", "sig_tbl"),
+        _unary("z_i32", "sig", "i8", "i32", _WIDEN.format(zp=-128)),
+        _unary("z_i16", "z_i32", "i32", "i16", _NARROW_I16),
+        _unary("c_w", "sig", "i8", "i32", _WIDEN.format(zp=-128)),
+        _unary("c_sub", "c_w", "i32", "i32", sub_from_one),
+        _unary("c_i16", "c_sub", "i32", "i16", _NARROW_I16),
+    ]
+    module = f"""func.func @main(%arg0: {_T.format('i8')}) -> ({_T.format('i16')}, {_T.format('i16')}) {{
+  %sig_tbl = arith.constant dense<[{sig_dense}]> : tensor<256xi8>{''.join(ops)}
+  return %z_i16, %c_i16 : {_T.format('i16')}, {_T.format('i16')}
+}}
+"""
+    dump = _optimize(torq_compiler, tmp_path, module)
+    assert len(_tables(dump, "i16")) == 2, f"expected two i16 table lookups:\n{dump}"
+    assert not _tables(dump, "i8"), f"shared i8 lookup stayed in IR:\n{dump}"
+    assert "arith.subi" not in dump and "arith.trunci" not in dump, dump
+    assert len(re.findall(r"ins\(%arg0 :", dump)) == 2, f"both tables must read %arg0:\n{dump}"
+
+
+@pytest.mark.ci
+def test_shared_lookup_kept_when_one_reader_cannot_fold(torq_compiler, tmp_path):
+    # A shared lookup feeds three readers: a two-op i16 chain, a single i8 rescale, and a
+    # two-input mul with %arg1 that cannot fold. Because the mul keeps the shared i8 lookup
+    # alive, the lookup is not absorbed: the single rescale stays a rescale and the i16 chain
+    # folds on top of the shared lookup rather than reading %arg0 directly.
+    sigmoid = [round(255 / (1.0 + math.exp(-(i - 128) / 32.0))) - 128 for i in range(256)]
+    sig_dense = ", ".join(str(v) for v in sigmoid)
+    single_rescale_i8 = """
+    %bz = arith.constant -114 : i32
+    %bo = arith.constant -110 : i32
+    %blo = arith.constant -128 : i32
+    %bhi = arith.constant 127 : i32
+    %bw = arith.extsi %x : i8 to i32
+    %bs = arith.subi %bw, %bz : i32
+    %ba = arith.addi %bs, %bo : i32
+    %b0 = arith.maxsi %ba, %blo : i32
+    %b1 = arith.minsi %b0, %bhi : i32
+    %bi = arith.trunci %b1 : i32 to i8
+    linalg.yield %bi : i8"""
+    ops = [
+        _lookup("sig", "arg0", "sig_tbl"),
+        _unary("z_i32", "sig", "i8", "i32", _WIDEN.format(zp=-128)),
+        _unary("z_i16", "z_i32", "i32", "i16", _NARROW_I16),
+        _unary("r_i8", "sig", "i8", "i8", single_rescale_i8),
+        _binary("m_i8", "sig", "arg1", "i8", "arith.muli"),
+    ]
+    ret_types = f"{_T.format('i16')}, {_T.format('i8')}, {_T.format('i8')}"
+    module = (
+        f"func.func @main(%arg0: {_T.format('i8')}, %arg1: {_T.format('i8')}) -> "
+        f"({ret_types}) {{\n"
+        f"  %sig_tbl = arith.constant dense<[{sig_dense}]> : tensor<256xi8>{''.join(ops)}\n"
+        f"  return %z_i16, %r_i8, %m_i8 : {ret_types}\n"
+        f"}}\n"
+    )
+    dump = _optimize(torq_compiler, tmp_path, module)
+    assert len(_tables(dump, "i8")) == 1, f"expected only the original shared i8 lookup:\n{dump}"
+    assert len(_tables(dump, "i16")) == 1, f"expected the two-op i16 chain to fold:\n{dump}"
+    assert len(re.findall(r"ins\(%arg0 :", dump)) == 1, (
+        f"only the shared i8 lookup should read %arg0:\n{dump}"
+    )
+    assert "arith.muli" in dump, dump
+    assert "arith.subi" in dump, f"single rescale should not turn into a table:\n{dump}"

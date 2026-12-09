@@ -141,6 +141,72 @@ def test_deferred_fill_waits_for_its_load(torq_compiler, tmp_path):
     assert body.index(loads[0]) > second_dealloc, body
 
 
+def spilled_before_fill_ir(read_before_second_spill):
+    """Build IR where %a fits at birth, %b spills %a before %a's fill load, and %c spills %a
+    again after the load. When %a swaps back in for its load, the load writes a new physical
+    alloc instead of %a. The second spill then either cancels the unread fill or forces a
+    source reload after a read."""
+    first_read = (
+        "  torq_hl.store %a : memref<204800xi8, #lram> to %out_a : memref<204800xi8> "
+        "{element_size_bytes = 204800 : i64, output_strides_bytes = array<i64>, shape = array<i64>}\n"
+        if read_before_second_spill
+        else ""
+    )
+    return f"""
+#lram = #torq_hl<enc mem_space = lram>
+func.func @f() {{
+  %src = "torq_hl.map_binding"() <{{binding_index = 0 : index, is_read_only = true, is_write_only = false, offset = 0 : index}}> : () -> memref<204800xi8>
+  %out_b = "torq_hl.map_binding"() <{{binding_index = 1 : index, is_read_only = false, is_write_only = true, offset = 0 : index}}> : () -> memref<409600xi8>
+  %out_a = "torq_hl.map_binding"() <{{binding_index = 2 : index, is_read_only = false, is_write_only = true, offset = 0 : index}}> : () -> memref<204800xi8>
+  %a = memref.alloc() : memref<204800xi8, #lram>
+  %b = memref.alloc() : memref<409600xi8, #lram>
+  torq_hl.store %b : memref<409600xi8, #lram> to %out_b : memref<409600xi8> {{element_size_bytes = 409600 : i64, output_strides_bytes = array<i64>, shape = array<i64>}}
+  memref.dealloc %b : memref<409600xi8, #lram>
+  torq_hl.load %src : memref<204800xi8> to %a : memref<204800xi8, #lram> {{element_size_bytes = 204800 : i64, input_strides_bytes = array<i64>, shape = array<i64>}}
+{first_read}  %c = memref.alloc() : memref<409600xi8, #lram>
+  torq_hl.store %c : memref<409600xi8, #lram> to %out_b : memref<409600xi8> {{element_size_bytes = 409600 : i64, output_strides_bytes = array<i64>, shape = array<i64>}}
+  memref.dealloc %c : memref<409600xi8, #lram>
+  torq_hl.store %a : memref<204800xi8, #lram> to %out_a : memref<204800xi8> {{element_size_bytes = 204800 : i64, output_strides_bytes = array<i64>, shape = array<i64>}}
+  memref.dealloc %a : memref<204800xi8, #lram>
+  return
+}}
+"""
+
+
+@pytest.mark.ci
+def test_spilled_before_fill_can_cancel_fill(torq_compiler, tmp_path):
+    """A buffer evicted before its fill load swaps into a new alloc at the load, so the load
+    no longer uses the original alloc. A later unread eviction must still find and move that
+    load instead of asserting."""
+    proc = assign_lram_addresses(
+        torq_compiler, tmp_path, "spilled-before-fill-cancel",
+        spilled_before_fill_ir(read_before_second_spill=False),
+    )
+    assert proc.returncode == 0, proc.stderr
+    body = proc.stdout
+    loads = [line for line in body.splitlines() if "torq_hl.load %0 " in line]
+    stores = [line for line in body.splitlines() if "torq_hl.store " in line]
+    assert len(loads) == 1, body
+    assert len(stores) == 3, body
+    assert body.index(loads[0]) > body.index(stores[1]), body
+
+
+@pytest.mark.ci
+def test_spilled_before_fill_can_reload_fill(torq_compiler, tmp_path):
+    """A buffer evicted before its fill load, read once, and spilled again must still find
+    its fill load and clone it at the next read without a swap store."""
+    proc = assign_lram_addresses(
+        torq_compiler, tmp_path, "spilled-before-fill-reload",
+        spilled_before_fill_ir(read_before_second_spill=True),
+    )
+    assert proc.returncode == 0, proc.stderr
+    body = proc.stdout
+    loads = [line for line in body.splitlines() if "torq_hl.load %0 " in line]
+    stores = [line for line in body.splitlines() if "torq_hl.store " in line]
+    assert len(loads) == 2, body
+    assert len(stores) == 4, body
+
+
 @pytest.mark.ci
 def test_pool_not_a_multiple_of_8_keeps_addresses_aligned(torq_compiler, tmp_path):
     """A tile-fit probe at a reduced budget can get a pool that is not a multiple of 8:

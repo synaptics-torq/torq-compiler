@@ -34,7 +34,7 @@ namespace {
 
 static llvm::cl::opt<bool> clDisablePreCalcI8Table(
     "torq-disable-precalc-i8-table",
-    llvm::cl::desc("Keep an i8-in/i8-out elementwise region as the ops the frontend emitted "
+    llvm::cl::desc("Keep an i8-in/i8-or-i16-out elementwise region as the ops the frontend emitted "
                    "instead of precomputing it into a single 256-entry lookup table. The "
                    "precomputation is on by default; this is the escape hatch for a graph whose "
                    "LRAM allocation it pushes over the limit"),
@@ -65,8 +65,10 @@ constantFoldApplyScale32(int64_t value, int32_t multiplier, int32_t shift, bool 
 }
 
 /// Predicate for the matcher's element-type checks; the matcher hands over an element type
-/// already.
-static bool isI8Elem(Type type) { return type.isInteger(8); }
+/// already. The result may be i16 as well as i8: ExtractPattern lowers a 256-entry i16 table
+/// indexed by an i8 to the same torq_hl.table (I16ExtractTableOpPattern), and the input
+/// rescales CastI32MulPattern leaves in front of a mul are i8-in/i16-out.
+static bool isTableElem(Type type) { return type.isInteger(8) || type.isInteger(16); }
 
 /// The value an elementwise generic yields.
 static Value yieldedValue(linalg::GenericOp op) {
@@ -156,7 +158,7 @@ static bool compareFloats(arith::CmpFPredicate predicate, float lhs, float rhs) 
     return false;
 }
 
-/// Replays an i8-in/i8-out elementwise region at compile time, one activation value at a
+/// Replays an i8-in/i8-or-i16-out elementwise region at compile time, one activation value at a
 /// time.
 ///
 /// Intermediates are carried at 64 bits and only an explicit arith.trunci narrows them,
@@ -460,9 +462,9 @@ class RegionEvaluator {
 };
 
 /// The region a single lookup table can replace: every generic between one varying i8 value
-/// and one i8 result.
+/// and one i8 or i16 result.
 struct I8TableRegion {
-    linalg::GenericOp root;                 ///< yields the i8 result
+    linalg::GenericOp root;                 ///< yields the i8 or i16 result
     Value source;                           ///< the one varying value, of i8 element type
     AffineMap sourceMap;                    ///< reads `source` from the root's iteration space
     SmallVector<linalg::GenericOp> members; ///< the generics the rewrite replaces
@@ -560,13 +562,21 @@ static bool isElementwiseOnVarying(linalg::GenericOp op, ArrayRef<bool> inputVar
     return true;
 }
 
-/// Whether `op` only copies its input (a copy or a broadcast) or only looks it up in a
-/// constant table: the two ops this pattern emits.
-static bool isCopyOrLookup(linalg::GenericOp op) {
-    Value yielded = yieldedValue(op);
-    if (auto arg = dyn_cast<BlockArgument>(yielded))
-        return arg.getOwner() == op.getBody() && arg.getArgNumber() < op.getNumDpsInputs();
-    auto extract = yielded.getDefiningOp<tensor::ExtractOp>();
+/// Whether `value` has at least one user, and every use is by the same op (e.g. x * x reads
+/// the same value twice).
+static bool hasSingleUserOp(Value value) {
+    if (value.use_empty())
+        return false;
+    Operation *user = *value.getUsers().begin();
+    return llvm::all_of(value.getUsers(), [&](Operation *u) { return u == user; });
+}
+
+/// Whether `op` is a plain lookup into a constant table: one input, and a body that only
+/// indexes a constant tensor with tensor.extract (index_cast, addi, constants and the extract).
+static bool isConstantTableLookup(linalg::GenericOp op) {
+    if (op.getNumDpsInputs() != 1)
+        return false;
+    auto extract = yieldedValue(op).getDefiningOp<tensor::ExtractOp>();
     return extract && matchPattern(extract.getTensor(), m_Constant()) &&
            llvm::all_of(op.getBody()->without_terminator(), [](Operation &bodyOp) {
                return isa<arith::IndexCastOp, arith::AddIOp, arith::ConstantOp, tensor::ExtractOp>(
@@ -575,16 +585,36 @@ static bool isCopyOrLookup(linalg::GenericOp op) {
            });
 }
 
+/// Whether `op` only copies its input (a copy or a broadcast) or only looks it up in a
+/// constant table: the two ops this pattern emits.
+static bool isCopyOrLookup(linalg::GenericOp op) {
+    Value yielded = yieldedValue(op);
+    if (auto arg = dyn_cast<BlockArgument>(yielded))
+        return arg.getOwner() == op.getBody() && arg.getArgNumber() < op.getNumDpsInputs();
+    return isConstantTableLookup(op);
+}
+
+static bool canAbsorbSharedLookup(linalg::GenericOp lookup);
+
 /// Whether the region may take `op` over rather than read its result as the activation. A
 /// generic something outside the region also reads has to stay: absorbing it would leave
 /// both forms in the graph instead of replacing one. Several uses by one op are fine: a
-/// square (x * x) reads the same value twice.
-static bool isAbsorbable(Value operand) {
+/// square (x * x) reads the same value twice. A shared constant table lookup is the
+/// exception, but only when every reader of it folds into a table so the shared lookup goes
+/// away: otherwise absorbing it keeps both the lookup and its input live and can turn a
+/// single rescale into an extra table. When `sharedLookup` is set, only that lookup is
+/// allowed as a multi-user producer (used while checking its readers).
+static bool isAbsorbable(Value operand, linalg::GenericOp sharedLookup = nullptr) {
     auto producer = operand.getDefiningOp<linalg::GenericOp>();
-    if (!producer || producer.getResult(0).use_empty())
+    if (!producer || producer.getNumResults() != 1)
         return false;
-    Operation *user = *producer.getResult(0).getUsers().begin();
-    return llvm::all_of(producer.getResult(0).getUsers(), [&](Operation *u) { return u == user; });
+    if (hasSingleUserOp(producer.getResult(0)))
+        return true;
+    if (!isConstantTableLookup(producer))
+        return false;
+    if (sharedLookup)
+        return producer == sharedLookup;
+    return canAbsorbSharedLookup(producer);
 }
 
 /// Collect the region between `source` and `root`, absorbing every generic on the way.
@@ -593,7 +623,8 @@ static bool isAbsorbable(Value operand) {
 /// Each member is reached from the root's iteration space through a map (the identity for the
 /// root, a broadcast for a member read through a broadcast map), and the source must be reached
 /// through one map on every path: the table is then indexed by that one source element.
-static std::optional<I8TableRegion> collectRegion(linalg::GenericOp root, Value source) {
+static std::optional<I8TableRegion>
+collectRegion(linalg::GenericOp root, Value source, linalg::GenericOp sharedLookup = nullptr) {
     DenseMap<Value, bool> foldable;
     SetVector<linalg::GenericOp> members;
     DenseMap<Operation *, AffineMap> fromRoot;
@@ -624,7 +655,7 @@ static std::optional<I8TableRegion> collectRegion(linalg::GenericOp root, Value 
                 sourceMap = operandMap;
                 continue;
             }
-            if (!isAbsorbable(operand))
+            if (!isAbsorbable(operand, sharedLookup))
                 return std::nullopt;
             auto producer = operand.getDefiningOp<linalg::GenericOp>();
             // The producer's loops index its result, which this op reads through operandMap.
@@ -688,13 +719,17 @@ static SmallVector<Value> activationCandidates(linalg::GenericOp root) {
     return candidates.takeVector();
 }
 
-/// Walk out from an i8-producing generic to the whole region one table can replace.
-static std::optional<I8TableRegion> matchI8TableRegion(linalg::GenericOp root) {
+/// Whether `op` is a valid root for PreCalcI8TablePattern: a single-output, all-parallel
+/// generic with a ranked i8 or i16 result.
+static bool isCandidateRoot(linalg::GenericOp op) {
     TorqStructuredOpMatcher<> matcher;
-    if (!matcher.numOutputs(1).allParallel().outputElementType(0, isI8Elem).match(root))
-        return std::nullopt;
-    auto rootType = dyn_cast<RankedTensorType>(root.getResult(0).getType());
-    if (!rootType)
+    return matcher.numOutputs(1).allParallel().outputElementType(0, isTableElem).match(op) &&
+           isa<RankedTensorType>(op.getResult(0).getType());
+}
+
+/// Walk out from an i8- or i16-producing generic to the whole region one table can replace.
+static std::optional<I8TableRegion> matchI8TableRegion(linalg::GenericOp root) {
+    if (!isCandidateRoot(root))
         return std::nullopt;
 
     // Which value is the activation is a choice, not something the walk can read off: an
@@ -746,7 +781,9 @@ static bool isOneKernelRegion(const I8TableRegion &region) {
     if (!region.sourceMap.isIdentity())
         return false;
     // The values computed from the activation, members in producer-to-consumer order
-    // (discovery puts every consumer before its producers, and each member has one consumer).
+    // (discovery puts every consumer before its producers; an absorbed constant table lookup
+    // may have more than one consumer, and is rejected below because it is not rescale-only
+    // and has one input).
     llvm::SmallPtrSet<Value, 8> fromSource{region.source};
     linalg::GenericOp combine;
     for (linalg::GenericOp member : llvm::reverse(region.members)) {
@@ -786,10 +823,77 @@ static bool isOneKernelRegion(const I8TableRegion &region) {
            !llvm::all_of(combine.getDpsInputs(), isFromSource);
 }
 
-/// Precompute an i8-in/i8-out elementwise region into a single 256-entry lookup table: the
-/// activation takes 256 values, so however many ops the region holds it has only 256
-/// possible results. What goes away with the region are the i16/i32 tensors its intermediate
-/// ops materialize, not the op count.
+/// Replay the region once for each activation value, at the width of its result. Entry i
+/// stands for the activation value i - 128, matching how the table body indexes a signed i8.
+/// Fails if the region uses something the evaluator cannot replay, or yields a value the
+/// result type cannot hold.
+static std::optional<SmallVector<APInt>> evaluateTable(Value source, Value result, unsigned width) {
+    RegionEvaluator evaluator(source);
+    SmallVector<APInt> table;
+    for (int i = 0; i < kTableSize; ++i) {
+        auto value = evaluator.evaluate(result, int8_t(i - kTableBias));
+        if (!value || !fitsSigned(*value, width)) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[PreCalcI8Table] not replayable at activation " << (i - kTableBias)
+                             << "\n"
+            );
+            return std::nullopt;
+        }
+        table.push_back(APInt(width, *value, /*isSigned=*/true));
+    }
+    return table;
+}
+
+/// Whether `user` of a shared constant table `lookup` leads to a candidate root that
+/// PreCalcI8TablePattern can fold into a table reading `source`.
+static bool userFoldsLookup(Operation *user, linalg::GenericOp lookup, Value source) {
+    constexpr int kMaxChain = 32;
+    SmallVector<linalg::GenericOp> candidateRoots;
+    Operation *cur = user;
+    for (int depth = 0; depth < kMaxChain; ++depth) {
+        auto generic = dyn_cast<linalg::GenericOp>(cur);
+        if (!generic || generic.getNumResults() != 1)
+            break;
+        if (isCandidateRoot(generic))
+            candidateRoots.push_back(generic);
+        if (!hasSingleUserOp(generic.getResult(0)))
+            break;
+        cur = *generic.getResult(0).getUsers().begin();
+    }
+
+    for (linalg::GenericOp root : llvm::reverse(candidateRoots)) {
+        auto region = collectRegion(root, source, /*sharedLookup=*/lookup);
+        if (!region || isOneKernelRegion(*region))
+            continue;
+        unsigned width =
+            cast<RankedTensorType>(root.getResult(0).getType()).getElementTypeBitWidth();
+        if (evaluateTable(source, root.getResult(0), width))
+            return true;
+    }
+    return false;
+}
+
+/// Whether every distinct user of a shared constant table `lookup` folds into a table reading
+/// the lookup's i8 input, so that absorbing the lookup lets it go away completely.
+static bool canAbsorbSharedLookup(linalg::GenericOp lookup) {
+    Value source = lookup.getInputs()[0];
+    auto sourceType = dyn_cast<RankedTensorType>(source.getType());
+    if (!sourceType || !sourceType.hasStaticShape() || !sourceType.getElementType().isInteger(8))
+        return false;
+    SmallPtrSet<Operation *, 8> distinctUsers;
+    for (Operation *user : lookup.getResult(0).getUsers()) {
+        if (!distinctUsers.insert(user).second)
+            continue;
+        if (!userFoldsLookup(user, lookup, source))
+            return false;
+    }
+    return true;
+}
+
+/// Precompute an i8-in elementwise region with an i8 or i16 result into a single 256-entry
+/// lookup table: the activation takes 256 values, so however many ops the region holds it
+/// has only 256 possible results. What goes away with the region are the i16/i32 tensors its
+/// intermediate ops materialize and, for a region of several ops, the slice tasks they take.
 struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
     PreCalcI8TablePattern(MLIRContext *context) : OpRewritePattern(context) {
         setDebugName("PreCalcI8TablePattern");
@@ -800,7 +904,7 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
         auto region = matchI8TableRegion(root);
         if (!region)
             return rewriter.notifyMatchFailure(
-                root, "not an i8-in/i8-out elementwise region of one activation"
+                root, "not an i8-in/i8-or-i16-out elementwise region of one activation"
             );
         if (isOneKernelRegion(*region))
             return rewriter.notifyMatchFailure(
@@ -811,39 +915,30 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
                          << " generics over activation " << region->source << "\n"
         );
 
-        // Entry i stands for the activation value i - 128, matching how the table body
-        // indexes a signed i8.
-        RegionEvaluator evaluator(region->source);
-        SmallVector<int8_t> table(kTableSize);
-        for (int i = 0; i < kTableSize; ++i) {
-            auto value = evaluator.evaluate(root.getResult(0), int8_t(i - kTableBias));
-            if (!value) {
-                LLVM_DEBUG(
-                    llvm::dbgs() << "[PreCalcI8Table] not replayable at activation "
-                                 << (i - kTableBias) << "\n"
-                );
-                return rewriter.notifyMatchFailure(root, "region is not replayable");
-            }
-            table[i] = static_cast<int8_t>(*value);
-        }
+        auto outType = cast<RankedTensorType>(root.getResult(0).getType());
+        Type elemType = outType.getElementType();
+        auto table =
+            evaluateTable(region->source, root.getResult(0), elemType.getIntOrFloatBitWidth());
+        if (!table)
+            return rewriter.notifyMatchFailure(root, "region is not replayable");
 
         Location loc = root.getLoc();
-        auto outType = cast<RankedTensorType>(root.getResult(0).getType());
         auto i8Type = rewriter.getIntegerType(8);
         rewriter.setInsertionPoint(root);
 
         // A region that gives the same answer for every activation value is a constant, not
         // a table: fill the result with it. E.g. a quantized LayerNorm whose per-pixel scale
         // saturates, which would otherwise run its f32 dequantize / requantize chain.
-        if (llvm::all_equal(table)) {
+        if (llvm::all_equal(*table)) {
             LLVM_DEBUG(
                 llvm::dbgs() << "[PreCalcI8Table] constant region of " << region->members.size()
-                             << " generics: " << int(table[0]) << "\n"
+                             << " generics: " << (*table)[0].getSExtValue() << "\n"
             );
-            Value value =
-                arith::ConstantOp::create(rewriter, loc, rewriter.getIntegerAttr(i8Type, table[0]));
+            Value value = arith::ConstantOp::create(
+                rewriter, loc, rewriter.getIntegerAttr(elemType, (*table)[0])
+            );
             Value empty =
-                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();
+                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), elemType).getResult();
             Value fill = linalg::FillOp::create(rewriter, loc, value, empty).getResult(0);
             rewriter.replaceOp(root, fill);
             for (linalg::GenericOp member : region->members) {
@@ -857,10 +952,11 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
         // quantize with the same scale and zero point around a reshape, is no table at all.
         // Not when it broadcasts the activation: the broadcast left alone, read from the
         // activation's producer, then no longer tiles (the ConvNeXt LayerNorm scale on SR200,
-        // whose trained weights make it an identity, failed LRAM allocation).
-        bool isIdentity = region->sourceMap.isIdentity() &&
+        // whose trained weights make it an identity, failed LRAM allocation). Not with an i16
+        // result either: the i8 activation does not have the type of the result.
+        bool isIdentity = region->sourceMap.isIdentity() && elemType == i8Type &&
                           llvm::all_of(llvm::seq<int>(0, kTableSize), [&](int i) {
-                              return table[i] == int8_t(i - kTableBias);
+                              return (*table)[i].getSExtValue() == i - kTableBias;
                           });
 
         Value result = region->source;
@@ -871,31 +967,30 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
             );
         }
         else {
-            auto tableType = RankedTensorType::get({kTableSize}, i8Type);
-            Value tableConst = arith::ConstantOp::create(
-                rewriter, loc, DenseElementsAttr::get(tableType, llvm::ArrayRef(table))
-            );
+            auto tableType = RankedTensorType::get({kTableSize}, elemType);
+            Value tableConst =
+                arith::ConstantOp::create(rewriter, loc, DenseElementsAttr::get(tableType, *table));
 
             // An elementwise generic mapping each i8 activation to table[value + 128]. It runs
             // at the activation's shape: the table lowering reads its input as a dense tensor
             // of the output's shape, so a region that broadcasts the activation is broadcast
             // after the lookup instead.
             auto sourceType = cast<RankedTensorType>(region->source.getType());
-            auto lookupType = RankedTensorType::get(sourceType.getShape(), i8Type);
+            auto lookupType = RankedTensorType::get(sourceType.getShape(), elemType);
             auto identityMap = rewriter.getMultiDimIdentityMap(lookupType.getRank());
             SmallVector<AffineMap> maps{identityMap, identityMap};
             SmallVector<utils::IteratorType> iterTypes(
                 lookupType.getRank(), utils::IteratorType::parallel
             );
             Value init =
-                tensor::EmptyOp::create(rewriter, loc, lookupType.getShape(), i8Type).getResult();
+                tensor::EmptyOp::create(rewriter, loc, lookupType.getShape(), elemType).getResult();
 
             auto lookupOp = linalg::GenericOp::create(
                 rewriter, loc, TypeRange{lookupType}, ValueRange{region->source}, ValueRange{init},
                 maps, iterTypes
             );
             Block *body = rewriter.createBlock(
-                &lookupOp.getRegion(), lookupOp.getRegion().end(), TypeRange{i8Type, i8Type},
+                &lookupOp.getRegion(), lookupOp.getRegion().end(), TypeRange{i8Type, elemType},
                 SmallVector<Location>(2, loc)
             );
             rewriter.setInsertionPointToStart(body);
@@ -918,7 +1013,7 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
             // read the activation with.
             auto rootMap = rewriter.getMultiDimIdentityMap(outType.getRank());
             Value broadcastInit =
-                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), i8Type).getResult();
+                tensor::EmptyOp::create(rewriter, loc, outType.getShape(), elemType).getResult();
             result =
                 linalg::GenericOp::create(
                     rewriter, loc, TypeRange{outType}, ValueRange{result},
