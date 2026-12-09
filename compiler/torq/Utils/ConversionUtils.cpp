@@ -757,8 +757,52 @@ Value createClonedBlock(
     Value lastV;
     IRMapping mapping;
     mapping.map(fusionPlan.anchor->getResult(0), zeroTensor);
-    for (int i = fusionStartIdx; i < fusionEndIdx; ++i) {
-        auto op = opsToFuse[i];
+    ArrayRef<Operation *> segmentOps(
+        opsToFuse.data() + fusionStartIdx, fusionEndIdx - fusionStartIdx
+    );
+    // A linalg op whose payload doesn't read an init (e.g. linalg.fill, linalg.broadcast, or a
+    // generic that ignores its output block argument) overwrites it: the init only provides the
+    // shape. Replace such an init produced outside the segment with tensor.empty so the cloned
+    // block does not depend on (and keep alive) a runtime value. The mapping applies to every
+    // use in the segment, so a value that some op of the segment reads is kept.
+    llvm::SetVector<OpOperand *> unreadInits;
+    for (Operation *op : segmentOps) {
+        if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+            for (OpOperand &initOperand : linalgOp.getDpsInitsMutable()) {
+                if (!linalgOp.payloadUsesValueFromOperand(&initOperand))
+                    unreadInits.insert(&initOperand);
+            }
+        }
+    }
+    llvm::DenseSet<Value> readValues;
+    for (Operation *op : segmentOps) {
+        for (OpOperand &operand : op->getOpOperands()) {
+            if (!unreadInits.contains(&operand))
+                readValues.insert(operand.get());
+        }
+    }
+    for (OpOperand *initOperand : unreadInits) {
+        Value init = initOperand->get();
+        auto initTy = dyn_cast<RankedTensorType>(init.getType());
+        if (!initTy)
+            continue;
+        // Keep an initializer if it is already remapped, if its producer is in this segment
+        // (cloning the segment remaps it), or if an op of the segment reads it.
+        if (mapping.contains(init) || readValues.contains(init) ||
+            llvm::is_contained(segmentOps, init.getDefiningOp()))
+            continue;
+        SmallVector<Value> initDynamicSizes;
+        for (OpFoldResult size : tensor::getMixedSizes(builder, parent->getLoc(), init)) {
+            if (auto sizeValue = dyn_cast<Value>(size))
+                initDynamicSizes.push_back(sizeValue);
+        }
+        mapping.map(
+            init,
+            tensor::EmptyOp::create(builder, parent->getLoc(), initTy, initDynamicSizes).getResult()
+        );
+    }
+
+    for (Operation *op : segmentOps) {
         opsToMove.push_back(op);
 
         // We are moving linalg.generic and support ops till that point to produces the bias
