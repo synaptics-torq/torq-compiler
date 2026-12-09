@@ -87,10 +87,10 @@ class TorqAstraMachinaLinux: public TorqHw {
     struct XramRegion { uint32_t addr; size_t size; TorqDeviceBuffer buffer; };
     std::vector<XramRegion> _regions;
 
-    // Persistent attachment registry: kernel attachments kept mapped
-    // across dispatches; identical live mapping is a no-op, a conflicting
-    // overlap is evicted before re-attaching. Device and inode distinguish a
-    // live dmabuf from a later buffer that reuses its fd number.
+    // Attachment registry: the kernel attachments mapped now, from attachBinding
+    // until detachBinding. An identical live mapping is a no-op, a conflicting
+    // overlap is evicted before attaching. Device and inode distinguish a live
+    // dmabuf from a later buffer that reuses its fd number.
     struct PersistentAttachment {
         int handle;
         dev_t device;

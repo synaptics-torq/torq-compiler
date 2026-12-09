@@ -12,6 +12,7 @@
 #include "reg/torq_css_regs.h"
 #include <linux/dma-buf.h>
 
+#include <algorithm>
 #include <iostream>
 #include <cerrno>
 #include <cstring>
@@ -412,7 +413,7 @@ bool TorqAstraMachinaLinux::attachBinding(
 
     // An fd number can be reused after its dmabuf is closed. Include the
     // kernel file identity so a new dmabuf cannot inherit the old buffer's
-    // persistent attachment just because it received the same fd.
+    // attachment just because it received the same fd.
     for (const auto &e : _attachments) {
         bool overlaps = xramAddr < e.addr + e.size && e.addr < xramAddr + size;
         if (overlaps && e.handle == buffer.handle && e.device == bufferStat.st_dev &&
@@ -485,15 +486,44 @@ bool TorqAstraMachinaLinux::attachBinding(
 bool TorqAstraMachinaLinux::detachBinding(
     const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
 ) {
-    // Mappings persist until destroyNetwork tears them all down: per-dispatch
-    // detach ioctls are expensive and the deferred work lands in later network
-    // starts. Re-attachment of the same range is a registry no-op; a conflicting
-    // reuse is evicted at attach time.
-    (void)buffer;
-    (void)xramAddr;
-    (void)dataOffset;
-    (void)size;
-    return true;
+    if (buffer.handle == kInvalidFd || _networkId == kInvalidNetworkId) {
+        return TorqHw::detachBinding(buffer, xramAddr, dataOffset, size);
+    }
+
+    // Detach for real: the kernel's unmap of the attachment is what makes the
+    // CPU see what the NPU wrote to a cached dma-buf (the runtime doesn't sync
+    // these bindings itself unless --torq_explicit_dmabuf_sync is set). Without
+    // it the CPU can read stale cache lines of the outputs.
+    auto it = std::find_if(_attachments.begin(), _attachments.end(), [&](const auto &e) {
+        return e.handle == buffer.handle && e.addr == xramAddr && e.offset == dataOffset &&
+               e.size == size;
+    });
+    if (it == _attachments.end()) {
+        // already detached, e.g. the same range bound twice in one dispatch
+        return true;
+    }
+
+    // the kernel requires a started network for the detach ioctl
+    const bool startedHere = !_networkActive;
+    if (startedHere && !startNetwork()) {
+        return false;
+    }
+    struct torq_detach_binding_req req = {};
+    req.network_id = _networkId;
+    req.xram_addr = xramAddr;
+    req.data_offset = dataOffset;
+    req.binding_size = size;
+    const bool ok = ioctl(_torqDevNode, TORQ_IOCTL_DETACH_BINDING, &req) == 0;
+    if (ok) {
+        _attachments.erase(it);
+    } else {
+        fprintf(stderr, "detach ioctl failed: errno=%d (%s) addr=0x%x off=%zu size=%zu\n", errno,
+                strerror(errno), xramAddr, dataOffset, size);
+    }
+    if (startedHere) {
+        stopNetwork();
+    }
+    return ok;
 }
 
 uint8_t *TorqAstraMachinaLinux::regionHostPtr(uint32_t addr, size_t size) const {
@@ -712,7 +742,7 @@ bool TorqAstraMachinaLinux::acquire() {
     // Started lazily on the first acquire and stopped at each release:
     // several TorqHw instances share one device and the kernel admits only
     // one started network at a time, so the network must not be held across
-    // releases. Persistent attachments stay valid across stop/start.
+    // releases. Attachments stay valid across stop/start.
     if (_networkActive) {
         return true;
     }
@@ -736,8 +766,7 @@ bool TorqAstraMachinaLinux::release() {
     // instances (the device memory map plus one per executable), each with
     // its own kernel network, and the kernel admits only one started network
     // at a time — a network kept started blocks every other instance's
-    // start. Persistent attachments survive stop/start, so the registry's
-    // ioctl savings are unaffected.
+    // start. Attachments survive stop/start until they are detached.
     if (_networkActive) {
         if (!stopNetwork()) {
             return false;
