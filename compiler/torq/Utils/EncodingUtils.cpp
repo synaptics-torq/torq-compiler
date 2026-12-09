@@ -107,15 +107,7 @@ bool isContiguousInMemory(ShapedType type) {
         return false;
     if (ShapedType::isDynamic(offset))
         return false;
-    int64_t expected = 1;
-    ArrayRef<int64_t> shape = memRefType.getShape();
-    for (int d = (int)shape.size() - 1; d >= 0; --d) {
-        // A size-1 dim is never stepped, so its stride does not matter.
-        if (shape[d] != 1 && (ShapedType::isDynamic(strides[d]) || strides[d] != expected))
-            return false;
-        expected *= shape[d];
-    }
-    return true;
+    return hasContiguousRowMajorStrides(memRefType.getShape(), strides);
 }
 
 SmallVector<int64_t> getEncodedStridesElements(ShapedType type) {
@@ -539,6 +531,25 @@ RankedTensorType createRankedTensorTypeWithEncoding(
     return RankedTensorType::get(baseType.getShape(), baseType.getElementType(), encodingAttr);
 }
 
+/// Route XRAM transfers to or from CSS memory through LRAM.
+static Value routeThroughLramIfNeeded(
+    OpBuilder &builder, TypedValue<RankedTensorType> value, torq_hl::MemorySpace source,
+    torq_hl::MemorySpace target, Value initValue
+) {
+    using torq_hl::MemorySpace;
+    auto isCssMemory = [](MemorySpace space) {
+        return space == MemorySpace::Itcm || space == MemorySpace::Dtcm;
+    };
+    if ((source == MemorySpace::Xram && isCssMemory(target)) ||
+        (isCssMemory(source) && target == MemorySpace::Xram)) {
+        auto intermediateEncoding = createDenseEncoding(value.getType(), MemorySpace::Lram);
+        return convertTensorToEncoding(
+            builder, value, intermediateEncoding, std::nullopt, initValue
+        );
+    }
+    return value;
+}
+
 Value convertTensorToEncoding(
     OpBuilder &builder, TypedValue<RankedTensorType> value,
     torq_hl::TensorEncodingAttr encodingAttr,
@@ -557,25 +568,9 @@ Value convertTensorToEncoding(
         return value;
     }
 
-    auto origMemorySpace = origEncoding.getMemSpace();
-    auto newMemorySpace = encodingAttr.getMemSpace();
-
-    Value intermediateValue = value;
-
-    // insert an intermediate conversion if we know its necesssary
-    bool fromXram = origMemorySpace == torq_hl::MemorySpace::Xram;
-    bool fromCss = origMemorySpace == torq_hl::MemorySpace::Dtcm ||
-                   origMemorySpace == torq_hl::MemorySpace::Itcm;
-    bool toCss = newMemorySpace == torq_hl::MemorySpace::Dtcm ||
-                 newMemorySpace == torq_hl::MemorySpace::Itcm;
-    bool toXram = newMemorySpace == torq_hl::MemorySpace::Xram;
-
-    if ((fromXram && toCss) || (fromCss && toXram)) {
-        auto intermediateEncoding =
-            createDenseEncoding(value.getType(), torq_hl::MemorySpace::Lram);
-        intermediateValue =
-            convertTensorToEncoding(builder, value, intermediateEncoding, std::nullopt, initValue);
-    }
+    Value intermediateValue = routeThroughLramIfNeeded(
+        builder, value, origEncoding.getMemSpace(), encodingAttr.getMemSpace(), initValue
+    );
 
     auto dstType = createRankedTensorTypeWithEncoding(value.getType(), encodingAttr);
     Value emptyValue =
@@ -615,25 +610,9 @@ Value convertTensorToType(
 
     auto targetEncoding = getEncoding(targetType);
 
-    auto origMemorySpace = origEncoding.getMemSpace();
-    auto newMemorySpace = targetEncoding.getMemSpace();
-
-    Value intermediateValue = value;
-
-    // insert an intermediate conversion if we know its necesssary
-    bool fromXram = origMemorySpace == torq_hl::MemorySpace::Xram;
-    bool fromCss = origMemorySpace == torq_hl::MemorySpace::Dtcm ||
-                   origMemorySpace == torq_hl::MemorySpace::Itcm;
-    bool toCss = newMemorySpace == torq_hl::MemorySpace::Dtcm ||
-                 newMemorySpace == torq_hl::MemorySpace::Itcm;
-    bool toXram = newMemorySpace == torq_hl::MemorySpace::Xram;
-
-    if ((fromXram && toCss) || (fromCss && toXram)) {
-        auto intermediateEncoding =
-            createDenseEncoding(value.getType(), torq_hl::MemorySpace::Lram);
-        intermediateValue =
-            convertTensorToEncoding(builder, value, intermediateEncoding, std::nullopt, initValue);
-    }
+    Value intermediateValue = routeThroughLramIfNeeded(
+        builder, value, origEncoding.getMemSpace(), targetEncoding.getMemSpace(), initValue
+    );
 
     Value emptyValue = torq::createInitTensor(builder, value.getLoc(), targetType, value);
 

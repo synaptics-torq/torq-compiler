@@ -283,6 +283,17 @@ RankedTensorType transposeType(Type origType, const SmallVector<int64_t> &permut
     return RankedTensorType::get(newShape, inputType.getElementType());
 }
 
+/// Emit a transpose at the builder's current insertion point.
+static Value emitTranspose(
+    Value input, RankedTensorType outputType, ArrayRef<int64_t> permutation, Location loc,
+    OpBuilder &builder
+) {
+    auto initValue =
+        tensor::EmptyOp::create(builder, loc, outputType.getShape(), outputType.getElementType())
+            .getResult();
+    return linalg::TransposeOp::create(builder, loc, input, initValue, permutation).getResult()[0];
+}
+
 Value transposeValue(
     Value input, const SmallVector<int64_t> &permutation, Location loc, OpBuilder &builder
 ) {
@@ -291,107 +302,55 @@ Value transposeValue(
     }
     OpBuilder::InsertionGuard guard(builder);
     builder.setInsertionPointAfterValue(input);
-    auto outputType = transposeType(input.getType(), permutation);
-    auto initValue =
-        tensor::EmptyOp::create(builder, loc, outputType.getShape(), outputType.getElementType())
-            .getResult();
+    return emitTranspose(
+        input, transposeType(input.getType(), permutation), permutation, loc, builder
+    );
+}
 
-    auto transposeOp = linalg::TransposeOp::create(builder, loc, input, initValue, permutation);
-    return transposeOp.getResult()[0];
+static RankedTensorType
+convertFourDimensionalLayout(Type origType, const Permutation &permutation) {
+    auto inputType = cast<RankedTensorType>(origType);
+    if (inputType.getRank() < 4) {
+        return inputType;
+    }
+    if (inputType.getRank() != 4) {
+        llvm::report_fatal_error("Unsupported input shape", true);
+    }
+    return transposeType(origType, permutation);
 }
 
 RankedTensorType convertTypeNCHWtoNHWC(Type origType) {
-    auto inputType = mlir::cast<RankedTensorType>(origType);
-    auto inputShape = inputType.getShape();
-
-    if (inputType.getRank() < 4) {
-        return inputType;
-    }
-
-    if (inputShape.size() != 4) {
-        llvm::report_fatal_error("Unsupported input shape", true);
-    }
-
-    return RankedTensorType::get(
-        {inputShape[0], inputShape[2], inputShape[3], inputShape[1]}, inputType.getElementType()
-    );
+    return convertFourDimensionalLayout(origType, Permutation::nchw2nhwc());
 }
 
 RankedTensorType convertTypeNHWCtoNCHW(Type origType) {
-    auto inputType = mlir::cast<RankedTensorType>(origType);
-    auto inputShape = inputType.getShape();
-
-    // TODO: TOSA MAX_RANK is 6, we should handle this case
-
-    if (inputType.getRank() < 4) {
-        return inputType;
-    }
-
-    if (inputShape.size() != 4) {
-        llvm::report_fatal_error("Unsupported input shape", true);
-    }
-
-    return RankedTensorType::get(
-        {inputShape[0], inputShape[3], inputShape[1], inputShape[2]}, inputType.getElementType()
-    );
+    return convertFourDimensionalLayout(origType, Permutation::nhwc2nchw());
 }
 
 Value convertNHWCtoNCHW(Value input, Location loc, PatternRewriter &rewriter) {
-
-    auto outputType = convertTypeNHWCtoNCHW(input.getType());
-
-    auto initValue =
-        tensor::EmptyOp::create(rewriter, loc, outputType.getShape(), outputType.getElementType())
-            .getResult();
-
-    SmallVector<int64_t> permutation = {0, 3, 1, 2};
-
-    auto transposeOp = linalg::TransposeOp::create(rewriter, loc, input, initValue, permutation);
-
-    return transposeOp.getResult()[0];
-}
-
-Value convertNCHWtoNHWC(Value input, Location loc, PatternRewriter &rewriter) {
-
-    auto outputType = convertTypeNCHWtoNHWC(input.getType());
-
-    auto initValue =
-        tensor::EmptyOp::create(rewriter, loc, outputType.getShape(), outputType.getElementType())
-            .getResult();
-
-    SmallVector<int64_t> permutation = {0, 2, 3, 1};
-
-    auto transposeOp = linalg::TransposeOp::create(rewriter, loc, input, initValue, permutation);
-
-    return transposeOp.getResult()[0];
-}
-
-RankedTensorType convertTypeNHCtoNCH(Type origType) {
-    auto inputType = mlir::cast<RankedTensorType>(origType);
-    auto inputShape = inputType.getShape();
-
-    if (inputShape.size() != 3) {
-        llvm::report_fatal_error("Unsupported input shape", true);
-    }
-
-    return RankedTensorType::get(
-        {inputShape[0], inputShape[2], inputShape[1]}, inputType.getElementType()
+    return emitTranspose(
+        input, convertTypeNHWCtoNCHW(input.getType()), Permutation::nhwc2nchw(), loc, rewriter
     );
 }
 
+Value convertNCHWtoNHWC(Value input, Location loc, PatternRewriter &rewriter) {
+    return emitTranspose(
+        input, convertTypeNCHWtoNHWC(input.getType()), Permutation::nchw2nhwc(), loc, rewriter
+    );
+}
+
+RankedTensorType convertTypeNHCtoNCH(Type origType) {
+    auto inputType = cast<RankedTensorType>(origType);
+    if (inputType.getRank() != 3) {
+        llvm::report_fatal_error("Unsupported input shape", true);
+    }
+    return transposeType(origType, Permutation::nhc2nch());
+}
+
 Value convertNHCtoNCH(Value input, Location loc, PatternRewriter &rewriter) {
-
-    auto outputType = convertTypeNHCtoNCH(input.getType());
-
-    auto initValue =
-        tensor::EmptyOp::create(rewriter, loc, outputType.getShape(), outputType.getElementType())
-            .getResult();
-
-    SmallVector<int64_t> permutation = {0, 2, 1};
-
-    auto transposeOp = linalg::TransposeOp::create(rewriter, loc, input, initValue, permutation);
-
-    return transposeOp.getResult()[0];
+    return emitTranspose(
+        input, convertTypeNHCtoNCH(input.getType()), Permutation::nhc2nch(), loc, rewriter
+    );
 }
 
 Value convertNCHtoNHC(Value input, Location loc, PatternRewriter &rewriter) {

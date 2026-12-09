@@ -77,8 +77,11 @@ bool isContiguousRowMajor(MemRefType t) {
     int64_t offset;
     if (failed(t.getStridesAndOffset(strides, offset)))
         return false;
+    return hasContiguousRowMajorStrides(t.getShape(), strides);
+}
+
+bool hasContiguousRowMajorStrides(ArrayRef<int64_t> shape, ArrayRef<int64_t> strides) {
     int64_t expected = 1;
-    ArrayRef<int64_t> shape = t.getShape();
     for (int d = (int)shape.size() - 1; d >= 0; --d) {
         if (shape[d] == 1)
             continue;

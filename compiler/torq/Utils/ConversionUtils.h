@@ -123,6 +123,19 @@ template <typename T> Type getMLIRType(MLIRContext *context) {
     }
 }
 
+namespace detail {
+
+/// Builds an integer tensor constant with an explicit element type and shape.
+template <typename T>
+arith::ConstantOp createIntegerTensorConstant(
+    OpBuilder &builder, Location loc, Type elementType, ArrayRef<int64_t> shape, ArrayRef<T> values
+) {
+    auto type = RankedTensorType::get(shape, elementType);
+    return arith::ConstantOp::create(builder, loc, DenseIntElementsAttr::get(type, values));
+}
+
+} // namespace detail
+
 // Create a constant op from a std::vector
 template <typename T>
 Value createConst(const std::vector<T> &values, OpBuilder &builder, Location loc) {
@@ -135,8 +148,10 @@ Value createConst(const std::vector<T> &values, OpBuilder &builder, Location loc
         denseAttr = DenseFPElementsAttr::get(type, values);
     }
     else {
-        auto type = RankedTensorType::get(values.size(), getMLIRType<T>(builder.getContext()));
-        denseAttr = DenseIntElementsAttr::get(type, values);
+        return detail::createIntegerTensorConstant(
+            builder, loc, getMLIRType<T>(builder.getContext()),
+            {static_cast<int64_t>(values.size())}, ArrayRef<T>(values)
+        );
     }
     return arith::ConstantOp::create(builder, loc, denseAttr);
 }
@@ -152,83 +167,49 @@ inline Value createConst(DenseTypedElementsAttr denseAttr, OpBuilder &builder, L
 template <typename R, class T>
 arith::ConstantOp
 createI8Const(R &rewriter, T &op, ArrayRef<int8_t> values, llvm::ArrayRef<int64_t> shape) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(shape, IntegerType::get(op.getContext(), 8)), values
-        )
+    return detail::createIntegerTensorConstant(
+        rewriter, op.getLoc(), getMLIRType<int8_t>(op.getContext()), shape, values
     );
 }
 
 template <typename R, class T>
 arith::ConstantOp
 createI16Const(R &rewriter, T &op, ArrayRef<int16_t> values, llvm::ArrayRef<int64_t> shape) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(shape, IntegerType::get(op.getContext(), 16)), values
-        )
+    return detail::createIntegerTensorConstant(
+        rewriter, op.getLoc(), getMLIRType<int16_t>(op.getContext()), shape, values
     );
 }
 
 template <typename R, class T>
 arith::ConstantOp createI16Const(R &rewriter, T &op, ArrayRef<int16_t> values) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(values.size(), IntegerType::get(op.getContext(), 16)), values
-        )
-    );
-}
-
-template <typename R, class T>
-arith::ConstantOp createI32Const(R &rewriter, T &op, ArrayRef<int32_t> values) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(
-                static_cast<int64_t>(values.size()), IntegerType::get(op.getContext(), 32)
-            ),
-            values
-        )
-    );
+    return createI16Const(rewriter, op, values, {static_cast<int64_t>(values.size())});
 }
 
 template <typename R, class T>
 arith::ConstantOp
 createI32Const(R &rewriter, T &op, ArrayRef<int32_t> values, llvm::ArrayRef<int64_t> shape) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(RankedTensorType::get(shape, rewriter.getI32Type()), values)
+    return detail::createIntegerTensorConstant(
+        rewriter, op.getLoc(), getMLIRType<int32_t>(op.getContext()), shape, values
     );
 }
 
 template <typename R, class T>
-arith::ConstantOp createIConst(R &rewriter, T &op, ArrayRef<APInt> values) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(
-                static_cast<int64_t>(values.size()),
-                IntegerType::get(op.getContext(), values[0].getBitWidth())
-            ),
-            values
-        )
-    );
+arith::ConstantOp createI32Const(R &rewriter, T &op, ArrayRef<int32_t> values) {
+    return createI32Const(rewriter, op, values, {static_cast<int64_t>(values.size())});
 }
 
 template <typename R, class T>
 arith::ConstantOp
 createIConst(R &rewriter, T &op, ArrayRef<APInt> values, llvm::ArrayRef<int64_t> shape) {
-    return arith::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseIntElementsAttr::get(
-            RankedTensorType::get(
-                shape, IntegerType::get(op.getContext(), values[0].getBitWidth())
-            ),
-            values
-        )
+    return detail::createIntegerTensorConstant(
+        rewriter, op.getLoc(), IntegerType::get(op.getContext(), values[0].getBitWidth()), shape,
+        values
     );
+}
+
+template <typename R, class T>
+arith::ConstantOp createIConst(R &rewriter, T &op, ArrayRef<APInt> values) {
+    return createIConst(rewriter, op, values, {static_cast<int64_t>(values.size())});
 }
 
 template <typename R, class T>
