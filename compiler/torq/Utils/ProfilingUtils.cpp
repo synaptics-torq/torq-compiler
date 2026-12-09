@@ -76,7 +76,7 @@ uint64_t estimateCdmaCycles(uint64_t bytes) {
     );
 }
 
-size_t ndlCycle(torq_hw::RegNdlAttr attr) {
+static size_t ndlCycle(torq_hw::RegNdlAttr attr) {
     size_t cycle = 1;
     for (auto dim : attr.getDims()) {
         if (dim.getType() == torq_hw::DimType::H) {
@@ -86,7 +86,7 @@ size_t ndlCycle(torq_hw::RegNdlAttr attr) {
     return cycle;
 }
 
-size_t ndlCycle(torq_hw::MemNdlAttr attr) {
+static size_t ndlCycle(torq_hw::MemNdlAttr attr) {
     size_t cycle = 1;
     size_t aCycle = 1;
     uint32_t lWriteSize = 1;
@@ -138,7 +138,7 @@ size_t ndlCycle(torq_hw::MemNdlAttr attr) {
     return cycle;
 }
 
-uint64_t estimateSliceTaskCycles(torq_hw::SliceTaskOp sliceTaskOp) {
+SliceTaskCycleCounts getSliceTaskCycleCounts(torq_hw::SliceTaskOp sliceTaskOp) {
     using torq_hw::NdlType;
     std::map<NdlType, size_t> memNdlCycles;
     for (auto &ndl : sliceTaskOp.getMemNdls())
@@ -147,19 +147,15 @@ uint64_t estimateSliceTaskCycles(torq_hw::SliceTaskOp sliceTaskOp) {
     for (auto &ndl : sliceTaskOp.getRegNdls())
         regNdlCycles[ndl.getType()] = ndlCycle(ndl);
 
-    size_t dedr = memNdlCycles[NdlType::DEDR];
-    size_t dewr = memNdlCycles[NdlType::DEWR];
-    size_t debr = memNdlCycles[NdlType::DEBR];
-    size_t deqw = memNdlCycles[NdlType::DEQW];
-    size_t cedw = regNdlCycles[NdlType::CEDW];
-    size_t cedr = regNdlCycles[NdlType::CEDR];
-    size_t ceww = regNdlCycles[NdlType::CEWW];
-    size_t cewr = regNdlCycles[NdlType::CEWR];
-    size_t cepr = regNdlCycles[NdlType::CEPR];
-    size_t acbw = regNdlCycles[NdlType::ACBW];
-    size_t acbr = regNdlCycles[NdlType::ACBR];
-    size_t acpr = regNdlCycles[NdlType::ACPR];
+    return {
+        memNdlCycles[NdlType::DEDR], memNdlCycles[NdlType::DEWR], memNdlCycles[NdlType::DEBR],
+        memNdlCycles[NdlType::DEQW], regNdlCycles[NdlType::CEDW], regNdlCycles[NdlType::CEDR],
+        regNdlCycles[NdlType::CEWW], regNdlCycles[NdlType::CEWR], regNdlCycles[NdlType::CEPR],
+        regNdlCycles[NdlType::ACBW], regNdlCycles[NdlType::ACBR], regNdlCycles[NdlType::ACPR],
+    };
+}
 
+uint64_t SliceTaskCycleCounts::estimateTotal() const {
     size_t d_bus_cycle = std::max({dedr, cedw, cedr});
     size_t w_bus_cycle = std::max({dewr, ceww, cewr});
     size_t parallel_d_w_cycle = std::max(d_bus_cycle, w_bus_cycle);
@@ -171,6 +167,10 @@ uint64_t estimateSliceTaskCycles(torq_hw::SliceTaskOp sliceTaskOp) {
     size_t p_bus_cycle = cepr;
 
     return std::max({parallel_d_w_cycle, parallel_b_q_cycle, p_bus_cycle});
+}
+
+uint64_t estimateSliceTaskCycles(torq_hw::SliceTaskOp sliceTaskOp) {
+    return getSliceTaskCycleCounts(sliceTaskOp).estimateTotal();
 }
 
 } // namespace mlir::syna::torq

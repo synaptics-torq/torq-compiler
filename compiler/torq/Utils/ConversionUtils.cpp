@@ -194,8 +194,9 @@ Value createZeroConstant(OpBuilder &b, Location loc, Type elemTy) {
     return arith::ConstantOp::create(b, loc, attr).getResult();
 }
 
-std::vector<int32_t>
-interleave(const std::vector<int32_t> &a, const std::vector<int32_t> &b, bool broadcast_b) {
+template <typename T>
+static std::vector<T>
+interleaveVectors(const std::vector<T> &a, const std::vector<T> &b, bool broadcast_b) {
     if (a.size() != b.size()) {
         if (!broadcast_b || b.size() != 1) {
             llvm::errs() << "interleaving arrays of different sizes:" << a.size() << " and "
@@ -203,7 +204,8 @@ interleave(const std::vector<int32_t> &a, const std::vector<int32_t> &b, bool br
             llvm::report_fatal_error("", true);
         }
     }
-    std::vector<int32_t> result;
+    std::vector<T> result;
+    result.reserve(2 * a.size());
     for (size_t i = 0; i < a.size(); i++) {
         result.push_back(a[i]);
         result.push_back(b[i < b.size() ? i : 0]);
@@ -211,21 +213,14 @@ interleave(const std::vector<int32_t> &a, const std::vector<int32_t> &b, bool br
     return result;
 }
 
+std::vector<int32_t>
+interleave(const std::vector<int32_t> &a, const std::vector<int32_t> &b, bool broadcast_b) {
+    return interleaveVectors(a, b, broadcast_b);
+}
+
 std::vector<APInt>
 interleave(const std::vector<APInt> &a, const std::vector<APInt> &b, bool broadcast_b) {
-    if (a.size() != b.size()) {
-        if (!broadcast_b || b.size() != 1) {
-            llvm::errs() << "interleaving arrays of different sizes:" << a.size() << " and "
-                         << b.size() << "\n";
-            llvm::report_fatal_error("", true);
-        }
-    }
-    std::vector<APInt> result;
-    for (size_t i = 0; i < a.size(); i++) {
-        result.push_back(a[i]);
-        result.push_back(b[i < b.size() ? i : 0]);
-    }
-    return result;
+    return interleaveVectors(a, b, broadcast_b);
 }
 
 std::vector<double>

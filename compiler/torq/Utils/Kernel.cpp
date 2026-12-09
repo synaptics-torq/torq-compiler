@@ -250,16 +250,7 @@ int maxDivisor(int value, int limit) {
 }
 
 // Compute the total number of H iterations in an NDL
-static int iterationCount(const MemNdlDimsData &dims) {
-    int count = 1;
-    for (auto &dim : dims) {
-        count *= dim.type == DimType::H ? dim.count : 1;
-    }
-    return count;
-}
-
-// Compute the total number of H iterations in a reg-NDL
-static int iterationCount(const RegNdlDimsData &dims) {
+template <typename Dims> static int iterationCount(const Dims &dims) {
     int count = 1;
     for (auto &dim : dims) {
         count *= dim.type == DimType::H ? dim.count : 1;

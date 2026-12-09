@@ -98,36 +98,16 @@ class AnnotateDmaAndSliceCyclesPass
             std::map<NdlType, mlir::Attribute> memNdlsAttr;
             std::map<NdlType, mlir::Attribute> regNdlsAttr;
 
-            std::map<NdlType, size_t> memNdlCycles;
-            for (auto &ndl : sliceTaskOp.getMemNdls()) {
-                memNdlCycles[ndl.getType()] += ndlCycle(ndl);
+            for (auto &ndl : sliceTaskOp.getMemNdls())
                 memNdlsAttr[ndl.getType()] = ndl;
-            }
-
-            std::map<NdlType, size_t> regNdlCycles;
-            for (auto &ndl : sliceTaskOp.getRegNdls()) {
-                regNdlCycles[ndl.getType()] = ndlCycle(ndl);
+            for (auto &ndl : sliceTaskOp.getRegNdls())
                 regNdlsAttr[ndl.getType()] = ndl;
-            }
 
-            // Cycle calculations
-            size_t dedr = memNdlCycles[NdlType::DEDR];
-            size_t dewr = memNdlCycles[NdlType::DEWR];
-            size_t debr = memNdlCycles[NdlType::DEBR];
-            size_t deqw = memNdlCycles[NdlType::DEQW];
-            size_t cedw = regNdlCycles[NdlType::CEDW];
-            size_t cedr = regNdlCycles[NdlType::CEDR];
-            size_t ceww = regNdlCycles[NdlType::CEWW];
-            size_t cewr = regNdlCycles[NdlType::CEWR];
-            size_t cepr = regNdlCycles[NdlType::CEPR];
-            size_t acbw = regNdlCycles[NdlType::ACBW];
-            size_t acbr = regNdlCycles[NdlType::ACBR];
-            size_t acpr = regNdlCycles[NdlType::ACPR];
-
-            size_t curMaxCycle = estimateSliceTaskCycles(sliceTaskOp);
-
+            const auto cycles = getSliceTaskCycleCounts(sliceTaskOp);
+            size_t curMaxCycle = cycles.estimateTotal();
             auto ndlCycles = NdlCyclesAttr::get(
-                ctx, dedr, dewr, debr, deqw, cedw, cedr, ceww, cewr, cepr, acbw, acbr, acpr
+                ctx, cycles.dedr, cycles.dewr, cycles.debr, cycles.deqw, cycles.cedw, cycles.cedr,
+                cycles.ceww, cycles.cewr, cycles.cepr, cycles.acbw, cycles.acbr, cycles.acpr
             );
 
             auto sliceProgramOp = sliceTaskOp->getParentOfType<torq_hl::ProgramOp>();
@@ -168,28 +148,28 @@ class AnnotateDmaAndSliceCyclesPass
                 auto loc = sliceTaskOp.getLoc();
                 auto opName = sliceTaskOp.getOpName();
 
-                if (cewr != 0 && cepr != 0 && cewr != cepr) {
+                if (cycles.cewr != 0 && cycles.cepr != 0 && cycles.cewr != cycles.cepr) {
                     llvm::errs() << "\n"
-                                 << opName << " cewr != cepr: " << cewr << " vs " << cepr << " at "
-                                 << toString(loc) << "\n";
+                                 << opName << " cewr != cepr: " << cycles.cewr << " vs "
+                                 << cycles.cepr << " at " << toString(loc) << "\n";
                     llvm::errs() << " cewr : " << regNdlsAttr[NdlType::CEWR] << "\n";
                     llvm::errs() << " cepr : " << regNdlsAttr[NdlType::CEPR] << "\n";
                     isNdlCycleMatch = false;
                 }
 
-                if (deqw != 0 && acbr != 0 && deqw != acbr) {
+                if (cycles.deqw != 0 && cycles.acbr != 0 && cycles.deqw != cycles.acbr) {
                     llvm::errs() << "\n"
-                                 << opName << " deqw != acbr: " << deqw << " vs " << acbr << " at "
-                                 << toString(loc) << "\n";
+                                 << opName << " deqw != acbr: " << cycles.deqw << " vs "
+                                 << cycles.acbr << " at " << toString(loc) << "\n";
                     llvm::errs() << " deqw : " << memNdlsAttr[NdlType::DEQW] << "\n";
                     llvm::errs() << " acbr : " << regNdlsAttr[NdlType::ACBR] << "\n";
                     isNdlCycleMatch = false;
                 }
 
-                if (cepr != 0 && cedr != 0 && cepr != cedr) {
+                if (cycles.cepr != 0 && cycles.cedr != 0 && cycles.cepr != cycles.cedr) {
                     llvm::errs() << "\n"
-                                 << opName << " cepr != cedr: " << cepr << " vs " << cedr << " at "
-                                 << toString(loc) << "\n";
+                                 << opName << " cepr != cedr: " << cycles.cepr << " vs "
+                                 << cycles.cedr << " at " << toString(loc) << "\n";
                     llvm::errs() << " cepr : " << regNdlsAttr[NdlType::CEPR] << "\n";
                     llvm::errs() << " cedr : " << regNdlsAttr[NdlType::CEDR] << "\n";
                     isNdlCycleMatch = false;

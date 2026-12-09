@@ -79,10 +79,27 @@ uint64_t cdmaTransferBytes(mlir::Value src);
 // Estimated CDMA cycles using the config-dependent throughput factor.
 uint64_t estimateCdmaCycles(uint64_t bytes);
 
-// Cycles of one NDL: the product of its H dims (and the SDIM write overhead for a
-// memory NDL).
-size_t ndlCycle(torq_hw::RegNdlAttr attr);
-size_t ndlCycle(torq_hw::MemNdlAttr attr);
+/// Cycle counts grouped by descriptor type for a slice task.
+struct SliceTaskCycleCounts {
+    size_t dedr;
+    size_t dewr;
+    size_t debr;
+    size_t deqw;
+    size_t cedw;
+    size_t cedr;
+    size_t ceww;
+    size_t cewr;
+    size_t cepr;
+    size_t acbw;
+    size_t acbr;
+    size_t acpr;
+
+    /// Returns the cycle count of the busiest bus.
+    uint64_t estimateTotal() const;
+};
+
+/// Sums memory descriptor cycles and uses the last register descriptor per type.
+SliceTaskCycleCounts getSliceTaskCycleCounts(torq_hw::SliceTaskOp sliceTaskOp);
 
 // Estimated cycles of a slice task: its busiest bus, as
 // AnnotateDmaAndSliceCyclesPass records it for ProfilingPass.
