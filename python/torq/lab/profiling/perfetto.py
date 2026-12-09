@@ -716,13 +716,16 @@ def _get_compile_time_range(dispatch, start_op, end_op):
 
 
 def _get_compile_runtime_scale(compile_duration_ns, runtime_start_ns, runtime_end_ns):
-    """Fit the compile overlay to runtime; this is separate from clock normalization."""
+    """
+    Fit the compile overlay to runtime; this is separate from clock normalization.
+    Returns None when there is no usable runtime window (a missing timestamp or a duration <= 0).
+    """
     if runtime_start_ns is None or runtime_end_ns is None:
-        raise Exception("Missing runtime start or end timestamp")
+        return None
 
     runtime_duration_ns = runtime_end_ns - runtime_start_ns
     if runtime_duration_ns <= 0 or compile_duration_ns <= 0:
-        raise Exception("Zero or negative runtime or compile time duration")
+        return None
 
     return runtime_duration_ns / compile_duration_ns
 
@@ -762,20 +765,20 @@ def _index_nss_programs(dispatch):
         if not isinstance(wu, NssProgramWorkUnitDebugInfo):
             continue
         time_range = _get_compile_time_range(dispatch, wu.start_operation, wu.end_operation)
-        # A work unit without a runtime end timestamp (a chained program whose
-        # end is merged into the chain's end, or a run cut short) has no
-        # measurable runtime window, so it cannot be scaled into an overlay;
-        # skip it rather than fail the whole annotation.
-        if (
-            time_range is not None
-            and wu.start_time_ns is not None
-            and wu.end_time_ns is not None
-        ):
-            scale = _get_compile_runtime_scale(time_range[2], wu.start_time_ns, wu.end_time_ns)
-            nss_program_lookup.append((wu, time_range[0], time_range[1], scale))
-            nss_scale_map[wu] = scale
-            for related_wu in wu.related_workunits:
-                parent_nss_map[related_wu] = (wu, time_range[0], scale)
+        if time_range is None:
+            continue
+        # A program without a runtime window is left without an overlay, with the work units it
+        # manages, instead of failing the whole annotation. This happens when a dispatch is
+        # chained to the next one: its final WaitNSS doesn't run and logs no event, so its last
+        # program has no end time (and the next dispatch's first program no start time). A run
+        # cut short does the same.
+        scale = _get_compile_runtime_scale(time_range[2], wu.start_time_ns, wu.end_time_ns)
+        if scale is None:
+            continue
+        nss_program_lookup.append((wu, time_range[0], time_range[1], scale))
+        nss_scale_map[wu] = scale
+        for related_wu in wu.related_workunits:
+            parent_nss_map[related_wu] = (wu, time_range[0], scale)
 
     return nss_program_lookup, parent_nss_map, nss_scale_map
 
@@ -789,14 +792,10 @@ def _scaled_async_duration(dispatch, workunit, scale):
 
 def _nss_program_placement(dispatch, workunit, nss_scale_map):
     """Place an NSS program at its runtime start, with its scaled compile duration."""
-    time_range = _get_compile_time_range(dispatch, workunit.start_operation, workunit.end_operation)
-    if time_range is None or workunit.start_time_ns is None:
-        return None
     scale = nss_scale_map.get(workunit)
     if scale is None:
-        # The work unit had no runtime end timestamp (see _index_nss_programs),
-        # so its compile estimate cannot be scaled into a runtime window.
-        return None
+        return None  # no compile time or no runtime window (see _index_nss_programs)
+    time_range = _get_compile_time_range(dispatch, workunit.start_operation, workunit.end_operation)
     end = workunit.start_time_ns + round(time_range[2] * scale)
     return CompilePlacement(workunit, 0, workunit.start_time_ns, end,
                             _scaled_async_duration(dispatch, workunit, scale))

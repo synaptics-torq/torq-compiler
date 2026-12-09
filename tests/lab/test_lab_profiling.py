@@ -410,3 +410,40 @@ def test_report_reads_the_overview_of_older_traces(tmp_path):
     summary = extract_perfetto_summary(trace)
     assert (summary["slice_0_time"], summary["slice_1_time"], summary["css_time"]) == \
         ("2.000ms", "1.000ms", "5.000µs")
+
+
+# -- compile-time overlay ---------------------------------------------------
+
+
+def test_compile_overlay_skips_nss_programs_without_runtime_window():
+    pytest.importorskip("google.protobuf")
+    from torq.lab.profiling.debug_info import (
+        HalDispatchDebugInfo, HalOperation, NssProgramWorkUnitDebugInfo, TimeDebugInfo,
+    )
+    from torq.lab.profiling.perfetto import _compile_placements
+
+    dispatch = HalDispatchDebugInfo()
+
+    def program(name, compile_window, runtime_start, runtime_end):
+        start_op = HalOperation(name=f"{name}.start", location=name)
+        wait_op = HalOperation(name=f"{name}.wait", location=name)
+        dispatch.compile_operation_times_ns[start_op] = TimeDebugInfo(compile_window[0], None)
+        dispatch.compile_operation_times_ns[wait_op] = TimeDebugInfo(None, compile_window[1])
+        # An action that doesn't run logs no event, so its operation has no runtime times
+        if runtime_start is not None:
+            dispatch.operation_times_ns[start_op] = TimeDebugInfo(runtime_start, runtime_start + 1)
+        if runtime_end is not None:
+            dispatch.operation_times_ns[wait_op] = TimeDebugInfo(runtime_end - 1, runtime_end)
+        workunit = NssProgramWorkUnitDebugInfo(dispatch, start_op, wait_op)
+        dispatch.workunits.append(workunit)
+        return workunit
+
+    complete = program("complete", (0, 100), 1000, 1200)
+    program("chained_to_next", (100, 200), 1300, None)  # its final WaitNSS didn't run
+    program("chained_from_prev", (200, 300), None, 1600)  # its StartNSS didn't run
+    program("zero_window", (300, 400), 1700, 1700)
+
+    placements = _compile_placements(dispatch)
+
+    assert [p.workunit for p in placements] == [complete]
+    assert (placements[0].start, placements[0].end) == (1000, 1200)
