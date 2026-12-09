@@ -48,12 +48,6 @@ class TorqHw {
         return _dmaTheoreticalBytesPerCycle * _dmaFactor;
     }
 
-    // Get the theoretical peak DMA throughput in bytes per cycle
-    double getDmaTheoreticalBytesPerCycle() const { return _dmaTheoreticalBytesPerCycle; }
-
-    // Get the DMA efficiency factor (practical ratio, typically 0.60-0.70)
-    double getDmaFactor() const { return _dmaFactor; }
-
     TorqHw(
         std::string name, uint32_t hw_id, std::string description, size_t lramSize,
         size_t sliceCount, std::string cssConfigName, std::string nssConfigName,

@@ -42,25 +42,6 @@ static int64_t elementOffsetToBytes(int64_t elementOffset, Type elementType) {
     return torq::div_ceil(offsetBits, 8);
 }
 
-size_t getShapeTypeDataSize(mlir::ShapedType type) {
-    auto shape = type.getShape();
-    if (shape.empty()) {
-        return 0;
-    }
-    auto elementType = type.getElementType();
-    auto elementSize = getScalarSizeBytes(elementType);
-    auto numElements = shape[0];
-    for (int i = 1; i < shape.size(); i++) {
-
-        if (shape[i] == ShapedType::kDynamic) {
-            llvm::report_fatal_error("Unsupported dynamic shape");
-        }
-
-        numElements *= shape[i];
-    }
-    return numElements * elementSize;
-}
-
 bool memRefHasDynamicOffset(MemRefType memRefType) {
     if (auto stridesAttr = mlir::dyn_cast_if_present<StridedLayoutAttr>(memRefType.getLayout())) {
         return stridesAttr.getOffset() == ShapedType::kDynamic;

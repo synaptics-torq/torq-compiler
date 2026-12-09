@@ -267,12 +267,6 @@ static int iterationCount(const RegNdlDimsData &dims) {
     return count;
 }
 
-// Compute the total number of H iterations in an NDL data struct
-static int iterationCount(const MemNdlData *ndl) {
-    assert(ndl && "NDL not defined");
-    return iterationCount(ndl->dims);
-}
-
 // return bus width in bytes
 static int getBusWidth(NdlType type) {
     switch (type) {

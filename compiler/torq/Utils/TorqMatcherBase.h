@@ -73,15 +73,6 @@ class TorqStructuredOpMatcher
 
     // ------------------- IREE-compatible predicates -------------------
 
-    // Checks whether the linalg op's number of loops is at least `rank`.
-    // EX: `minRank(2)` matches ops with rank >= 2 (2D+ elementwise, matmul, etc.).
-    TorqStructuredOpMatcher &minRank(int64_t rank) {
-        return addPredicate([rank](OpTy op) {
-            return static_cast<int64_t>(cast<linalg::LinalgOp>(op.getOperation()).getNumLoops()) >=
-                   rank;
-        });
-    }
-
     // Checks whether every loop iterator is `parallel`.
     TorqStructuredOpMatcher &allParallel() {
         return addPredicate([](OpTy op) {

@@ -453,27 +453,6 @@ bool useBlockTranspose(
 
 bool usePaddedBlockTranspose(int batchDims, int rank) { return batchDims == rank - 2; }
 
-// Groups the given dimensions that are continuous
-// Eg: Size(2, 3, 4, 5) Stride(192, 64, 5, 1) -> Size(6, 20) Stride (3, 5)
-llvm::SmallVector<ShapeStrideTuple>
-groupAsDenseDims(llvm::SmallVector<int64_t> dataShape, llvm::SmallVector<int64_t> dataStrides) {
-    int32_t shapeSize = dataShape.size();
-    uint32_t total_strides = 1;
-    uint32_t total_idxs = dataShape.back();
-
-    llvm::SmallVector<ShapeStrideTuple> max_entry_splits = {{total_idxs, total_strides}};
-    for (int i = shapeSize - 2; i >= 0; --i) {
-        total_strides = dataStrides[i];
-        if (total_strides != total_idxs) { // If the stride and size doesn't match then its a
-            // not a continuous array
-            max_entry_splits.push_back({1, total_strides});
-        }
-        max_entry_splits.back().size *= dataShape[i];
-        total_idxs = dataShape[i] * total_strides;
-    }
-    return max_entry_splits;
-}
-
 // Function to create alternative 0's and 1's for each of the input of D2S
 //  8bit output:
 //  0, 1, 0, 1

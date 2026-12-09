@@ -18,9 +18,6 @@ int64_t getElementSizeBytes(ShapedType shapedType);
 // Return the size in bytes required to store a scalar of the given type
 int64_t getScalarSizeBytes(Type type);
 
-// returns the data size with tensor shapeType in the case before bufferization
-size_t getShapeTypeDataSize(mlir::ShapedType type);
-
 void setLramAddress(Operation *op, int64_t address);
 std::optional<int64_t> getLramAddress(Value value);
 std::optional<int64_t> getLramAddress(Operation *op);

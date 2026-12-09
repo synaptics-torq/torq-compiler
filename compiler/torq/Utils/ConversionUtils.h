@@ -399,17 +399,6 @@ bool useBlockTranspose(
 // convs).
 bool usePaddedBlockTranspose(int batchDims, int rank);
 
-struct ShapeStrideTuple {
-    int64_t size;
-    int64_t stride;
-};
-
-// Groups the given dimensions that are continuous
-// Eg: Size(2, 3, 4, 5) Stride(192, 64, 5, 1) -> Size(6, 20) Stride (3, 5)
-llvm::SmallVector<ShapeStrideTuple> groupAsDenseDims(
-    llvm::SmallVector<int64_t> indices_shape, llvm::SmallVector<int64_t> indices_strides
-);
-
 std::vector<int8_t> genD2SWeights(size_t result_size);
 
 bool isWideKernel1DValidConv(mlir::syna::torq_hl::Conv2DOp op);
