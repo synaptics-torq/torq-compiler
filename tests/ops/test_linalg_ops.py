@@ -16,7 +16,7 @@ HOST_CSS_DIR = "linalg_ops_host_css"
 ) + [Case("sub-f32-column-8x4-css.mlir", next(
     p for p in list_mlir_files(HOST_CSS_DIR) if p.name == "sub-f32-column-8x4.mlir"
 ))])
-def case_config(request):
+def case_config(request, runtime_hw_type):
 
     no_negative_input = [
         'sqrt',
@@ -52,6 +52,19 @@ def case_config(request):
     need_input_type_tc += ["reshape-collapse-expand.mlir"]
 
     extra_args["torq_compiler_options"] = []
+    # Two adds in a row: keep them as two dispatches so the runtime sees a command
+    # buffer with more than one (fusion would merge them into one). Three operations
+    # per NSS block give each add an even block count, so the first dispatch's free
+    # LRAM slot matches the second dispatch's entry slot and chaining can occur.
+    if "add-two-steps" in request.param.data.name:
+        extra_args["torq_compiler_options"].extend([
+            "--torq-disable-dispatch-fusion", "--torq-nss-block-size=3",
+        ])
+        # On the board the two dispatches must actually chain: the flag makes
+        # the submission fail when no boundary does, so a silent fallback to
+        # separate dispatches cannot pass the numerical comparison.
+        if runtime_hw_type.data == "astra_machina":
+            extra_args["torq_runtime_options"] = ["--torq_chain_require"]
     if "exp.mlir" in request.param.name:
         extra_args["torq_compiler_options"].append("--torq-enable-general-exp")
     if "reciprocal-inf" in request.param.name:

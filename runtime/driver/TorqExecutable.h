@@ -50,6 +50,10 @@ public:
     uint32_t waitActionIndex;
     uint32_t terminatorSection;
     uint32_t terminatorOffset;
+    // cross-dispatch boundaries are stitched by the command buffer at
+    // finalize; the single-dispatch paths leave their terminators and
+    // actions untouched
+    bool crossDispatch = false;
   };
 
   // One entry point of the executable (ADR0008): a HAL export and what is
@@ -90,8 +94,8 @@ public:
     : torq_(nullptr), nativeExecutable_(nativeExecutable), actionIndex_(0) {}
 
   iree_status_t initialize();
-  
-  ns(ExecutableDef_table_t) executableDef();
+
+  ns(ExecutableDef_table_t) executableDef() const;
 
   // name of the entry point selected by the current (or first) dispatch
   std::string executableName();  
@@ -115,6 +119,13 @@ public:
 
   // execute a dispatch of an entry point using the input/output bindings in the specified state
   iree_status_t executeDispatch(uint32_t ordinal, iree_hal_executable_dispatch_state_v0_t* state);
+
+  // True when this executable will acquire the NPU network at dispatch
+  // time. The deferred command buffer sizes its single acquire/release
+  // window from this, and an executable whose zero XRAM footprint skipped
+  // hardware setup never acquires: counting it as the window's first member
+  // would leave every later dispatch skipping the acquire it needs.
+  bool needsNpuNetwork() const { return needsNpuNetwork_ && hasHardware(); }
 
   ~TorqExecutable();
 
@@ -177,6 +188,115 @@ private:
   bool requiresRelocation_{false};
   uint32_t rebaseDelta_{0};
 
+  // cross-dispatch chaining. The compiler marks the dispatch-last program's
+  // chain end with a preload tail (a DMA of the successor's first block into
+  // the free LRAM slot, dead code behind last_cmd) and a cross_dispatch
+  // boundary. The deferred command buffer stitches a boundary when the
+  // successor's head is pure and the slots line up: clear the terminator's
+  // last_cmd, patch the preload source to the successor's first block, skip
+  // the predecessor's final WaitNSS and the successor's head
+  // HostCopy/StartNSS.
+  struct XdispTail {
+    uint32_t waitActionIndex;    // the dispatch-final WaitNSS action index
+    uint32_t terminatorSection;  // word carrying last_cmd
+    uint32_t terminatorOffset;
+    uint32_t preloadSrcSection;  // DMA_XR SRC.HEAD word (NextExecutable reloc)
+    uint32_t preloadSrcOffset;
+    uint32_t freeSlot;           // baked LRAM free-slot base (link addend)
+  };
+  std::vector<char> xdispTailPresent_;  // per entry point
+  std::vector<XdispTail> xdispTails_;   // per entry point
+  std::vector<char> xdispStitched_;     // per entry point
+  std::vector<uint32_t> xdispStitchedSrc_;
+
+ public:
+  struct XdispTailInfo {
+    uint32_t waitActionIndex{0};
+    uint32_t freeSlot{0};       // baked LRAM base (placement is identity)
+    uint32_t preloadBytes{0};   // the tail DMA's length (from the tail image)
+    bool pureAfterWait{false};  // no hardware-touching actions after it
+  };
+  struct XdispHeadInfo {
+    uint32_t hostCopyAction{0};  // action index of the first-block load
+    uint32_t startAction{0};     // action index of the first StartNSS
+    uint32_t entrySlot{0};       // baked LRAM entry of the first program
+    uint32_t blockSource{0};     // baked (unrebased) XRAM address of block 0
+    uint32_t blockBytes{0};      // first-block copy size
+  };
+
+  // false when there is no usable cross-dispatch tail/head for this entry
+  // point (no tail, or not on the relocation/replay path)
+  bool xdispTailInfo(size_t ordinal, XdispTailInfo& out) const;
+  bool xdispHeadInfo(size_t ordinal, XdispHeadInfo& out) const;
+
+  // loading is eager at initialize(); the deferred command buffer calls this
+  // before stitching so both orders (load-then-stitch, stitch-after-reload)
+  // have one hook
+  iree_status_t ensureLoaded();
+
+  // stitch this entry point's chain tail to the successor entry point
+  // (successor == nullptr restores the terminator's last_cmd). Writes two
+  // words in the loaded XRAM image.
+  iree_status_t stitchCrossDispatch(size_t ordinal, TorqExecutable* successor,
+                                    size_t successorOrdinal);
+
+  bool crossDispatchStitched(size_t ordinal) const { return xdispStitched_[ordinal]; }
+
+  // finish the deferred output sync of a mid-chain dispatch after the chain's
+  // final engine halt (uses the attachment marks saved when deferring)
+  iree_status_t finishDeferredOutputs(size_t ordinal,
+                                      iree_hal_executable_dispatch_state_v0_t* state);
+
+  // Abandon any attachments this entry point's chain/deferred output state
+  // still holds: detach everything the marks say is attached and clear them.
+  // Used on the command buffer's error path; a no-op when nothing is marked.
+  iree_status_t detachChainedAttachments(
+      size_t ordinal, iree_hal_executable_dispatch_state_v0_t* state);
+
+  // Attach this entry point's writable bindings (called at chain setup for a
+  // chained successor, whose writeInputs is skipped: its inputs are forwarded
+  // onto the predecessor's attachments, but its outputs still need backing
+  // pages before the engine reaches them). The marks land in
+  // deferredZeroCopyAttached_ and are adopted by executeDispatch so the
+  // readback/cleanup detaches what this attached.
+  iree_status_t attachChainedOutputBindings(size_t ordinal,
+                                            iree_hal_executable_dispatch_state_v0_t* state);
+
+  // baked -> final XRAM translation (the command buffer needs it to compute
+  // forwarding addresses)
+  uint32_t finalXramAddress(uint32_t baked) const { return rebaseXram(baked); }
+
+  // Best-effort release of the NPU network lease held by this executable's
+  // hardware context. False when nothing was acquired; safe to call on the
+  // command buffer's cleanup path.
+  bool releaseNpu();
+
+  // Re-point every patched word of binding[vecPos] to a new base address.
+  // Cross-dispatch forwarding: the chained successor's engine reads the
+  // predecessor's output in place, so the successor's binding words are
+  // rewritten to the predecessor's final address; passing the binding's own
+  // final address restores the default. Idempotent per (vecPos, base).
+  iree_status_t forwardBinding(size_t ordinal, uint32_t bindingVecPos, uint32_t newBase);
+
+  // current forwarded base of binding[vecPos]; false = not forwarded
+  bool bindingForwardedBase(size_t ordinal, uint32_t bindingVecPos,
+                            uint32_t& outBase) const;
+
+  // entry-point bindings/actions (version 4 entry point tables; legacy images
+  // have exactly one entry point)
+  ns(Binding_vec_t) bindingsAt(size_t ordinal) const {
+    return entryPoints_[ordinal].bindings;
+  }
+  ns(HostAction_vec_t) actionsAt(size_t ordinal) const {
+    return entryPoints_[ordinal].actions;
+  }
+
+ private:
+  // zero-copy attachment marks saved while outputs are deferred (chain middle)
+  std::vector<std::vector<uint8_t>> deferredZeroCopyAttached_;
+  // (entry point, binding vector position) -> current forwarded base
+  std::unordered_map<uint64_t, uint32_t> forwardedBindings_;
+
   // parse and index the relocation tables; rejects malformed executables
   iree_status_t parseRelocations();
 
@@ -226,9 +346,9 @@ private:
   iree_status_t writeInputs(iree_hal_executable_dispatch_state_v0_t* state,
                             std::vector<uint8_t>& zeroCopyAttached);
 
-  // reads the outputs from XRAM to the user buffers
+  // reads the outputs from XRAM to the user buffers (of entry point ordinal)
   iree_status_t readOutputs(iree_hal_executable_dispatch_state_v0_t* state,
-                            std::vector<uint8_t>& zeroCopyAttached);
+                            std::vector<uint8_t>& zeroCopyAttached, size_t ordinal);
 
   iree_status_t loadNpuCode();
   iree_status_t loadHostCode();

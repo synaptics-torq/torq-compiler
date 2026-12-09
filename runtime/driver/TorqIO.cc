@@ -32,6 +32,8 @@ bool        FLAG_torq_explicit_dmabuf_sync = false;
 bool        FLAG_torq_enable_css_logs = false;
 bool        FLAG_torq_skip_hardware_compatibility_check = false;
 int         FLAG_torq_rebase       = 0;
+int         FLAG_torq_chain_max_dispatches = 0;
+bool        FLAG_torq_chain_require = false;
 
 #if IREE_FLAGS_ENABLE_CLI == 1
 IREE_STATIC_INITIALIZER(iree_flag_register_torq_hw_type) {
@@ -78,6 +80,20 @@ IREE_STATIC_INITIALIZER(iree_flag_register_torq_rebase) {
                      iree_make_cstring_view("torq_rebase"),
                      iree_make_cstring_view("Testing: uniformly translate every XRAM address by this many bytes to catch baked-address reads (requires relocation-enabled vmfb)"));
 }
+IREE_STATIC_INITIALIZER(iree_flag_register_torq_chain_max_dispatches) {
+  iree_flag_register(__FILE__, __LINE__, IREE_FLAG_TYPE_int32_t,
+                     (void*)&FLAG_torq_chain_max_dispatches, NULL, NULL,
+                     iree_make_cstring_view("torq_chain_max_dispatches"),
+                     iree_make_cstring_view("Debug: cap the number of dispatches linked into one kernel job "
+                                            "(1 disables cross-dispatch chaining; 0 = no cap)"));
+}
+IREE_STATIC_INITIALIZER(iree_flag_register_torq_chain_require) {
+  iree_flag_register(__FILE__, __LINE__, IREE_FLAG_TYPE_bool,
+                     (void*)&FLAG_torq_chain_require, NULL, NULL,
+                     iree_make_cstring_view("torq_chain_require"),
+                     iree_make_cstring_view("Testing: fail a submission whose command buffer chains no "
+                                            "dispatch boundary"));
+}
 #endif  // IREE_FLAGS_ENABLE_CLI
 
 #else  // !IREE_FILE_IO_ENABLE
@@ -89,6 +105,8 @@ bool        FLAG_torq_explicit_dmabuf_sync = false;
 bool        FLAG_torq_enable_css_logs = false;
 bool        FLAG_torq_skip_hardware_compatibility_check = false;
 int         FLAG_torq_rebase       = 0;
+int         FLAG_torq_chain_max_dispatches = 0;
+bool        FLAG_torq_chain_require = false;
 
 #endif  // IREE_FILE_IO_ENABLE
 

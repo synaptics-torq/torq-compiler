@@ -762,7 +762,15 @@ def _index_nss_programs(dispatch):
         if not isinstance(wu, NssProgramWorkUnitDebugInfo):
             continue
         time_range = _get_compile_time_range(dispatch, wu.start_operation, wu.end_operation)
-        if time_range is not None and wu.start_time_ns is not None:
+        # A work unit without a runtime end timestamp (a chained program whose
+        # end is merged into the chain's end, or a run cut short) has no
+        # measurable runtime window, so it cannot be scaled into an overlay;
+        # skip it rather than fail the whole annotation.
+        if (
+            time_range is not None
+            and wu.start_time_ns is not None
+            and wu.end_time_ns is not None
+        ):
             scale = _get_compile_runtime_scale(time_range[2], wu.start_time_ns, wu.end_time_ns)
             nss_program_lookup.append((wu, time_range[0], time_range[1], scale))
             nss_scale_map[wu] = scale
@@ -784,7 +792,11 @@ def _nss_program_placement(dispatch, workunit, nss_scale_map):
     time_range = _get_compile_time_range(dispatch, workunit.start_operation, workunit.end_operation)
     if time_range is None or workunit.start_time_ns is None:
         return None
-    scale = nss_scale_map[workunit]
+    scale = nss_scale_map.get(workunit)
+    if scale is None:
+        # The work unit had no runtime end timestamp (see _index_nss_programs),
+        # so its compile estimate cannot be scaled into a runtime window.
+        return None
     end = workunit.start_time_ns + round(time_range[2] * scale)
     return CompilePlacement(workunit, 0, workunit.start_time_ns, end,
                             _scaled_async_duration(dispatch, workunit, scale))

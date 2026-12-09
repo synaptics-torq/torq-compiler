@@ -14,6 +14,9 @@
 #include "iree/io/file_contents.h"
 #include "iree/tooling/context_util.h"
 #include "iree/tooling/run_module.h"
+#include "iree/tooling/function_io.h"
+#include "iree/tooling/function_util.h"
+#include "iree/tooling/process_results.h"
 #include "iree/vm/bytecode/archive.h"
 #include "iree/vm/api.h"
 
@@ -30,6 +33,161 @@
 IREE_FLAG(string, dump_dispatches, "",
           "Writes a JSON summary of Torq dispatch segments to the specified"
           " file and exits without running the model.");
+
+IREE_FLAG(int32_t, torq_repeat, 1,
+          "Runs the function this many times within one process, reusing one "
+          "VM context and device; only the final run's outputs are "
+          "written/checked. For warm-process steady-state measurement: each "
+          "process-launch approach pays cold device setup per run.");
+
+// Original argv, captured at main entry for the repeat path's flag re-gather.
+static int g_argc_for_repeat = 0;
+static char** g_argv_for_repeat = NULL;
+
+// run_module.c keeps its --function/--input flag lists static, so the repeat
+// path re-gathers the raw values from argv here.
+static void torq_collect_cli_args(int argc, char** argv,
+                                  std::string& out_function,
+                                  std::vector<std::string>& out_inputs) {
+  for (int i = 1; i < argc; ++i) {
+    std::string arg(argv[i]);
+    if (arg == "--function" && i + 1 < argc) {
+      out_function = argv[++i];
+    } else if (arg.rfind("--function=", 0) == 0) {
+      out_function = arg.substr(sizeof("--function=") - 1);
+    } else if (arg == "--input" && i + 1 < argc) {
+      out_inputs.push_back(argv[++i]);
+    } else if (arg.rfind("--input=", 0) == 0) {
+      out_inputs.push_back(arg.substr(sizeof("--input=") - 1));
+    }
+  }
+}
+
+// Runs the function `repeats` times against one VM context/device. Mirrors
+// run_module.c's static create_run_context + run_function, minus replay
+// recording and async fences (Torq functions are synchronous). Inputs are
+// parsed once and reused every run; outputs are processed (printed, written,
+// checked) only for the final run.
+static iree_status_t torq_tooling_run_module_repeated(
+    iree_vm_instance_t* instance, iree_allocator_t host_allocator, int repeats,
+    int* out_exit_code) {
+  std::string function_name;
+  std::vector<std::string> input_specs;
+  // iree_flags_parse_checked may have permuted argv; use the post-parse one
+  // is not accessible here, so scan the original argv captured at main entry.
+  torq_collect_cli_args(g_argc_for_repeat, g_argv_for_repeat, function_name,
+                        input_specs);
+
+  iree_tooling_module_list_t module_list;
+  iree_tooling_module_list_initialize(&module_list);
+  IREE_RETURN_IF_ERROR(
+      iree_tooling_load_modules_from_flags(instance, host_allocator,
+                                           &module_list),
+      "loading modules and dependencies");
+
+  iree_status_t status = iree_ok_status();
+  iree_vm_module_t* main_module = iree_tooling_module_list_back(&module_list);
+  if (!main_module) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "no user module specified; use --module=file.vmfb");
+  }
+
+  iree_vm_context_t* context = NULL;
+  iree_hal_device_list_t* device_list = NULL;
+  iree_hal_allocator_t* device_allocator = NULL;
+  if (iree_status_is_ok(status)) {
+    status = iree_status_annotate_f(
+        iree_tooling_create_context_from_flags(
+            instance, module_list.count, module_list.values,
+            iree_string_view_empty(), host_allocator, &context, &device_list,
+            &device_allocator, /*out_replay_recorder=*/NULL),
+        "creating VM context");
+  }
+  iree_tooling_module_list_reset(&module_list);
+
+  iree_vm_function_t function = {0};
+  if (iree_status_is_ok(status)) {
+    if (function_name.empty()) {
+      status = iree_tooling_find_single_exported_function(main_module,
+                                                          &function);
+    } else {
+      status = iree_status_annotate_f(
+          iree_vm_module_lookup_function_by_name(
+              main_module, IREE_VM_FUNCTION_LINKAGE_EXPORT,
+              iree_make_cstring_view(function_name.c_str()), &function),
+          "looking up function '%s'", function_name.c_str());
+    }
+  }
+
+  iree_hal_device_t* device =
+      device_list ? iree_hal_device_list_at(device_list, 0) : NULL;
+
+  iree_string_view_t arguments_cconv = iree_string_view_empty();
+  iree_string_view_t results_cconv = iree_string_view_empty();
+  if (iree_status_is_ok(status)) {
+    iree_vm_function_signature_t signature =
+        iree_vm_function_signature(&function);
+    status = iree_vm_function_call_get_cconv_fragments(
+        &signature, &arguments_cconv, &results_cconv);
+  }
+
+  // Parse the inputs once; every repetition runs on the same input buffers.
+  iree_vm_list_t* inputs = NULL;
+  if (iree_status_is_ok(status)) {
+    std::vector<iree_string_view_t> spec_views;
+    spec_views.reserve(input_specs.size());
+    for (const std::string& spec : input_specs) {
+      spec_views.push_back(iree_make_string_view(spec.data(), spec.size()));
+    }
+    iree_string_view_list_t spec_list = {spec_views.size(), spec_views.data()};
+    status = iree_status_annotate_f(
+        iree_tooling_parse_variants(arguments_cconv, spec_list, device,
+                                    device_allocator, host_allocator, &inputs),
+        "parsing function inputs");
+  }
+
+  for (int r = 0; iree_status_is_ok(status) && r < repeats; ++r) {
+    iree_vm_list_t* outputs = NULL;
+    status = iree_vm_list_create(iree_vm_make_undefined_type_def(), 16,
+                                 host_allocator, &outputs);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    fprintf(stdout, "EXEC @%s [%d/%d]\n", function_name.c_str(), r + 1,
+            repeats);
+    fflush(stdout);
+    status = iree_status_annotate_f(
+        iree_vm_invoke(context, function, IREE_VM_INVOCATION_FLAG_NONE,
+                       /*policy=*/NULL, inputs, outputs, host_allocator),
+        "invoking function");
+    if (iree_status_is_ok(status) && r == repeats - 1 && device != NULL) {
+      iree_hal_buffer_params_t target_params = {
+          .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_MAPPING,
+          .access = IREE_HAL_MEMORY_ACCESS_ALL,
+          .type = IREE_HAL_MEMORY_TYPE_HOST_LOCAL |
+                  IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE,
+          .queue_affinity = IREE_HAL_QUEUE_AFFINITY_ANY,
+          .min_alignment = 0,
+      };
+      status = iree_tooling_transfer_variants(outputs, device, device_allocator,
+                                              target_params,
+                                              /*wait_fence=*/NULL,
+                                              /*signal_fence=*/NULL);
+      if (iree_status_is_ok(status)) {
+        status = iree_tooling_process_results_and_print(
+            device, results_cconv, outputs, host_allocator, out_exit_code);
+      }
+    }
+    iree_vm_list_release(outputs);
+  }
+
+  iree_vm_list_release(inputs);
+  iree_vm_context_release(context);
+  iree_hal_allocator_release(device_allocator);
+  iree_hal_device_list_free(device_list);
+  return status;
+}
+
 
 static std::string iree_tooling_find_module_path(int argc, char** argv) {
   std::string module_path;
@@ -292,6 +450,9 @@ int main(int argc, char** argv) {
   IREE_TRACE_APP_ENTER();
   IREE_TRACE_ZONE_BEGIN(z0);
 
+  g_argc_for_repeat = argc;
+  g_argv_for_repeat = argv;
+
   // FIXME: quick hack to change defaults until create a proper tool
   std::vector<std::string> allArgs = { argv[0],
                                       "--device=torq" };
@@ -352,8 +513,13 @@ int main(int argc, char** argv) {
   // and I/O handling.
   int exit_code = EXIT_SUCCESS;
   if (iree_status_is_ok(status)) {
-    status = iree_tooling_run_module_from_flags(instance, host_allocator,
-                                                &exit_code);
+    if (FLAG_torq_repeat > 1) {
+      status = torq_tooling_run_module_repeated(instance, host_allocator,
+                                                FLAG_torq_repeat, &exit_code);
+    } else {
+      status = iree_tooling_run_module_from_flags(instance, host_allocator,
+                                                  &exit_code);
+    }
   }
 
   iree_vm_instance_release(instance);

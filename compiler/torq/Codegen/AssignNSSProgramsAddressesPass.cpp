@@ -22,7 +22,8 @@ extern llvm::cl::opt<int> clMaxNssProgramsSize;
 
 namespace mlir::syna::torq {
 
-LogicalResult measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp);
+LogicalResult
+measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp, bool isDispatchLast);
 LogicalResult resolveGetBlockReadAddresses(torq_hl::CreateInvocationOp createInvocationOp);
 LogicalResult updateGetBlockOperations(torq_hl::CreateInvocationOp createInvocationOp);
 
@@ -107,7 +108,10 @@ assignNSSProgramsAddresses(func::FuncOp funcOp, int64_t nssProgramBase, int64_t 
     }
 
     for (auto invocationOp : nssInvocations.value()) {
-        if (failed(measureBlockSizes(invocationOp))) {
+        // the dispatch-last program (IR order is execution order) carries
+        // the cross-dispatch preload tail on its chain end; reserve its room
+        bool isDispatchLast = invocationOp == nssInvocations.value().back();
+        if (failed(measureBlockSizes(invocationOp, isDispatchLast))) {
             return failure();
         }
     }

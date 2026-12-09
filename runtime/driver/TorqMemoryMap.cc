@@ -136,3 +136,11 @@ extern "C" TorqMemoryMapC* torq_memory_map_create(iree_hal_device_t* device) {
 extern "C" void torq_memory_map_destroy(TorqMemoryMapC* memoryMap) {
   delete memoryMap;
 }
+
+extern "C" void torq_memory_map_lock_hardware(TorqMemoryMapC* memoryMap) {
+  memoryMap->hardwareMutex().lock();
+}
+
+extern "C" void torq_memory_map_unlock_hardware(TorqMemoryMapC* memoryMap) {
+  memoryMap->hardwareMutex().unlock();
+}

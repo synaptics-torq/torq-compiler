@@ -24,6 +24,22 @@ typedef struct iree_hal_torq_dispatch_state_v0_t {
     iree_device_size_t binding_offset_storage[IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT];
     iree_device_size_t binding_range_storage[IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT];
     uint8_t binding_flags_storage[IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT];
+    // per-execution cross-dispatch chain context, set by the deferred command
+    // buffer. All zero/-1 = normal execution.
+    // Action indices to skip in this run (the predecessor's final WaitNSS on
+    // the chained-away side; the successor's head HostCopy + StartNSS).
+    int32_t chain_skip_actions[3];
+    // all read bindings are already in place (produced or synced earlier in
+    // the chain): skip the whole writeInputs
+    uint8_t chain_skip_write_inputs;
+    // outputs are read back by the chain tail after the final engine halt:
+    // skip readOutputs (+ zero-copy cleanup) here
+    uint8_t chain_defer_outputs;
+    // hardware is acquired/released at the chain's ends only
+    uint8_t chain_skip_acquire;
+    uint8_t chain_skip_release;
+    // the deferred command buffer already holds the device-wide hardware lock
+    uint8_t chain_skip_device_lock;
 } iree_hal_torq_dispatch_state_v0_t;
 
 #define IREE_HAL_TORQ_BINDING_FLAG_ZERO_COPY_ELIGIBLE 0x1u
@@ -69,10 +85,18 @@ iree_status_t iree_hal_torq_command_buffer_initialize(
     iree_hal_command_category_t command_categories,
     iree_hal_queue_affinity_t queue_affinity, iree_host_size_t binding_capacity,
     iree_allocator_t host_allocator, iree_byte_span_t storage,
-    iree_hal_command_buffer_t** out_command_buffer);
+    bool deferred, iree_hal_command_buffer_t** out_command_buffer);
 
 void iree_hal_torq_command_buffer_deinitialize(
     iree_hal_command_buffer_t* base_command_buffer);
+
+// A deferred command buffer records its commands and executes them here, at
+// queue-execute time, after stitching the cross-dispatch chains decided at
+// finalize.
+bool iree_hal_torq_command_buffer_is_deferred(
+    iree_hal_command_buffer_t* command_buffer);
+iree_status_t iree_hal_torq_command_buffer_execute_deferred(
+    iree_hal_command_buffer_t* command_buffer);
 
 #ifdef __cplusplus
 }  // extern "C"

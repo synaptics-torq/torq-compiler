@@ -510,6 +510,10 @@ static iree_status_t iree_hal_torq_device_apply_deferred_command_buffer(
 
   // NOTE: we run unvalidated as inline command buffers don't support
   // binding tables and can be validated entirely while recording.
+  //
+  // The replay command buffer records instead of executing inline, so that
+  // the whole dispatch sequence is visible before anything runs; it is then
+  // executed in one go (cross-dispatch chaining) right after the replay.
   iree_hal_command_buffer_t* inline_command_buffer = NULL;
   IREE_RETURN_IF_ERROR(iree_hal_torq_command_buffer_initialize(
       device->device_allocator,
@@ -524,10 +528,14 @@ static iree_status_t iree_hal_torq_device_apply_deferred_command_buffer(
       iree_hal_command_buffer_allowed_categories(command_buffer),
       IREE_HAL_QUEUE_AFFINITY_ANY,
       /*binding_capacity=*/0, device->host_allocator, storage,
-      &inline_command_buffer));
+      /*deferred=*/true, &inline_command_buffer));
 
   iree_status_t status = iree_hal_deferred_command_buffer_apply(
       command_buffer, inline_command_buffer, binding_table);
+  if (iree_status_is_ok(status)) {
+    status =
+        iree_hal_torq_command_buffer_execute_deferred(inline_command_buffer);
+  }
 
   iree_hal_torq_command_buffer_deinitialize(inline_command_buffer);
   return status;
@@ -594,12 +602,20 @@ static iree_status_t iree_hal_torq_device_queue_execute(
                      IREE_ASYNC_WAIT_FLAG_NONE));
 
   // Run all deferred command buffers - any we could have run inline we
-  // already did during recording.
-  IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(
-      profile_scope, status,
-      IREE_HAL_TORQ_PROFILE_EVENT_HAL_QUEUE_APPLY_DEFERRED,
-      iree_hal_torq_device_apply_deferred_command_buffer(
-        device, command_buffer, binding_table));
+  // already did during recording. Our own deferred command buffer executes
+  // here, after the finalize stitch.
+  if (iree_hal_torq_command_buffer_is_deferred(command_buffer)) {
+    IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(
+        profile_scope, status,
+        IREE_HAL_TORQ_PROFILE_EVENT_HAL_QUEUE_APPLY_DEFERRED,
+        iree_hal_torq_command_buffer_execute_deferred(command_buffer));
+  } else {
+    IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(
+        profile_scope, status,
+        IREE_HAL_TORQ_PROFILE_EVENT_HAL_QUEUE_APPLY_DEFERRED,
+        iree_hal_torq_device_apply_deferred_command_buffer(
+          device, command_buffer, binding_table));
+  }
 
   // Signal all semaphores now that batch work has completed.
   IREE_HAL_TORQ_PROFILE_STAGE_IF_OK(

@@ -13,6 +13,7 @@
 #include <linux/dma-buf.h>
 
 #include <iostream>
+#include <cerrno>
 #include <cstring>
 #include <vector>
 
@@ -398,32 +399,101 @@ std::optional<TorqDeviceBuffer> TorqAstraMachinaLinux::allocateDeviceBuffer(size
 bool TorqAstraMachinaLinux::attachBinding(
     const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
 ) {
-    if (!_networkActive || _networkId == kInvalidNetworkId || buffer.handle == kInvalidFd) {
+    if (buffer.handle == kInvalidFd) {
         return TorqHw::attachBinding(buffer, xramAddr, dataOffset, size);
     }
 
-    struct torq_attach_binding_req req = {};
-    req.network_id = _networkId;
-    req.dmabuf_fd = buffer.handle;
-    req.xram_addr = xramAddr;
-    req.data_offset = dataOffset;
-    req.binding_size = size;
-    return ioctl(_torqDevNode, TORQ_IOCTL_ATTACH_BINDING, &req) == 0;
+    struct stat bufferStat = {};
+    if (fstat(buffer.handle, &bufferStat) != 0) {
+        fprintf(stderr, "dmabuf fstat failed: errno=%d (%s) fd=%d\n", errno,
+                strerror(errno), buffer.handle);
+        return false;
+    }
+
+    // An fd number can be reused after its dmabuf is closed. Include the
+    // kernel file identity so a new dmabuf cannot inherit the old buffer's
+    // persistent attachment just because it received the same fd.
+    for (const auto &e : _attachments) {
+        bool overlaps = xramAddr < e.addr + e.size && e.addr < xramAddr + size;
+        if (overlaps && e.handle == buffer.handle && e.device == bufferStat.st_dev &&
+            e.inode == bufferStat.st_ino && e.addr == xramAddr && e.offset == dataOffset &&
+            e.size == size) {
+            return true;
+        }
+    }
+
+    if (_networkId == kInvalidNetworkId) {
+        return TorqHw::attachBinding(buffer, xramAddr, dataOffset, size);
+    }
+
+    // The kernel requires a started network for the attach/detach ioctls;
+    // mappings persist across stop/start, so wrap in a temporary start/stop
+    // when no dispatch is in flight.
+    const bool startedHere = !_networkActive;
+    if (startedHere && !startNetwork()) {
+        return false;
+    }
+
+    bool ok = true;
+    // evict conflicting overlapping mappings (the kernel rejects overlapping
+    // attaches with EBUSY)
+    for (size_t i = 0; ok && i < _attachments.size();) {
+        const auto &e = _attachments[i];
+        bool overlaps = xramAddr < e.addr + e.size && e.addr < xramAddr + size;
+        if (!overlaps) {
+            ++i;
+            continue;
+        }
+        struct torq_detach_binding_req req = {};
+        req.network_id = _networkId;
+        req.xram_addr = e.addr;
+        req.data_offset = e.offset;
+        req.binding_size = e.size;
+        if (ioctl(_torqDevNode, TORQ_IOCTL_DETACH_BINDING, &req) != 0) {
+            fprintf(stderr, "eviction detach failed: errno=%d (%s) addr=0x%x\n",
+                    errno, strerror(errno), e.addr);
+            ok = false;
+            break;
+        }
+        _attachments.erase(_attachments.begin() + i);
+    }
+
+    if (ok) {
+        struct torq_attach_binding_req req = {};
+        req.network_id = _networkId;
+        req.dmabuf_fd = buffer.handle;
+        req.xram_addr = xramAddr;
+        req.data_offset = dataOffset;
+        req.binding_size = size;
+        if (ioctl(_torqDevNode, TORQ_IOCTL_ATTACH_BINDING, &req) != 0) {
+            fprintf(stderr, "attach ioctl failed: errno=%d (%s) addr=0x%x off=%zu size=%zu\n",
+                    errno, strerror(errno), xramAddr, dataOffset, size);
+            ok = false;
+        } else {
+            _attachments.push_back(
+                {buffer.handle, bufferStat.st_dev, bufferStat.st_ino, xramAddr, dataOffset, size}
+            );
+        }
+    }
+
+    if (startedHere) {
+        stopNetwork();
+    }
+    return ok;
 }
 
 bool TorqAstraMachinaLinux::detachBinding(
     const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
 ) {
-    if (!_networkActive || _networkId == kInvalidNetworkId || buffer.handle == kInvalidFd) {
-        return TorqHw::detachBinding(buffer, xramAddr, dataOffset, size);
-    }
-
-    struct torq_detach_binding_req req = {};
-    req.network_id = _networkId;
-    req.xram_addr = xramAddr;
-    req.data_offset = dataOffset;
-    req.binding_size = size;
-    return ioctl(_torqDevNode, TORQ_IOCTL_DETACH_BINDING, &req) == 0;
+    // Mappings persist until destroyNetwork tears them all down: per-dispatch
+    // detach ioctls are expensive and the deferred work lands in later network
+    // starts. Re-attachment of the same range is a registry no-op; a conflicting
+    // reuse is evicted at attach time.
+    (void)buffer;
+    (void)xramAddr;
+    (void)dataOffset;
+    (void)size;
+    return true;
 }
 
 uint8_t *TorqAstraMachinaLinux::regionHostPtr(uint32_t addr, size_t size) const {
@@ -463,7 +533,6 @@ std::optional<TorqDeviceBuffer> TorqAstraMachinaLinux::mapDeviceBufferAt(uint32_
         bool ok = attachBinding(*buffer, xramAddr, 0, size);
         if (startedHere) {
             stopNetwork();
-            _networkActive = false;
         }
         if (!ok) {
             TorqHw::freeDeviceBuffer(*buffer);
@@ -626,6 +695,7 @@ bool TorqAstraMachinaLinux::destroyNetwork() {
     LOGD << "Network " << _networkId << " destroyed successfully";
     _networkId = kInvalidNetworkId;
     _networkActive = false;
+    _attachments.clear();
     return true;
 }
 
@@ -637,6 +707,14 @@ bool TorqAstraMachinaLinux::acquire() {
 
     if (!TorqHw::acquire()) {
         return false;
+    }
+
+    // Started lazily on the first acquire and stopped at each release:
+    // several TorqHw instances share one device and the kernel admits only
+    // one started network at a time, so the network must not be held across
+    // releases. Persistent attachments stay valid across stop/start.
+    if (_networkActive) {
+        return true;
     }
 
     if (!startNetwork()) {
@@ -654,8 +732,16 @@ bool TorqAstraMachinaLinux::release() {
         return false;
     }
 
+    // Stop the network at each release: a process can hold several TorqHw
+    // instances (the device memory map plus one per executable), each with
+    // its own kernel network, and the kernel admits only one started network
+    // at a time — a network kept started blocks every other instance's
+    // start. Persistent attachments survive stop/start, so the registry's
+    // ioctl savings are unaffected.
     if (_networkActive) {
-        stopNetwork();
+        if (!stopNetwork()) {
+            return false;
+        }
         _networkActive = false;
     }
     return true;

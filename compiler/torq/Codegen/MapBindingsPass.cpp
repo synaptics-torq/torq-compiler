@@ -32,6 +32,12 @@
 
 #define DEBUG_TYPE "torq-map-bindings"
 
+namespace mlir::syna::torq {
+// Defined in Serialization.cpp; enables the relocation format (runtime
+// version 3), which dynamic-address bindings rely on.
+extern llvm::cl::opt<bool> clEmitRelocations;
+} // namespace mlir::syna::torq
+
 using namespace mlir::iree_compiler;
 
 namespace mlir::syna::torq {
@@ -84,6 +90,23 @@ static FailureOr<int32_t> tracePushConstantOrdinal(Value v) {
     if (!load)
         return failure();
     return static_cast<int32_t>(load.getOrdinal().getZExtValue());
+}
+
+// Recover the largest value a dynamic byte offset can take over every call
+// site, from the util.assume.int range annotations on the offset chain.
+// Returns std::nullopt when the chain carries no range bound.
+static std::optional<uint64_t> tracePushConstantMax(Value v) {
+    std::optional<uint64_t> maxOffset;
+    while (auto a = v.getDefiningOp<IREE::Util::AssumeIntOp>()) {
+        auto r = dyn_cast<OpResult>(v);
+        if (!r)
+            break;
+        if (!maxOffset) {
+            maxOffset = a.getUnionedUnsignedRange(r.getResultNumber()).second;
+        }
+        v = a.getOperand(r.getResultNumber());
+    }
+    return maxOffset;
 }
 
 static void updateSubViewUserTypes(PatternRewriter &rewriter, Operation *op) {
@@ -208,8 +231,6 @@ class HalInterfaceBindingSubspanPattern
         auto byteOffsetConstantOp = byteOffsetValue.getDefiningOp<arith::ConstantOp>();
 
         if (!byteOffsetConstantOp) {
-            // Route the dynamic region through a static buffer with
-            // pre/post host copies (skip pre for write-only, post for read-only).
             // Subspan offset only comes from push-constant in observed IR;
             // the subview pattern below handles the binding-load source.
             auto ordinal = tracePushConstantOrdinal(byteOffsetValue);
@@ -218,11 +239,39 @@ class HalInterfaceBindingSubspanPattern
                     "dynamic byte offset must trace to a single hal.interface.constant.load"
                 );
             }
+            // The reservation must cover the window at its largest: without a
+            // range bound on the offset the dynamic window could land
+            // anywhere, so binding in place is unsafe; keep snapshot copies.
+            auto maxOffset = tracePushConstantMax(byteOffsetValue);
 
             auto loc = subspanOp.getLoc();
+
+            if (clEmitRelocations && maxOffset) {
+                // Bind in place: map the binding with a dynamic address
+                // addend and let the program address the push-constant
+                // window directly (the runtime translates the mapping per
+                // dispatch and forwards the relocation-covered references).
+                // Available only with relocations: without relocation records
+                // there is no way to re-point the baked references per
+                // dispatch, so keep the snapshot copies there.
+                auto dynMap = syna::torq_hl::MapBindingOp::create(
+                    rewriter, loc, outputType, rewriter.getIndexAttr(0), subspanOp.getBindingAttr(),
+                    rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly),
+                    rewriter.getI32IntegerAttr(*ordinal), rewriter.getI64IntegerAttr(1),
+                    rewriter.getI32IntegerAttr(static_cast<int32_t>(*maxOffset))
+                );
+                rewriter.replaceOp(subspanOp, dynMap.getResult());
+                updateSubViewUserTypes(rewriter, dynMap);
+                return success();
+            }
+
+            // Route the dynamic region through a static buffer with
+            // pre/post host copies (skip pre for write-only, post for read-only).
             auto baseMap = syna::torq_hl::MapBindingOp::create(
                 rewriter, loc, outputType, rewriter.getIndexAttr(0), subspanOp.getBindingAttr(),
-                rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly)
+                rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly),
+                rewriter.getI32IntegerAttr(-1), rewriter.getI64IntegerAttr(1),
+                rewriter.getI32IntegerAttr(0)
             );
             auto destAlloc = memref::AllocOp::create(rewriter, loc, outputType, ValueRange{});
 
@@ -303,7 +352,8 @@ class HalInterfaceBindingSubspanPattern
 
         auto mapOp = rewriter.replaceOpWithNewOp<syna::torq_hl::MapBindingOp>(
             subspanOp, outputType, mlir::cast<IntegerAttr>(byteOffset), subspanOp.getBindingAttr(),
-            rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly)
+            rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly),
+            rewriter.getI32IntegerAttr(-1), rewriter.getI64IntegerAttr(1)
         );
 
         // update the memref layout offsets of all the subviews since we changed the parent one

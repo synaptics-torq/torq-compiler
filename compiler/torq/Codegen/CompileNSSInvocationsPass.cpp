@@ -24,6 +24,8 @@
 #include "torq/Serialization/DescGen.h"
 #include "torq/Utils/TorqUtils.h"
 
+#include "torq_nss_regs_struct.h"
+
 #define DEBUG_TYPE "torq-compile-nss-invocations"
 
 using namespace mlir::iree_compiler;
@@ -47,6 +49,61 @@ static constexpr int64_t kChainStubTailBytes = 4;
 // in the LRAM code slot: the program is left unchained instead of failing the
 // compile, since chaining is an optimisation and compiling is not.
 static constexpr const char *kNoChainStubAttr = "torq-no-chain-stub";
+
+// the cross-dispatch preload tail on the dispatch-last program's chain end:
+// DMA_XR register dump (1 header + 12 words), NSS CTRL/STATUS/START dump
+// (1 + 3), XR drain sync (1) — 18 words between the chain terminator and the
+// chain-link word, dead code unless the runtime stitches the boundary to a
+// successor executable
+static constexpr int64_t kXdispTailBytes = 18 * 4;
+
+// Writes the cross-dispatch preload tail at tailStart: a flat DMA_XR copy of
+// preloadBytes from the successor executable's code section into this
+// program's free LRAM slot, then start + drain of the XR channel so the
+// successor's first block is resident when the chain-link word jumps to it.
+// The two words the compiler cannot know (successor section, free slot) are
+// zero placeholders; their blob offsets relative to tailStart come back in
+// srcWordOffset / laddrWordOffset for relocation recording.
+static void buildCrossDispatchPreloadTail(
+    int8_t *tailStart, uint32_t preloadBytes, uint32_t &srcWordOffset, uint32_t &laddrWordOffset
+) {
+    torq_nss_regs_t regs{};
+    auto &xr = regs.DMA.DMA_XR;
+    constexpr uint32_t xrWords = sizeof(xr) / 4;
+    static_assert(xrWords == 12, "cross-dispatch preload tail assumes a 12-word DMA_XR block");
+    constexpr uint32_t xrBlock = offsetof(torq_nss_regs_t, DMA.DMA_XR);
+    // DMA_XR.CFG.laddr is word 3 of the block, DMA_XR.SRC.HEAD.a word 5
+    constexpr uint32_t laddrWord = (offsetof(torq_nss_regs_t, DMA.DMA_XR.CFG) - xrBlock) / 4 + 3;
+    constexpr uint32_t srcWord = (offsetof(torq_nss_regs_t, DMA.DMA_XR.SRC.HEAD) - xrBlock) / 4;
+
+    xr.CFG.mtu = 2; // default 4 beats
+    xr.CFG.llen = preloadBytes;
+    xr.CFG.laddr = 0; // placeholder: free slot, resolved at stitch
+    xr.CFG.xlen = preloadBytes;
+    xr.CFG.nd = 1;
+    xr.SRC.HEAD.a = 0; // placeholder: successor code section, resolved at stitch
+    xr.SRC.DIMS[0].DIM_SIZE.n = 1;
+    xr.SRC.DIMS[0].DIM_STRIDE.s = 0;
+
+    uint32_t *out = reinterpret_cast<uint32_t *>(tailStart);
+    uint32_t pos = 0;
+    out[pos++] = 0x10000000u | (xrWords << 16) | xrBlock;
+    memcpy(out + pos, &xr, xrWords * 4);
+    laddrWordOffset = (pos + laddrWord) * 4;
+    srcWordOffset = (pos + srcWord) * 4;
+    pos += xrWords;
+    // start the XR channel (NSS CTRL/STATUS/START dump at register offset 8)
+    out[pos++] = 0x10000000u | (3 << 16) | 8;
+    out[pos++] = 1;   // CTRL: ien_nss
+    out[pos++] = 0x4; // STATUS: xr
+    out[pos++] = 0x4; // START: xr
+    // drain the XR channel so the link target is resident, and the XW
+    // channel so the predecessor's output writes have landed before the
+    // successor's engine reads them (the unchained path got this ordering
+    // for free from the host's wait between dispatches)
+    out[pos++] = 0x60000000u | 0xC;
+    assert(pos * 4 == (uint32_t)kXdispTailBytes && "preload tail layout mismatch");
+}
 
 llvm::cl::opt<unsigned> clDmaInMtu(
     "torq-dma-in-mtu",
@@ -287,7 +344,8 @@ static LogicalResult processNssTask(
 
 static LogicalResult compileInvocation(
     torq_hl::CreateInvocationOp createInvocationOp, SmallVector<int32_t> &blockSizes,
-    SmallVector<int8_t> *code = nullptr, SmallVector<torq_addr_word_t> *addrWords = nullptr
+    SmallVector<int8_t> *code = nullptr, SmallVector<torq_addr_word_t> *addrWords = nullptr,
+    bool isDispatchLast = false
 ) {
 
     auto programOp = createInvocationOp.getProgram().getDefiningOp<torq_hl::ProgramOp>();
@@ -446,7 +504,9 @@ static LogicalResult compileInvocation(
                 // (measureBlockSizes reserved the tail unless the block had no
                 // room for it, in which case the program is not chained), and
                 // the engine never reads it while the terminator's
-                // last-command bit is set.
+                // last-command bit is set. The dispatch-last program
+                // additionally carries the cross-dispatch preload tail between
+                // terminator and link.
                 int64_t termOffset = -1;
                 for (auto &w : *addrWords) {
                     if (w.tag != TORQ_AW_CHAIN_TERM) {
@@ -464,14 +524,30 @@ static LogicalResult compileInvocation(
                         "NSS CFG chain terminator not found; cannot place the chain-link stub"
                     );
                 }
-                if (termOffset + 8 != (int64_t)code->size()) {
+                int64_t tailBytes = isDispatchLast ? kXdispTailBytes : 0;
+                if (termOffset + 8 + tailBytes != (int64_t)code->size()) {
                     return createInvocationOp.emitError(
                         "NSS chain terminator is not at the end of the code blob"
                     );
                 }
+                if (isDispatchLast) {
+                    uint32_t srcWordOffset, laddrWordOffset;
+                    buildCrossDispatchPreloadTail(
+                        code->data() + termOffset + 4, HwInfo::nss_max_program_size, srcWordOffset,
+                        laddrWordOffset
+                    );
+                    addrWords->push_back(
+                        {0, (uint32_t)(termOffset + 4 + srcWordOffset), TORQ_AW_XDISP_SRC, 0}
+                    );
+                    addrWords->push_back(
+                        {0, (uint32_t)(termOffset + 4 + laddrWordOffset), TORQ_AW_XDISP_LADDR, 0}
+                    );
+                }
                 uint32_t stub = 0x70000000; // link word, placeholder target 0
-                memcpy(code->data() + termOffset + 4, &stub, 4);
-                addrWords->push_back({0, (uint32_t)(termOffset + 4), TORQ_AW_CHAIN_LINK, stub});
+                memcpy(code->data() + termOffset + 4 + tailBytes, &stub, 4);
+                addrWords->push_back(
+                    {0, (uint32_t)(termOffset + 4 + tailBytes), TORQ_AW_CHAIN_LINK, stub}
+                );
             }
         }
     }
@@ -704,12 +780,14 @@ LogicalResult resolveGetBlockReadAddresses(torq_hl::CreateInvocationOp createInv
     return success();
 }
 
-LogicalResult measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp) {
+LogicalResult
+measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp, bool isDispatchLast) {
 
     SmallVector<int32_t> blockSizes;
 
     // compile the program to determine the actual used sizes (this updates blockSizes)
-    if (failed(compileInvocation(createInvocationOp, blockSizes))) {
+    if (failed(compileInvocation(createInvocationOp, blockSizes, nullptr, nullptr, isDispatchLast)
+        )) {
         return failure();
     }
 
@@ -721,15 +799,17 @@ LogicalResult measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp) 
         // the chain-link word is appended compiler-side after the chain
         // terminator, so it is not covered by the per-task accounting;
         // reserve its room on the final block (it rides into LRAM with the
-        // last block's DMA load)
-        if (blockSizes.back() + kChainStubTailBytes <= (int32_t)HwInfo::nss_max_program_size) {
-            blockSizes.back() += kChainStubTailBytes;
+        // last block's DMA load). The dispatch-last program additionally
+        // carries the cross-dispatch preload tail.
+        int64_t tailBytes = kChainStubTailBytes + (isDispatchLast ? kXdispTailBytes : 0);
+        if (blockSizes.back() + tailBytes <= (int32_t)HwInfo::nss_max_program_size) {
+            blockSizes.back() += tailBytes;
         }
         else {
-            // No room for the link word: leave the program unchained rather
-            // than reject a model that fits the slot without it. Its code is
-            // recompiled below without the stub, and the serializer marks no
-            // boundary where there is no link word.
+            // No room for the link word and the dispatch tail: leave the
+            // program unchained rather than reject a model that fits the slot
+            // without them. Its code is recompiled below without the tails,
+            // and the serializer marks no boundary where there is no link word.
             createInvocationOp->setAttr(
                 kNoChainStubAttr, UnitAttr::get(createInvocationOp.getContext())
             );
@@ -744,7 +824,8 @@ LogicalResult measureBlockSizes(torq_hl::CreateInvocationOp createInvocationOp) 
     return success();
 }
 
-static LogicalResult createDescriptors(torq_hl::CreateInvocationOp createInvocationOp) {
+static LogicalResult
+createDescriptors(torq_hl::CreateInvocationOp createInvocationOp, bool isDispatchLast) {
 
     auto programOp = createInvocationOp.getProgram().getDefiningOp<torq_hl::ProgramOp>();
 
@@ -755,7 +836,8 @@ static LogicalResult createDescriptors(torq_hl::CreateInvocationOp createInvocat
     SmallVector<torq_addr_word_t> addrWords;
 
     // compile the invocation to get the bitstream
-    if (failed(compileInvocation(createInvocationOp, blockSizes, &code, &addrWords))) {
+    if (failed(compileInvocation(createInvocationOp, blockSizes, &code, &addrWords, isDispatchLast)
+        )) {
         return failure();
     }
 
@@ -819,7 +901,11 @@ void CompileNSSInvocationsPass::runOnOperation() {
     }
 
     for (auto createInvocationOp : invocationOps) {
-        if (failed(createDescriptors(createInvocationOp))) {
+        // the dispatch-last program (IR order is execution order, so it is
+        // the last NSS invocation) carries the cross-dispatch preload tail
+        // on its chain end
+        bool isDispatchLast = createInvocationOp == invocationOps.back();
+        if (failed(createDescriptors(createInvocationOp, isDispatchLast))) {
             signalPassFailure();
             return;
         }

@@ -27,12 +27,17 @@ enum SectionKind : uint8 {
 // the runtime-chosen LRAM base of the NSS descriptor region (two-slot
 // contract). LramDescriptor records carry the baked LRAM address
 // in `addend` (absolute); the runtime maps it to the live slot base
-// before writing the masked bits.
+// before writing the masked bits. NextExecutable resolves to the start of
+// the successor executable's code section in the same command buffer; the
+// compiler cannot know it, so the runtime patches it at command-buffer
+// finalize when it stitches a cross-dispatch boundary. The word stays
+// poisoned (and dead) when the boundary is never chained.
 enum RelocTarget : uint8 {
   Section = 0,
   Binding = 1,
   Alloc = 2,
-  LramDescriptor = 3
+  LramDescriptor = 3,
+  NextExecutable = 4
 }
 
 // A single address patch inside a section's data (relocation
@@ -84,6 +89,26 @@ table Binding {
   // binding buffer property
   is_read_only: bool;
   is_write_only: bool;
+
+  // Dynamic address addend: when address_constant_index >= 0 the binding's
+  // XRAM address is translated per dispatch by
+  // constants[address_constant_index] * address_index_unit_bytes (a
+  // push-constant selected window inside a shared arena; -1 = static
+  // address). The runtime computes the window base at dispatch time, maps
+  // the binding there, and forwards every relocation-covered reference to
+  // it. Only meaningful in runtime_version >= 3 files (relocation-covered
+  // references are required for the forwarding).
+  address_constant_index: int32 = -1;
+  address_index_unit_bytes: uint32 = 1;
+
+  // Upper bound of the dynamic address addend: the largest value
+  // constants[address_constant_index] can take over every dispatch site of
+  // this executable, in units of address_index_unit_bytes. The window then
+  // spans [address, address + address_index_max * address_index_unit_bytes
+  // + size); the footprint and the mapped/attached ranges must cover it so
+  // the dynamic window can never land on a neighbor executable's sections.
+  // 0 when the window is static.
+  address_index_max: uint32 = 0;
 
 }
 
@@ -240,6 +265,14 @@ table ChainBoundary {
   wait_action_index: uint32;
   terminator_section: uint32;
   terminator_offset: uint32;
+  // when true, this boundary sits at the executable's last program and is a
+  // cross-dispatch candidate: the chain end carries an extra preload DMA
+  // between terminator and link whose source word holds a NextExecutable
+  // relocation, and the link target is resolved by the runtime at
+  // command-buffer finalize to the successor executable's first program
+  // entry. Nothing is patched and nothing changes when the boundary is
+  // never chained (the terminator's last_cmd keeps the extra words dead).
+  cross_dispatch: bool = false;
 }
 
 // One HAL export of the executable (runtime version 4): what the runtime

@@ -760,7 +760,10 @@ def TorqHL_MapBindingOp: TorqHL_Op<"map_binding"> {
     IndexAttr:$offset,
     IndexAttr:$binding_index,
     BoolAttr:$is_read_only,
-    BoolAttr:$is_write_only
+    BoolAttr:$is_write_only,
+    DefaultValuedAttr<I32Attr, "-1">:$address_constant_index,
+    DefaultValuedAttr<I64Attr, "1">:$address_index_unit_bytes,
+    DefaultValuedAttr<I32Attr, "0">:$address_index_max
   );
 
   let results = (outs

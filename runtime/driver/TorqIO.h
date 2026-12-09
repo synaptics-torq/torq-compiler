@@ -59,6 +59,8 @@ extern bool        FLAG_torq_explicit_dmabuf_sync;
 extern bool        FLAG_torq_enable_css_logs;
 extern bool        FLAG_torq_skip_hardware_compatibility_check;
 extern int         FLAG_torq_rebase;
+extern int         FLAG_torq_chain_max_dispatches;
+extern bool        FLAG_torq_chain_require;
 
 }  // namespace io
 }  // namespace synaptics

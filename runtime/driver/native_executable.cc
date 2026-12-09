@@ -200,6 +200,24 @@ bool iree_hal_torq_native_executable_is_zero_copy_binding(
   return get_torq_executable(base_value)->isZeroCopyBinding(ordinal, binding_id, effective_offset);
 }
 
+iree_hal_torq_Binding_vec_t iree_hal_torq_native_executable_bindings(
+    iree_hal_executable_t* base_value, uint32_t ordinal) {
+  synaptics::TorqExecutable* executable = get_torq_executable(base_value);
+  if (!executable || ordinal >= executable->entryPointCount()) {
+    return nullptr;
+  }
+  return executable->bindingsAt(ordinal);
+}
+
+iree_hal_torq_HostAction_vec_t iree_hal_torq_native_executable_actions(
+    iree_hal_executable_t* base_value, uint32_t ordinal) {
+  synaptics::TorqExecutable* executable = get_torq_executable(base_value);
+  if (!executable || ordinal >= executable->entryPointCount()) {
+    return nullptr;
+  }
+  return executable->actionsAt(ordinal);
+}
+
 iree_status_t iree_hal_torq_native_executable_run(iree_hal_executable_t* base_value, uint32_t ordinal, iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
 
     iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
@@ -209,7 +227,140 @@ iree_status_t iree_hal_torq_native_executable_run(iree_hal_executable_t* base_va
     }
     
     return get_torq_executable(base_value)->executeDispatch(ordinal, dispatch_state);
-    
+}
+
+// cross-dispatch chaining support for the deferred command buffer.
+iree_status_t iree_hal_torq_native_executable_xdisp_info(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_hal_torq_xdisp_info_t* out_info) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    memset(out_info, 0, sizeof(*out_info));
+
+    synaptics::TorqExecutable::XdispTailInfo tail;
+    if (torq_executable->xdispTailInfo(ordinal, tail)) {
+      out_info->has_tail = 1;
+      out_info->wait_action_index = tail.waitActionIndex;
+      out_info->pure_after_wait = tail.pureAfterWait ? 1 : 0;
+      out_info->free_slot = tail.freeSlot;
+      out_info->preload_bytes = tail.preloadBytes;
+    }
+
+    synaptics::TorqExecutable::XdispHeadInfo head;
+    if (torq_executable->xdispHeadInfo(ordinal, head)) {
+      out_info->has_head = 1;
+      out_info->head_copy_action = head.hostCopyAction;
+      out_info->head_start_action = head.startAction;
+      out_info->entry_slot = head.entrySlot;
+      out_info->block_bytes = head.blockBytes;
+    }
+
+    return iree_ok_status();
+}
+
+bool iree_hal_torq_native_executable_needs_npu_network(
+    iree_hal_executable_t* base_value) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->needsNpuNetwork();
+}
+
+int32_t iree_hal_torq_native_executable_chain_max_dispatches(void) {
+    return synaptics::io::FLAG_torq_chain_max_dispatches;
+}
+
+bool iree_hal_torq_native_executable_chain_require(void) {
+    return synaptics::io::FLAG_torq_chain_require;
+}
+
+bool iree_hal_torq_native_executable_release_npu(
+    iree_hal_executable_t* base_value) {
+    return get_torq_executable(base_value)->releaseNpu();
+}
+
+iree_status_t iree_hal_torq_native_executable_ensure_loaded(
+    iree_hal_executable_t* base_value) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->ensureLoaded();
+}
+
+iree_status_t iree_hal_torq_native_executable_stitch(
+    iree_hal_executable_t* exec_a, uint32_t ordinal_a,
+    iree_hal_executable_t* exec_b, uint32_t ordinal_b) {
+
+    synaptics::TorqExecutable* torq_a =
+        static_cast<synaptics::TorqExecutable*>(iree_hal_torq_native_executable_cast(exec_a)->torq_executable);
+    synaptics::TorqExecutable* torq_b =
+        exec_b ? static_cast<synaptics::TorqExecutable*>(iree_hal_torq_native_executable_cast(exec_b)->torq_executable)
+               : nullptr;
+
+    return torq_a->stitchCrossDispatch(ordinal_a, torq_b, ordinal_b);
+}
+
+iree_status_t iree_hal_torq_native_executable_finish_deferred_outputs(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->finishDeferredOutputs(ordinal, dispatch_state);
+}
+
+iree_status_t iree_hal_torq_native_executable_detach_chained_attachments(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->detachChainedAttachments(ordinal, dispatch_state);
+}
+
+iree_status_t iree_hal_torq_native_executable_attach_chained_outputs(
+    iree_hal_executable_t* base_value, uint32_t ordinal,
+    iree_hal_executable_dispatch_state_v0_t* dispatch_state) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->attachChainedOutputBindings(ordinal, dispatch_state);
+}
+
+uint32_t iree_hal_torq_native_executable_final_xram(
+    iree_hal_executable_t* base_value, uint32_t baked_address) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->finalXramAddress(baked_address);
+}
+
+iree_status_t iree_hal_torq_native_executable_forward_binding(
+    iree_hal_executable_t* base_value, uint32_t ordinal, uint32_t binding_vec_pos,
+    uint32_t new_base) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->forwardBinding(ordinal, binding_vec_pos, new_base);
+}
+
+bool iree_hal_torq_native_executable_binding_forwarded_base(
+    iree_hal_executable_t* base_value, uint32_t ordinal, uint32_t binding_vec_pos,
+    uint32_t* out_base) {
+
+    iree_hal_torq_native_executable_t* executable = iree_hal_torq_native_executable_cast(base_value);
+    synaptics::TorqExecutable* torq_executable = static_cast<synaptics::TorqExecutable*>(executable->torq_executable);
+
+    return torq_executable->bindingForwardedBase(ordinal, binding_vec_pos, *out_base);
 }
 
 namespace {

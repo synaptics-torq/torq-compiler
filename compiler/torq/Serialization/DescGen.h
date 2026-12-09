@@ -43,8 +43,13 @@ enum {
     TORQ_AW_LINK_LADDR = 5,   // next-descriptor link word (LRAM, 24-bit field)
     TORQ_AW_SLC_CFG = 6,      // SLC DE_CFG.desc (LRAM slice program, 24-bit field)
     TORQ_AW_CHAIN_TERM = 7,   // chain terminator (0xE wait+last word); recorded only
-    TORQ_AW_CHAIN_LINK = 8    // reserved chain-link word after the terminator
+    TORQ_AW_CHAIN_LINK = 8,   // reserved chain-link word after the terminator
                               // (LRAM, 24-bit field; appended compiler-side)
+    TORQ_AW_XDISP_SRC = 9,    // cross-dispatch preload DMA_XR.SRC.HEAD.a (the
+                              // successor executable's code section; resolved
+                              // by the runtime at command-buffer stitch)
+    TORQ_AW_XDISP_LADDR = 10  // cross-dispatch preload DMA_XR.CFG.laddr
+                              // (free-slot base, LRAM 24-bit field)
 };
 
 class Ndl {

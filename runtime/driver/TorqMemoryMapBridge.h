@@ -28,6 +28,11 @@ TorqMemoryMapC* torq_memory_map_create(iree_hal_device_t* device);
 
 void torq_memory_map_destroy(TorqMemoryMapC* memoryMap);
 
+// Serializes a complete deferred command buffer with every other user of the
+// device's shared hardware. Callers must not take the same lock recursively.
+void torq_memory_map_lock_hardware(TorqMemoryMapC* memoryMap);
+void torq_memory_map_unlock_hardware(TorqMemoryMapC* memoryMap);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

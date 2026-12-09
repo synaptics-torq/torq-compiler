@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <sys/types.h>
 #include <vector>
 
 #include "TorqHw.h"
@@ -85,6 +86,20 @@ class TorqAstraMachinaLinux: public TorqHw {
     const TorqHwXramMode _xramMode;
     struct XramRegion { uint32_t addr; size_t size; TorqDeviceBuffer buffer; };
     std::vector<XramRegion> _regions;
+
+    // Persistent attachment registry: kernel attachments kept mapped
+    // across dispatches; identical live mapping is a no-op, a conflicting
+    // overlap is evicted before re-attaching. Device and inode distinguish a
+    // live dmabuf from a later buffer that reuses its fd number.
+    struct PersistentAttachment {
+        int handle;
+        dev_t device;
+        ino_t inode;
+        uint32_t addr;
+        size_t offset;
+        size_t size;
+    };
+    std::vector<PersistentAttachment> _attachments;
 
     // Host pointer for [addr, addr+size) in MappedRegions mode, or nullptr.
     uint8_t *regionHostPtr(uint32_t addr, size_t size) const;

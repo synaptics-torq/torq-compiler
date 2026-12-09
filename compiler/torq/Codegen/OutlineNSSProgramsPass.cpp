@@ -96,8 +96,8 @@ static bool isActionOperation(Operation &op) {
     // HostCopyParams, StartNSSParams, WaitNSSParams, StartHostParams, WaitHostParams, AllocParams,
     // DeallocParams
     return isa<
-        torq_hl::HostCopyOp, torq_hl::StartProgramOp, torq_hl::WaitProgramOp, memref::AllocOp,
-        memref::DeallocOp, func::ReturnOp>(op);
+        torq_hl::HostCopyOp, torq_hl::DynamicHostCopyOp, torq_hl::StartProgramOp,
+        torq_hl::WaitProgramOp, memref::AllocOp, memref::DeallocOp, func::ReturnOp>(op);
 }
 
 static int getOperationSize(Operation *op) {

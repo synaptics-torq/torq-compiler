@@ -192,11 +192,18 @@ class Serializer {
         uint32_t value;        // baked address the compiler wrote there
     };
     // per NSS descriptor: blob offsets of its chain terminator (the word
-    // carrying last_cmd) and its reserved chain-link word right after it
+    // carrying last_cmd) and its reserved chain-link word right after it.
+    // On the dispatch-last program the chain end also carries the
+    // cross-dispatch preload tail: xdispSrcOffset is the DMA_XR source word
+    // (the successor's code section, resolved at stitch time) and
+    // xdispLaddrOffset is the DMA_XR laddr word (the free slot, resolved
+    // here to its baked base)
     struct ChainStubInfo {
         uint32_t sectionIndex = 0;
         uint32_t terminatorOffset = 0;
         uint32_t linkOffset = 0;
+        int64_t xdispSrcOffset = -1;
+        int64_t xdispLaddrOffset = -1;
     };
     // the relocations and NSS chaining state of one entry point
     struct EntryRelocations {
@@ -748,6 +755,27 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
             continue;
         }
 
+        // cross-dispatch preload words on the dispatch-last program's chain
+        // end. The source (the successor executable's code section) is
+        // resolved at command-buffer stitch time via a NextExecutable
+        // relocation; the laddr (the free-slot base) is resolved here once
+        // the action-list walk fixes the execution order. Both stay
+        // poisoned until then.
+        if (tag == TORQ_AW_XDISP_SRC) {
+            _entry->chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _entry->chainStubs[descriptorOp].xdispSrcOffset = offset;
+            uint32_t poison = kRelocPoisonBase | (offset & 0xFFFF);
+            memcpy(data.data() + offset, &poison, 4);
+            continue;
+        }
+        if (tag == TORQ_AW_XDISP_LADDR) {
+            _entry->chainStubs[descriptorOp].sectionIndex = segmentIndex;
+            _entry->chainStubs[descriptorOp].xdispLaddrOffset = offset;
+            uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
+            memcpy(data.data() + offset, &poisoned, 4);
+            continue;
+        }
+
         bool swappable = tag == TORQ_AW_LINK_LADDR;
         if (swappable) {
             // addend carries the baked LRAM address; the runtime maps it
@@ -1003,6 +1031,10 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
     // program's first block into the free slot
     int prevNssWaitActionIdx = -1;
     torq_hl::DescriptorOp prevNssWaitProgram;
+    // the dispatch-last program (the last NSS wait in the action list) is
+    // the cross-dispatch candidate; track it
+    int lastNssWaitActionIdx = -1;
+    torq_hl::DescriptorOp lastNssWaitProgram;
 
     for (auto &op : funcOp.getFunctionBody().getOps()) {
 
@@ -1345,12 +1377,14 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                 waitOp.getInvocation().getType().getExecutor() == torq_hl::Executor::NSS) {
                 prevNssWaitActionIdx = actions.size();
                 prevNssWaitProgram = waitOp.getInvocation().getDefiningOp<torq_hl::DescriptorOp>();
+                lastNssWaitActionIdx = prevNssWaitActionIdx;
+                lastNssWaitProgram = prevNssWaitProgram;
             }
             else {
-                if (auto startOp = dyn_cast<torq_hl::StartProgramOp>(op);
-                    startOp &&
-                    startOp.getInvocation().getType().getExecutor() == torq_hl::Executor::NSS &&
-                    prevNssWaitProgram) {
+                auto startOp = dyn_cast<torq_hl::StartProgramOp>(op);
+                bool isNssStart = startOp && startOp.getInvocation().getType().getExecutor() ==
+                                                 torq_hl::Executor::NSS;
+                if (isNssStart && prevNssWaitProgram) {
                     auto stubIt = _entry->chainStubs.find(prevNssWaitProgram);
                     auto nextProgram =
                         startOp.getInvocation().getDefiningOp<torq_hl::DescriptorOp>();
@@ -1399,7 +1433,7 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
                         else {
                             _entry->chainBoundaries.push_back(iree_hal_torq_ChainBoundary_create(
                                 _builder, prevNssWaitActionIdx, stubIt->second.sectionIndex,
-                                stubIt->second.terminatorOffset
+                                stubIt->second.terminatorOffset, /*cross_dispatch=*/false
                             ));
                             // the waited program's chain link jumps to the
                             // started program's entry slot
@@ -1414,6 +1448,46 @@ Serializer::serializeRuntimeProgram(mlir::FunctionOpInterface funcOp) {
         auto action = iree_hal_torq_HostAction_create(_builder, params);
 
         actions.push_back(action);
+    }
+
+    // mark the dispatch boundary: the dispatch-last program (the last NSS
+    // wait in the action list) carries the preload tail; its link and
+    // preload destination resolve to the free slot, and the preload source
+    // gets a NextExecutable relocation the runtime patches at stitch time.
+    if (clEmitRelocations && lastNssWaitProgram) {
+        auto stubIt = _entry->chainStubs.find(lastNssWaitProgram);
+        if (stubIt != _entry->chainStubs.end() && stubIt->second.xdispSrcOffset >= 0 &&
+            !_entry->chainLinkTargets.count(lastNssWaitProgram)) {
+            // The preload tail lands in the descriptor slot right after this
+            // program's last chain chunk. The program-level next-program area
+            // is NOT that slot when the program spans an even number of
+            // chunks: preloading into the chunk the engine is walking makes
+            // the CFG walker run away, so compute the parity-true free slot
+            // from the entry slot and the chunk count.
+            auto programOp = lastNssWaitProgram.getProgram().getDefiningOp<torq_hl::ProgramOp>();
+            if (!programOp || !programOp.getBlockSizes()) {
+                return lastNssWaitProgram.emitError(
+                    "cross-dispatch preload needs the program's block layout"
+                );
+            }
+            uint32_t freeSlot = freeLramSlot(
+                lastNssWaitProgram.getExecutorCodeAddress() & kLramAddrMask,
+                programOp.getBlockSizes()->size()
+            );
+            _entry->chainLinkTargets[lastNssWaitProgram] = freeSlot;
+            _entry->resolved.push_back(iree_hal_torq_Relocation_create(
+                _builder, stubIt->second.sectionIndex, stubIt->second.xdispLaddrOffset,
+                kLramAddrMask, iree_hal_torq_RelocTarget_LramDescriptor, 0, freeSlot
+            ));
+            _entry->resolved.push_back(iree_hal_torq_Relocation_create(
+                _builder, stubIt->second.sectionIndex, stubIt->second.xdispSrcOffset, 0xFFFFFFFFu,
+                iree_hal_torq_RelocTarget_NextExecutable, 0, 0
+            ));
+            _entry->chainBoundaries.push_back(iree_hal_torq_ChainBoundary_create(
+                _builder, lastNssWaitActionIdx, stubIt->second.sectionIndex,
+                stubIt->second.terminatorOffset, /*cross_dispatch=*/true
+            ));
+        }
     }
 
     return flatcc_builder_create_offset_vector_direct(_builder, actions.data(), actions.size());
@@ -1548,7 +1622,9 @@ FailureOr<Serializer::EntryPointRefs> Serializer::serializeEntryPoint(func::Func
         bindingRefs.push_back(iree_hal_torq_Binding_create(
             _builder, mapBindingOp.getBindingIndex().getZExtValue(), xramAddress,
             mapBindingOp.getOffset().getZExtValue(), sizeBytes, mapBindingOp.getIsReadOnly(),
-            mapBindingOp.getIsWriteOnly()
+            mapBindingOp.getIsWriteOnly(), mapBindingOp.getAddressConstantIndex(),
+            static_cast<uint32_t>(mapBindingOp.getAddressIndexUnitBytes()),
+            static_cast<uint32_t>(mapBindingOp.getAddressIndexMax())
         ));
     });
 
