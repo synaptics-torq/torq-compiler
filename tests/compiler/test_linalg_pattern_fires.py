@@ -1016,6 +1016,92 @@ def test_per_tensor_dequant_matmul_near_misses(torq_compiler, tmp_path, variant)
     assert "arith.extui" in out and "xi8>" in out and "1x4x3xi8" not in out, out
 
 
+# --- Batch matmul inputs behind an identity copy ------------------------------
+#
+# BatchMatmulOpPattern rewrites a batch_matmul input that is a batch broadcast
+# (it replaces the op) or a per-tensor dequant (it changes the op in place).
+# Here an identity copy is between the batch_matmul and that input. The greedy
+# driver visits the batch_matmul first, so the pattern removes the copy on the
+# first visit and must rewrite the input on a later visit.
+
+
+def identity_copy(dst, src, shape):
+    """`%dst` = an identity linalg.generic (a copy) of `%src`, a tensor<{shape}xf32>."""
+    rank = len(shape.split("x"))
+    dims = ", ".join(f"d{i}" for i in range(rank))
+    parallel = ", ".join(['"parallel"'] * rank)
+    t = f"tensor<{shape}xf32>"
+    return f"""  %{dst}_init = tensor.empty() : {t}
+  %{dst} = linalg.generic {{indexing_maps = [affine_map<({dims}) -> ({dims})>, affine_map<({dims}) -> ({dims})>], iterator_types = [{parallel}]}} ins(%{src} : {t}) outs(%{dst}_init : {t}) {{
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  }} -> {t}
+"""
+
+
+def batch_matmul_of_rhs(lhs, rhs, out):
+    """%r = batch_matmul(%lhs, %rhs) into a zero-filled tensor<{out}xf32>, then return %r."""
+    return f"""  %zero = arith.constant 0.0 : f32
+  %acc_init = tensor.empty() : tensor<{out}xf32>
+  %acc = linalg.fill ins(%zero : f32) outs(%acc_init : tensor<{out}xf32>) -> tensor<{out}xf32>
+  %r = linalg.batch_matmul ins(%lhs, %rhs : tensor<{lhs}xf32>, tensor<{rhs}xf32>) outs(%acc : tensor<{out}xf32>) -> tensor<{out}xf32>
+  return %r : tensor<{out}xf32>
+}}
+"""
+
+
+COPY_CASES = {
+    # (module, strings gone after the pattern, strings new after the pattern)
+    "batch_broadcast": (
+        """func.func @main(%lhs: tensor<4x8x16xf32>, %w: tensor<1x16x32xf32>) -> tensor<4x8x32xf32> {
+  %b_init = tensor.empty() : tensor<1x4x16x32xf32>
+  %b = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d2, d3)>, affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%w : tensor<1x16x32xf32>) outs(%b_init : tensor<1x4x16x32xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1x4x16x32xf32>
+  %c = tensor.collapse_shape %b [[0, 1], [2], [3]] : tensor<1x4x16x32xf32> into tensor<4x16x32xf32>
+""" + identity_copy("rhs", "c", "4x16x32") + batch_matmul_of_rhs("4x8x16", "4x16x32", "4x8x32"),
+        ["tensor<1x4x16x32xf32>"],
+        ["torq-broadcast-matmul"],
+    ),
+    "per_tensor_dequant": (
+        """func.func @main(%lhs: tensor<1x8x16xf32>) -> tensor<1x8x32xf32> {
+  %w = arith.constant dense<5> : tensor<16x32xi8>
+  %zp = arith.constant 3 : i32
+  %scale = arith.constant 0.125 : f32
+  %dq_init = tensor.empty() : tensor<16x32xf32>
+  %dq = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} ins(%w : tensor<16x32xi8>) outs(%dq_init : tensor<16x32xf32>) {
+  ^bb0(%in: i8, %out: f32):
+    %x = arith.extsi %in : i8 to i32
+    %s = arith.subi %x, %zp : i32
+    %f = arith.sitofp %s : i32 to f32
+    %m = arith.mulf %f, %scale : f32
+    linalg.yield %m : f32
+  } -> tensor<16x32xf32>
+  %e = tensor.expand_shape %dq [[0, 1], [2]] output_shape [1, 16, 32] : tensor<16x32xf32> into tensor<1x16x32xf32>
+""" + identity_copy("rhs", "e", "1x16x32") + batch_matmul_of_rhs("1x8x16", "1x16x32", "1x8x32"),
+        ["tensor<16x32xi8>"],
+        ["tensor<1x16x32xi8>", "tensor<1x1x32xi8>"],
+    ),
+}
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case", list(COPY_CASES))
+def test_batch_matmul_absorbs_input_behind_identity_copy(torq_compiler, tmp_path, case):
+    module, gone, new = COPY_CASES[case]
+    on = run_optimize_pass_standalone(torq_compiler, tmp_path, module, "torq-optimize-linalg-for-torq")
+    for s in gone:
+        assert s not in on, f"{case}: {s} must be gone after the pattern:\n{on}"
+    for s in new:
+        assert s in on, f"{case}: {s} is missing after the pattern:\n{on}"
+    off = run_optimize_pass_standalone(
+        torq_compiler, tmp_path, module,
+        'torq-optimize-linalg-for-torq{disable-patterns="BatchMatmulOpPattern"}')
+    for s in gone:
+        assert s in off, f"{case}: without the pattern, {s} must stay:\n{off}"
+
+
 # --- Constant pad -> concat --------------------------------------------------
 #
 # PadToConcatPattern rewrites a pad that appends a scalar constant along a

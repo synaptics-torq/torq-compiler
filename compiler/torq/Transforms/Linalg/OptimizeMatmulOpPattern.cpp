@@ -1633,19 +1633,12 @@ class RaiseUnitBatchMatmulPattern : public OpRewritePattern<linalg::MatmulOp> {
 ///    materialization of the broadcast buffer
 /// 4. Updates the matmul operation's operands to point to the optimized inputs
 /// 5. Fuses separated block-quantized input dequant operations into one matmul-shaped generic
-/// 5. Marks the operation as optimized to prevent redundant passes
 ///
 class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
   public:
     using OpRewritePattern::OpRewritePattern;
 
     LogicalResult matchAndRewrite(linalg::BatchMatmulOp srcOp, PatternRewriter &rewriter) const {
-
-        if (srcOp->getAttrOfType<BoolAttr>("matmulOptimized")) {
-            // Avoid applying the same transformation twice.
-            return failure();
-        }
-
         // Only the broadcast folds below assume standard batch/m/n/k roles.
         bool hasDefaultMaps = srcOp.getIndexingMapsArray() ==
                               linalg::BatchMatmulOp::getDefaultIndexingMaps(srcOp.getContext());
@@ -1668,11 +1661,6 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             input1 = *simpleRhs;
         }
 
-        /// TODO: Replace the sequential foldInput calls with a while-loop based approach to
-        /// iteratively apply folding transformations until a fixed point is reached. This would
-        /// handle cases where folding one input enables additional folding opportunities on the
-        /// other input or vice versa, ensuring more aggressive optimization and potentially
-        /// exposing additional canonicalization opportunities that single-pass folding would miss.
         foldInput(input0, rewriter);
         foldInput(input1, rewriter);
 
@@ -1773,8 +1761,6 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             srcOp->setOperand(0, input0);
             srcOp->setOperand(1, input1);
         });
-
-        srcOp->setAttr("matmulOptimized", BoolAttr::get(srcOp->getContext(), true));
 
         return success();
     }
