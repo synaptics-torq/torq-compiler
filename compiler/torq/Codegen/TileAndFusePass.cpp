@@ -7,6 +7,7 @@
 #include "MatmulTilingHeuristics.h"
 #include "PassesDetail.h"
 #include "TileAndFuseUtils.h"
+#include "TileFitProbeKey.h"
 #include "TilingUtils.h"
 
 #include "torq/Conversions/LinalgToTorqHL/PatternUtils.h"
@@ -95,6 +96,23 @@ static constexpr llvm::StringLiteral kLramPayloadArgAttr = "torq.lram_payload";
 using namespace mlir::iree_compiler;
 
 namespace mlir::syna::torq {
+
+static llvm::cl::opt<bool> clTileFitProbeCache(
+    "torq-tile-fit-probe-cache",
+    llvm::cl::desc("Reuse the answer of a tile-fit probe for a later probe of an identical module "
+                   "(see getTileFitProbeKey)"),
+    llvm::cl::init(true), llvm::cl::Hidden
+);
+
+static llvm::cl::opt<bool> clVerifyTileFitProbeCache(
+    "torq-verify-tile-fit-probe-cache",
+    llvm::cl::desc("Run every tile-fit probe, and abort when a cached answer differs from it"),
+    llvm::cl::init(false), llvm::cl::Hidden
+);
+
+// Probe modules of more ops (the full-position checks of deep conv chains) are not cached: their
+// key would cost more than the rare hit saves.
+constexpr int64_t kMaxCachedProbeOps = 2000;
 
 static llvm::cl::opt<bool> clValidateTilePositions(
     "torq-validate-tile-positions",
@@ -1135,6 +1153,15 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     // Full validation and its retry must retain position-dependent producer shapes.
     bool probeAllTilePositions_ = false;
 
+    // Memory probe answers of this function, keyed by getTileFitProbeKey: whether the module
+    // fits, and the bytes its LRAM plan relocates. The repeated layers of a model give many
+    // identical probe modules.
+    struct ProbeAnswer {
+        bool fits;
+        int64_t relocatedBytes;
+    };
+    llvm::DenseMap<std::pair<uint64_t, uint64_t>, ProbeAnswer> moduleProbeCache_;
+
     // Bytes the LRAM plan of the last tile the probe accepted relocates.
     int64_t lastFitRelocatedBytes_ = 0;
 
@@ -1177,6 +1204,8 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     llvm::LogicalResult runAssignAddressesPipeline(ModuleOp moduleOp, bool optimizeForTileAndFuse);
 
     llvm::FailureOr<bool> checkModuleFitsInMemory(ModuleOp moduleOp, bool optimizeForTileAndFuse);
+    llvm::FailureOr<bool>
+    runMemoryProbe(ModuleOp moduleOp, bool optimizeForTileAndFuse, bool &erred);
 
     bool needsTiling(TilingInterface tiOp);
 
@@ -1438,7 +1467,42 @@ TileAndFusePass::checkModuleFitsInMemory(ModuleOp moduleOp, bool optimizeForTile
     if (probeCountsSpills_)
         moduleOp->setAttr(kTileFitProbeCountSpillsAttr, UnitAttr::get(moduleOp->getContext()));
 
+    // The probe options that select the pipeline; the module attributes above are in the key.
+    std::optional<std::pair<uint64_t, uint64_t>> key;
+    if (clTileFitProbeCache)
+        key = getTileFitProbeKey(
+            moduleOp, {tileBudgetPercent_, optimizeForTileAndFuse, probeWithSharedSliceBuffers_},
+            kMaxCachedProbeOps
+        );
+    auto cached = key ? moduleProbeCache_.find(*key) : moduleProbeCache_.end();
+    if (cached != moduleProbeCache_.end() && !clVerifyTileFitProbeCache) {
+        if (cached->second.fits)
+            lastFitRelocatedBytes_ = cached->second.relocatedBytes;
+        return cached->second.fits;
+    }
+
+    // A probe that printed an error runs again. One that printed only warnings is cached: its
+    // warnings print once, for its first run.
+    bool erred = false;
+    FailureOr<bool> fits = runMemoryProbe(moduleOp, optimizeForTileAndFuse, erred);
+    if (!key || failed(fits) || erred)
+        return fits;
+    ProbeAnswer answer{*fits, *fits ? lastFitRelocatedBytes_ : 0};
+    if (cached != moduleProbeCache_.end() &&
+        (cached->second.fits != answer.fits ||
+         cached->second.relocatedBytes != answer.relocatedBytes))
+        llvm::report_fatal_error("tile-fit probe cache: a cached answer differs from the probe");
+    moduleProbeCache_.try_emplace(*key, answer);
+    return fits;
+}
+
+// Run the probe pipelines on `moduleOp`: whether it fits in LRAM, or failure when the pipeline
+// failed with another diagnostic. `erred` tells whether an error other than the LRAM overflow
+// went through.
+llvm::FailureOr<bool>
+TileAndFusePass::runMemoryProbe(ModuleOp moduleOp, bool optimizeForTileAndFuse, bool &erred) {
     bool failure = false;
+    erred = false;
     bool memoryOverflow = false;
 
     // The handler goes on the MLIRContext, which all worker threads share. But
@@ -1466,6 +1530,7 @@ TileAndFusePass::checkModuleFitsInMemory(ModuleOp moduleOp, bool optimizeForTile
 
         // Something else (other than the expected memory overflow) bad happened.
         failure = true;
+        erred |= diag.getSeverity() == DiagnosticSeverity::Error;
         diag.append(" (encountered while running the pipeline to checking if a tile fits in memory)"
         );
         // Signal that we are not handling this issue (error message will be printed).
@@ -4668,6 +4733,8 @@ void TileAndFusePass::runOnOperation() {
     LLVM_DEBUG(llvm::dbgs() << "Tile and Fuse - START\n");
 
     FunctionOpInterface funcOp = getOperation();
+    moduleProbeCache_.clear();
+    llvm::scope_exit clearProbeCache([&] { moduleProbeCache_.clear(); });
 
     // The smaller budgets leave LRAM free to load the next weights while a tile computes.
     // That pays only when the weights do not all fit in LRAM; otherwise they load once and

@@ -79,6 +79,7 @@ set(sources
     TorqComprehensiveBufferizePass.cpp
     TileAndFusePass.cpp
     TileAndFuseUtils.cpp
+    TileFitProbeKey.cpp
     TilingUtils.cpp
     UnrollForallLoopsPass.cpp
     UnrollLoopPass.cpp
