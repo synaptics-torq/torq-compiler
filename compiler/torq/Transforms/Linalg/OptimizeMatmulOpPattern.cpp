@@ -1003,34 +1003,6 @@ static Value applyBlockQuantizedMatmulInput(
     return expandedResult.getResult();
 }
 
-/// Finds a no-op generic at `input` and returns its input, or null. A no-op generic has one
-/// input and one result of the same type, and its body only yields the input. Does not
-/// change the IR.
-static Value analyzeFoldInput(Value input) {
-    auto foldOp = input.getDefiningOp<linalg::GenericOp>();
-    if (!foldOp)
-        return {};
-
-    if (foldOp.getNumDpsInputs() != 1 || foldOp.getNumResults() != 1)
-        return {};
-
-    auto resultType = dyn_cast<RankedTensorType>(foldOp.getResultTypes().front());
-    auto inputType = dyn_cast<RankedTensorType>(foldOp.getInputs()[0].getType());
-    if (resultType != inputType)
-        return {};
-
-    // Only peel a genuine no-op generic (body just yields its single input, e.g. a
-    // layout/copy). A real unary elementwise op (abs, negate, mulf %in,%in, ...) also has
-    // one input, one result and matching input/result types, but it performs a computation;
-    // folding it would silently discard that computation and rewire the matmul to read the
-    // op's input. Require an identity body, matching
-    // getCollapsedMatmulInput/peelBlockParamBroadcast.
-    if (!isYieldedBlockArgument(foldOp, 0))
-        return {};
-
-    return foldOp.getInputs()[0];
-}
-
 /// Finds a generic at `input` that lifts its input of rank R to rank R+1 with a new
 /// leading dim of size 1. applyExpandConstantInput replaces it with a tensor.expand_shape.
 /// Returns null if there is no such generic. Does not change the IR.
@@ -1624,13 +1596,12 @@ class RaiseUnitBatchMatmulPattern : public OpRewritePattern<linalg::MatmulOp> {
 /// broadcast operations.
 ///
 /// The pattern applies the following optimizations in sequence:
-/// 1. Folds input operations by removing unnecessary collapse shape wrappers
-/// 2. Expands constant inputs that were wrapped in generic operations
-/// 3. Detects broadcast-batch inputs and replaces the batch_matmul with a
+/// 1. Expands constant inputs that were wrapped in generic operations
+/// 2. Detects broadcast-batch inputs and replaces the batch_matmul with a
 ///    linalg.generic that expresses the broadcast via indexing maps, avoiding
 ///    materialization of the broadcast buffer
-/// 4. Updates the matmul operation's operands to point to the optimized inputs
-/// 5. Fuses separated block-quantized input dequant operations into one matmul-shaped generic
+/// 3. Updates the matmul operation's operands to point to the optimized inputs
+/// 4. Fuses separated block-quantized input dequant operations into one matmul-shaped generic
 ///
 class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
   public:
@@ -1640,10 +1611,9 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
     /// and does not change the IR. applyInputPlan creates the new ops.
     struct InputPlan {
         std::optional<BlockQuantizedInputPlan> dequant;
-        Value fold;
         linalg::GenericOp expand;
 
-        bool empty() const { return !dequant && !fold && !expand; }
+        bool empty() const { return !dequant && !expand; }
     };
 
     static InputPlan analyzeInput(Value input) {
@@ -1654,10 +1624,7 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             plan.dequant = *dequant;
             return plan;
         }
-        Value value = input;
-        if ((plan.fold = analyzeFoldInput(input)))
-            value = plan.fold;
-        plan.expand = analyzeExpandConstantInput(value);
+        plan.expand = analyzeExpandConstantInput(input);
         return plan;
     }
 
@@ -1665,12 +1632,9 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
     applyInputPlan(const InputPlan &plan, Value input, PatternRewriter &rewriter, Location loc) {
         if (plan.dequant)
             return applyBlockQuantizedMatmulInput(*plan.dequant, rewriter, loc);
-        Value value = input;
-        if (plan.fold)
-            value = plan.fold;
         if (plan.expand)
-            value = applyExpandConstantInput(plan.expand, rewriter);
-        return value;
+            return applyExpandConstantInput(plan.expand, rewriter);
+        return input;
     }
 
     LogicalResult matchAndRewrite(linalg::BatchMatmulOp srcOp, PatternRewriter &rewriter) const {

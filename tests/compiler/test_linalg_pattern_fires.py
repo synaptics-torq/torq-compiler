@@ -1020,9 +1020,7 @@ def test_per_tensor_dequant_matmul_near_misses(torq_compiler, tmp_path, variant)
 #
 # BatchMatmulOpPattern rewrites a batch_matmul input that is a batch broadcast
 # (it replaces the op) or a per-tensor dequant (it changes the op in place).
-# Here an identity copy is between the batch_matmul and that input. The greedy
-# driver visits the batch_matmul first, so the pattern removes the copy on the
-# first visit and must rewrite the input on a later visit.
+# Here an identity copy is between the batch_matmul and that input.
 
 
 def identity_copy(dst, src, shape):
@@ -1100,6 +1098,21 @@ def test_batch_matmul_absorbs_input_behind_identity_copy(torq_compiler, tmp_path
         'torq-optimize-linalg-for-torq{disable-patterns="BatchMatmulOpPattern"}')
     for s in gone:
         assert s in off, f"{case}: without the pattern, {s} must stay:\n{off}"
+
+
+# A square transpose is not a copy. It must stay.
+@pytest.mark.ci
+def test_batch_matmul_keeps_square_transpose_input(torq_compiler, tmp_path):
+    module = """func.func @main(%lhs: tensor<1x8x8xf32>, %w: tensor<1x8x8xf32>) -> tensor<1x8x8xf32> {
+  %t_init = tensor.empty() : tensor<1x8x8xf32>
+  %rhs = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%w : tensor<1x8x8xf32>) outs(%t_init : tensor<1x8x8xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1x8x8xf32>
+""" + batch_matmul_of_rhs("1x8x8", "1x8x8", "1x8x8")
+    out = run_optimize_pass_standalone(torq_compiler, tmp_path, module, "torq-optimize-linalg-for-torq")
+    assert "permutation = [0, 2, 1]" in out, f"the transpose must stay:\n{out}"
+    assert "ins(%arg0, %transposed :" in out, f"the matmul must read the transposed input:\n{out}"
 
 
 # --- Constant pad -> concat --------------------------------------------------

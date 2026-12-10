@@ -275,6 +275,10 @@ class OptimizeLinalgForTorqPass
 
             linalg::TransposeOp::getCanonicalizationPatterns(patterns, ctx);
 
+            // Erase no-op copy generics, including those whose indexing maps are equal but not
+            // identity, which SpecializeTransposeOpPattern does not match.
+            linalg::GenericOp::getCanonicalizationPatterns(patterns, ctx);
+
             // A pad that appends a scalar constant along one axis is a concat
             // of its source and a constant-filled tensor.
             populatePadToConcatPatterns(ctx, patterns);
