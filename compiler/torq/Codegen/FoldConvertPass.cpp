@@ -707,6 +707,26 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
     // swap applies. CopySliceInLram asks it too, so that it leaves these slices to the swap.
     std::optional<Rejection>
     getRejection(torq_hl::ConvertOp op, tensor::ExtractSliceOp extractOp) const {
+        if (auto rejection = checkSliceAndConsumers(extractOp)) {
+            return rejection;
+        }
+        return checkResidency(op, extractOp);
+    }
+
+    // Why the swap would be turned down for `extractOp`, a slice of an LRAM tensor of
+    // `parentBytes` that a convert stores to XRAM, as for a parent read in one copy.
+    // SinkSliceOutputConvert asks it before it keeps such a tensor in LRAM: without the swap,
+    // the slices would still go through XRAM.
+    std::optional<Rejection>
+    getRejectionForLramParent(tensor::ExtractSliceOp extractOp, int64_t parentBytes) const {
+        if (auto rejection = checkSliceAndConsumers(extractOp)) {
+            return rejection;
+        }
+        return checkExtraResidency(extractOp, parentBytes, /*copies=*/1);
+    }
+
+  private:
+    static std::optional<Rejection> checkSliceAndConsumers(tensor::ExtractSliceOp extractOp) {
         // we don't support rank reducing extract operations
         if (extractOp.getSource().getType().getRank() !=
             extractOp.getResult().getType().getRank()) {
@@ -715,13 +735,9 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         if (auto rejection = checkSliceIsOneBlock(extractOp)) {
             return rejection;
         }
-        if (auto rejection = checkConsumers(extractOp)) {
-            return rejection;
-        }
-        return checkResidency(op, extractOp);
+        return checkConsumers(extractOp);
     }
 
-  private:
     static LogicalResult
     reject(torq_hl::ConvertOp op, PatternRewriter &rewriter, Rejection rejection) {
         LLVM_DEBUG(llvm::dbgs() << "SwapExtractAndConvert: blocked (" << rejection.tag << ")\n");
@@ -864,15 +880,25 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
     checkResidency(torq_hl::ConvertOp op, tensor::ExtractSliceOp extractOp) const {
 
         auto srcTy = dyn_cast<RankedTensorType>(op.getInput().getType());
-        auto sliceTy = dyn_cast<RankedTensorType>(extractOp.getResult().getType());
-        if (!srcTy || !sliceTy || !srcTy.hasStaticShape() || !sliceTy.hasStaticShape()) {
+        if (!srcTy || !srcTy.hasStaticShape()) {
             return Rejection{"dynamic shape", "dynamic shape, cannot size the residency"};
         }
+        int64_t parentBytes =
+            srcTy.getNumElements() * llvm::divideCeil(srcTy.getElementTypeBitWidth(), 8);
+        return checkExtraResidency(extractOp, parentBytes, forallSliceCopies(op, extractOp));
+    }
 
-        int64_t elemBytes = llvm::divideCeil(srcTy.getElementTypeBitWidth(), 8);
-        int64_t parentBytes = srcTy.getNumElements() * elemBytes;
-        int64_t sliceBytes = sliceTy.getNumElements() * elemBytes;
-        int64_t copies = forallSliceCopies(op, extractOp);
+    // The residency check of checkResidency for a parent of `parentBytes` that the iterations
+    // around `extractOp` read in `copies` disjoint slices.
+    std::optional<Rejection> checkExtraResidency(
+        tensor::ExtractSliceOp extractOp, int64_t parentBytes, int64_t copies
+    ) const {
+        auto sliceTy = dyn_cast<RankedTensorType>(extractOp.getResult().getType());
+        if (!sliceTy || !sliceTy.hasStaticShape()) {
+            return Rejection{"dynamic shape", "dynamic shape, cannot size the residency"};
+        }
+        int64_t sliceBytes =
+            sliceTy.getNumElements() * llvm::divideCeil(sliceTy.getElementTypeBitWidth(), 8);
         int64_t extraBytes = std::max<int64_t>(parentBytes - copies * sliceBytes, 0);
         int64_t lramSize = lramSizeFor(extractOp, lramSize_);
         int64_t budget = residencyBudget(lramSize);
@@ -881,7 +907,7 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
             llvm::dbgs() << "SwapExtractAndConvert: residency parent=" << parentBytes
                          << " slice=" << sliceBytes << " copies=" << copies
                          << " extra=" << extraBytes << " budget=" << budget << " lram=" << lramSize
-                         << " type=" << srcTy << "\n"
+                         << " type=" << extractOp.getSourceType() << "\n"
         );
 
         if (extraBytes > budget) {
@@ -1558,15 +1584,53 @@ static size_t hoistSliceInvariantLoads(Operation *root) {
     return numMoved;
 }
 
+// True when no kernel or loop runs between `first` and `second`, in this order in one block.
+static bool runsRightAfter(Operation *first, Operation *second) {
+    for (Operation *op = first->getNextNode(); op != second; op = op->getNextNode()) {
+        if (!op || isa<scf::ForallOp, scf::ForOp>(op) ||
+            (isa<torq_hl::KernelInterface>(op) && !isa<torq_hl::ConvertOp>(op)))
+            return false;
+    }
+    return true;
+}
+
+// The loads of `result`, the XRAM result of the slice forall `forallOp`: its users, and the users
+// of the slices of it that the slices of the next forall take. Fails when such a slice would
+// still go through XRAM with the result in LRAM (`swap` turns down reading it in place), or when
+// a kernel runs between the two foralls, which would keep the whole result live in LRAM.
+static FailureOr<SmallVector<Operation *>>
+collectResultLoads(OpResult result, scf::ForallOp forallOp, const SwapExtractAndConvert &swap) {
+    auto type = cast<RankedTensorType>(result.getType());
+    if (!type.hasStaticShape())
+        return failure();
+    int64_t bytes = type.getNumElements() * llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+    SmallVector<Operation *> loads;
+    for (Operation *user : result.getUsers()) {
+        auto extract = dyn_cast<tensor::ExtractSliceOp>(user);
+        if (!extract) {
+            loads.push_back(user);
+            continue;
+        }
+        auto reader = dyn_cast<scf::ForallOp>(extract->getParentOp());
+        if (!reader || reader->getBlock() != forallOp->getBlock() ||
+            !runsRightAfter(forallOp, reader) || swap.getRejectionForLramParent(extract, bytes))
+            return failure();
+        llvm::append_range(loads, extract->getUsers());
+    }
+    return loads;
+}
+
 // The other end of hoistSliceInvariantLoads. Inside the scf.forall that LinalgSlicing builds,
 // every slice stores its LRAM result to XRAM, and the ops after the forall load the whole result
-// back to LRAM. When every user of the forall result is such a load feeding a kernel, collect
-// the slices' results in an LRAM tensor instead and store it once after the forall.
-// FoldRoundTripConversion then drops that store against the loads, so the result stays in LRAM
+// back to LRAM, or the slices of the next forall load their parts of it. When every user of the
+// forall result is such a load feeding a kernel, collect the slices' results in an LRAM tensor
+// instead and store it once after the forall. FoldRoundTripConversion then drops that store
+// against the loads (after SwapExtractAndConvert for the parts), so the result stays in LRAM
 // like it does without slicing.
 class SinkSliceOutputConvert : public OpRewritePattern<torq_hl::ConvertOp> {
   public:
-    using OpRewritePattern::OpRewritePattern;
+    SinkSliceOutputConvert(MLIRContext *ctx, int64_t lramSize)
+        : OpRewritePattern(ctx), swap_(ctx, lramSize) {}
 
     LogicalResult matchAndRewrite(torq_hl::ConvertOp op, PatternRewriter &rewriter) const override {
 
@@ -1598,7 +1662,14 @@ class SinkSliceOutputConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         // Each load must feed kernels directly. A load that feeds an insert_slice (a concat
         // KeepConcatInLram moved to LRAM) would make the slices write into the whole concat,
         // which then stays pinned in LRAM while they run.
-        for (Operation *user : result.getUsers()) {
+        FailureOr<SmallVector<Operation *>> loads = collectResultLoads(result, forallOp, swap_);
+        if (failed(loads)) {
+            return failure();
+        }
+        bool readBySlices = llvm::any_of(result.getUsers(), [](Operation *user) {
+            return isa<tensor::ExtractSliceOp>(user);
+        });
+        for (Operation *user : *loads) {
             auto load = dyn_cast<torq_hl::ConvertOp>(user);
             if (!load || !load.getOutput() ||
                 getEncodingMemorySpace(load.getOutput().getType()) != torq_hl::MemorySpace::Lram) {
@@ -1670,8 +1741,16 @@ class SinkSliceOutputConvert : public OpRewritePattern<torq_hl::ConvertOp> {
             convertTensorToType(rewriter, cast<TypedValue<RankedTensorType>>(result), xramType);
         rewriter.replaceAllUsesExcept(result, stored, stored.getDefiningOp());
 
+        LLVM_DEBUG(
+            llvm::dbgs() << "SinkSliceOutputConvert: applied"
+                         << (readBySlices ? ", read in place by the next forall" : "") << "\n"
+        );
         return success();
     }
+
+  private:
+    // Asked whether the slices of the next forall can read the result in place
+    SwapExtractAndConvert swap_;
 };
 
 class FoldConvertPass : public impl::FoldConvertBase<FoldConvertPass> {
@@ -1709,7 +1788,7 @@ void FoldConvertPass::runOnOperation() {
     patterns.add<InsertSliceInLram>(ctx, this->lramSize);
     patterns.add<FoldDuplicateConversion>(ctx);
     if (this->shareSliceOutputs) {
-        patterns.add<SinkSliceOutputConvert>(ctx);
+        patterns.add<SinkSliceOutputConvert>(ctx, this->lramSize);
     }
 
     // This pattern used to be disabled here with `#if 0`. The reason given at that time was:

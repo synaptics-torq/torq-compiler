@@ -26,6 +26,11 @@ MBV2_BLOCKS12_CASE = "mbv2_blocks_1_2_112x112x16"
 # 21x21 to 22x22.
 CONV_MAXPOOL_CASE = "conv2d_k3x3_same_21x21x8_oc16_maxpool_k3x3_s2x2_valid"
 
+# A 4x4 stride-1 max pool (tests/testdata/keras_ops/tosa_maxpool.py). On SL2610 the pool is split
+# on channels, and the transpose of its output back to NHWC right after it on rows: each slice of
+# the transpose reads rows that both slices of the pool wrote.
+MAXPOOL_CASE = "maxpool_k4_s1_pad12_16x16x8"
+
 # A matmul that SL2610 splits on rows over the two slices, with a tail tile of 2 rows. The tail
 # tile reads its init from the result of the 56 rows before it.
 MATMUL_TAIL_MODEL = MODELS_DIR / "tosa_ops" / "matmul-in-int8-out-int32-noalign.mlir"
@@ -176,3 +181,28 @@ def test_pad_of_an_xram_input_is_built_in_lram(torq_compiler, tmp_path, tflite_m
     assert pads, "no insert into a fill, so this test proves nothing"
     xram = [t for t in pads if "mem_space = lram" not in t]
     assert not xram, f"pads built in XRAM: {xram}"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case_config", keras_case(MAXPOOL_CASE), indirect=True)
+@pytest.mark.parametrize("max_waste_percent, in_lram", [(None, True), (0, False)])
+def test_next_forall_reads_its_parts_in_lram(
+    torq_compiler, tmp_path, tflite_mlir_model_file, max_waste_percent, in_lram
+):
+    """The slices of the pool write its output in LRAM, and the slices of the transpose right after
+    it read their parts there. Without the LRAM budget to keep the output live, it goes through
+    XRAM: each slice of the pool stores its part, and each slice of the transpose loads its own."""
+    flags = []
+    if max_waste_percent is not None:
+        flags = [f"--torq-swap-extract-convert-max-waste-percent={max_waste_percent}"]
+    ir = dispatch_after(
+        torq_compiler, tmp_path, tflite_mlir_model_file.file_path, "SL2610", "torq-fold-convert",
+        flags
+    )
+    # Without this, the test would pass even if the pool stopped running on both slices.
+    assert ir.count("scf.forall (") >= 2, f"not two foralls, so this test proves nothing:\n{ir}"
+    lram_reads = [
+        line for line in ir.splitlines()
+        if "tensor.extract_slice" in line and "mem_space = lram" in line.split(" to ")[0]
+    ]
+    assert bool(lram_reads) == in_lram, f"slices of LRAM tensors: {lram_reads}\n{ir}"
