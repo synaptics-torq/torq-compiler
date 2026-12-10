@@ -288,6 +288,11 @@ struct BlockQuantizedMatmulInputMatch {
     BlockQuantizedMatmulInputLayout layout;
     bool weightIsUnsigned = false;
     bool zeroPointIsUnsigned = false;
+    // A per-tensor dequant match has no weight, scale and zero point values yet. These
+    // attributes hold its constants, and the rewrite creates them.
+    TypedAttr weightConstant;
+    TypedAttr scaleConstant;
+    TypedAttr zeroPointConstant;
 };
 
 static FailureOr<AffineMap> getOutputColumnBlockParamMap(
@@ -715,8 +720,7 @@ matchConstantPerTensorDequant(linalg::GenericOp dq, PerTensorDequantMatch &dequa
 }
 
 static LogicalResult matchPerTensorDequantMatmulInput(
-    Value input, RankedTensorType &inputType, BlockQuantizedMatmulInputMatch &match,
-    PatternRewriter &rewriter, Location loc
+    Value input, RankedTensorType &inputType, BlockQuantizedMatmulInputMatch &match
 ) {
     inputType = dyn_cast<RankedTensorType>(input.getType());
     if (!inputType || inputType.getRank() != 3 || inputType.getDimSize(0) != 1 ||
@@ -750,7 +754,7 @@ static LogicalResult matchPerTensorDequantMatmulInput(
 
     // The constants of the single-block form.
     int64_t N = weightType.getDimSize(1);
-    auto i8 = rewriter.getI8Type();
+    auto i8 = IntegerType::get(input.getContext(), 8);
     auto blockedType = RankedTensorType::get({1, weightType.getDimSize(0), N}, i8);
     Attribute blockedAttr;
     if (auto dense = dyn_cast<DenseIntElementsAttr>(weightAttr)) {
@@ -781,16 +785,11 @@ static LogicalResult matchPerTensorDequantMatmulInput(
     match.weightType = blockedType;
     match.scaleType = RankedTensorType::get(paramShape, scaleAttr.getType());
     match.zeroPointType = RankedTensorType::get(paramShape, i8);
-    match.weight = arith::ConstantOp::create(rewriter, loc, cast<TypedAttr>(blockedAttr));
-    match.scale = arith::ConstantOp::create(
-        rewriter, loc, DenseElementsAttr::get(match.scaleType, ArrayRef<Attribute>{scaleAttr})
-    );
-    match.zeroPoint = arith::ConstantOp::create(
-        rewriter, loc,
-        DenseElementsAttr::get(
-            match.zeroPointType,
-            ArrayRef<Attribute>{IntegerAttr::get(i8, APInt(8, zeroPoint, /*isSigned=*/true))}
-        )
+    match.weightConstant = cast<TypedAttr>(blockedAttr);
+    match.scaleConstant = DenseElementsAttr::get(match.scaleType, ArrayRef<Attribute>{scaleAttr});
+    match.zeroPointConstant = DenseElementsAttr::get(
+        match.zeroPointType,
+        ArrayRef<Attribute>{IntegerAttr::get(i8, APInt(8, zeroPoint, /*isSigned=*/true))}
     );
     match.layout = BlockQuantizedMatmulInputLayout::ReductionDimBlocked;
     return success();
@@ -820,23 +819,29 @@ static LogicalResult matchPerTensorDequantMatmulInput(
 ///     output[K,G,B]:   (d0, d1, d2)   -- identity
 ///   Then: collapse [K,G,B] -> [K,N], expand -> [1,K,N], feed to batch_matmul
 ///
-/// Returns the dequantized matmul input (tensor<1xKxNxfp>) or failure.
-static FailureOr<Value>
-rewriteBlockQuantizedMatmulInputSimple(Value input, PatternRewriter &rewriter, Location loc) {
-    OpBuilder::InsertionGuard guard(rewriter);
-
-    RankedTensorType inputType;
+/// analyzeBlockQuantizedMatmulInput finds the chain and the maps and does not change the IR.
+/// applyBlockQuantizedMatmulInput creates the new ops and returns the dequantized matmul
+/// input (tensor<1xKxNxfp>).
+struct BlockQuantizedInputPlan {
     BlockQuantizedMatmulInputMatch match;
+    RankedTensorType inputType;
+    AffineMap scaleMap;
+    AffineMap zeroPointMap;
+};
+
+static FailureOr<BlockQuantizedInputPlan> analyzeBlockQuantizedMatmulInput(Value input) {
+    BlockQuantizedInputPlan plan;
+    RankedTensorType &inputType = plan.inputType;
+    BlockQuantizedMatmulInputMatch &match = plan.match;
     auto blockedInput = getCollapsedMatmulInput(input, inputType);
     if ((failed(blockedInput) ||
          failed(matchSeparatedBlockQuantizedMatmulInput(*blockedInput, inputType, match))) &&
-        failed(matchPerTensorDequantMatmulInput(input, inputType, match, rewriter, loc))) {
+        failed(matchPerTensorDequantMatmulInput(input, inputType, match))) {
         return failure();
     }
 
     auto blockedShape = match.weightType.getShape();
-    MLIRContext *ctx = rewriter.getContext();
-    Type fpType = inputType.getElementType();
+    MLIRContext *ctx = input.getContext();
 
     // Build simple 3D maps for scale/zp based on the blocked weight shape.
     // The dequant generic operates in the natural blocked shape [G,B,N] or [K,G,B].
@@ -913,13 +918,33 @@ rewriteBlockQuantizedMatmulInputSimple(Value input, PatternRewriter &rewriter, L
     if (failed(scaleMap) || failed(zpMap)) {
         return failure();
     }
+    plan.scaleMap = *scaleMap;
+    plan.zeroPointMap = *zpMap;
+    return plan;
+}
+
+static Value applyBlockQuantizedMatmulInput(
+    BlockQuantizedInputPlan plan, PatternRewriter &rewriter, Location loc
+) {
+    OpBuilder::InsertionGuard guard(rewriter);
+
+    BlockQuantizedMatmulInputMatch &match = plan.match;
+    RankedTensorType inputType = plan.inputType;
+    auto blockedShape = match.weightType.getShape();
+    Type fpType = inputType.getElementType();
+
+    if (match.weightConstant) {
+        match.weight = arith::ConstantOp::create(rewriter, loc, match.weightConstant);
+        match.scale = arith::ConstantOp::create(rewriter, loc, match.scaleConstant);
+        match.zeroPoint = arith::ConstantOp::create(rewriter, loc, match.zeroPointConstant);
+    }
 
     // The dequant generic output has the same shape as the weight: [G,B,N] or [K,G,B]
     auto dequantOutputType = RankedTensorType::get(blockedShape, fpType);
     AffineMap weightMap = rewriter.getMultiDimIdentityMap(3);
     AffineMap outMap = rewriter.getMultiDimIdentityMap(3);
 
-    SmallVector<AffineMap> indexingMaps = {weightMap, *scaleMap, *zpMap, outMap};
+    SmallVector<AffineMap> indexingMaps = {weightMap, plan.scaleMap, plan.zeroPointMap, outMap};
     SmallVector<utils::IteratorType> iteratorTypes(3, utils::IteratorType::parallel);
 
     Value outputInit = tensor::EmptyOp::create(rewriter, loc, blockedShape, fpType);
@@ -978,39 +1003,21 @@ rewriteBlockQuantizedMatmulInputSimple(Value input, PatternRewriter &rewriter, L
     return expandedResult.getResult();
 }
 
-/// Folds input operations by removing unnecessary collapse shape and generic operations.
-///
-/// This function optimizes input values by:
-/// 1. Removing tensor::CollapseShapeOp if present and storing it for later restoration
-/// 2. Checking if the input is produced by a linalg::GenericOp with single input and output
-/// 3. Verifying that the generic operation preserves the tensor type
-/// 4. Replacing the input with the generic operation's input
-/// 5. Restoring the collapse shape operation around the folded input if it existed
-///
-/// @param input [in/out] The input value to fold. Modified in-place to point to the folded value.
-/// @param rewriter [in] The pattern rewriter used to modify operations in-place.
-///
-/// @note This function modifies the input operand and any related collapse shape operations.
-///       It performs no rewrites if the input is not produced by the expected operation patterns.
-///
-static void foldInput(Value &input, PatternRewriter &rewriter) {
-    Value currentInput = input;
-
-    auto collapseOp = dyn_cast_or_null<tensor::CollapseShapeOp>(currentInput.getDefiningOp());
-    if (collapseOp)
-        currentInput = collapseOp.getOperand();
-
-    auto foldOp = dyn_cast_or_null<linalg::GenericOp>(currentInput.getDefiningOp());
+/// Finds a no-op generic at `input` and returns its input, or null. A no-op generic has one
+/// input and one result of the same type, and its body only yields the input. Does not
+/// change the IR.
+static Value analyzeFoldInput(Value input) {
+    auto foldOp = input.getDefiningOp<linalg::GenericOp>();
     if (!foldOp)
-        return;
+        return {};
 
     if (foldOp.getNumDpsInputs() != 1 || foldOp.getNumResults() != 1)
-        return;
+        return {};
 
     auto resultType = dyn_cast<RankedTensorType>(foldOp.getResultTypes().front());
     auto inputType = dyn_cast<RankedTensorType>(foldOp.getInputs()[0].getType());
     if (resultType != inputType)
-        return;
+        return {};
 
     // Only peel a genuine no-op generic (body just yields its single input, e.g. a
     // layout/copy). A real unary elementwise op (abs, negate, mulf %in,%in, ...) also has
@@ -1019,38 +1026,21 @@ static void foldInput(Value &input, PatternRewriter &rewriter) {
     // op's input. Require an identity body, matching
     // getCollapsedMatmulInput/peelBlockParamBroadcast.
     if (!isYieldedBlockArgument(foldOp, 0))
-        return;
+        return {};
 
-    if (collapseOp) {
-        rewriter.modifyOpInPlace(collapseOp, [&]() { collapseOp->setOperand(0, currentInput); });
-        return;
-    }
-
-    input = foldOp.getInputs()[0];
+    return foldOp.getInputs()[0];
 }
 
-/// Checks if input is produced by a linalg::GenericOp with a constant input and expands it.
-///
-/// This function optimizes constant inputs by:
-/// 1. Verifying the input is produced by a linalg::GenericOp with single input and output
-/// 2. Checking if the generic operation's input is a constant value
-/// 3. Validating output rank equals input rank + 1 with matching dimensions
-/// 4. Creating a tensor::ExpandShapeOp to replace the generic operation
-/// 5. Updating the input to point to the expanded result
-///
-/// @param input [in/out] The input value to optimize. Modified in-place if a constant pattern is
-/// found.
-/// @param rewriter [in] The pattern rewriter used to create new operations.
-///
-/// @note Only modifies input if it matches the constant expansion pattern.
-///
-static void expandConstantInput(Value &input, PatternRewriter &rewriter) {
+/// Finds a generic at `input` that lifts its input of rank R to rank R+1 with a new
+/// leading dim of size 1. applyExpandConstantInput replaces it with a tensor.expand_shape.
+/// Returns null if there is no such generic. Does not change the IR.
+static linalg::GenericOp analyzeExpandConstantInput(Value input) {
     auto definingOp = dyn_cast_or_null<linalg::GenericOp>(input.getDefiningOp());
     if (!definingOp) {
-        return;
+        return {};
     }
     if (definingOp.getNumDpsInputs() != 1 || definingOp.getNumResults() != 1) {
-        return;
+        return {};
     }
 
     auto resultType = dyn_cast<RankedTensorType>(definingOp.getResultTypes().front());
@@ -1059,21 +1049,21 @@ static void expandConstantInput(Value &input, PatternRewriter &rewriter) {
     // Guard before dereferencing below: a non-RankedTensorType operand/result
     // yields a null type from dyn_cast, which would crash at getShape().
     if (!resultType || !inputType)
-        return;
+        return {};
 
     if (resultType == inputType)
-        return;
+        return {};
 
     // to check if output rank = input rank + 1
     // output has more dim than input shape
     auto outputShape = resultType.getShape();
     auto inputShape = inputType.getShape();
     if (outputShape.size() != inputShape.size() + 1) {
-        return;
+        return {};
     }
     for (auto it : llvm::zip(inputShape, outputShape.drop_front())) {
         if (std::get<0>(it) != std::get<1>(it)) {
-            return;
+            return {};
         }
     }
 
@@ -1092,8 +1082,16 @@ static void expandConstantInput(Value &input, PatternRewriter &rewriter) {
     // let normal lowering materialize them -- mirroring the (already working)
     // non-constant broadcast-weight path.
     if (outputShape[0] != 1) {
-        return;
+        return {};
     }
+    return definingOp;
+}
+
+/// Applies a result of analyzeExpandConstantInput and returns the new matmul input.
+static Value applyExpandConstantInput(linalg::GenericOp definingOp, PatternRewriter &rewriter) {
+    auto resultType = cast<RankedTensorType>(definingOp.getResultTypes().front());
+    auto inputType = cast<RankedTensorType>(definingOp.getInputs()[0].getType());
+    auto outputShape = resultType.getShape();
 
     // create a new expandshapeOp to replace the genericOp
     SmallVector<int64_t> newShape(outputShape.begin(), outputShape.end());
@@ -1117,7 +1115,7 @@ static void expandConstantInput(Value &input, PatternRewriter &rewriter) {
         rewriter, definingOp.getLoc(), outType, definingOp.getInputs()[0], reassoc
     );
 
-    input = expandOp.getResult();
+    return expandOp.getResult();
 }
 
 /// The data input of a link that commutes with a head broadcast
@@ -1397,7 +1395,7 @@ bool detectHeadBroadcastChain(linalg::BatchMatmulOp matmul, HeadBroadcastChain &
 /// dim to [B,K,N] with B >= 2:
 ///   linalg.generic { maps = [(d0,d1,d2)->(d1,d2), (d0,d1,d2)->(d0,d1,d2)] }
 ///                  ins([K,N]) outs([B,K,N]) { yield %in }
-/// This is the form expandConstantInput leaves behind for a constant weight once the
+/// This is the form analyzeExpandConstantInput leaves behind for a constant weight once the
 /// #1767 fix declines to rewrite the broadcast as an (invalid) expand_shape. Returns
 /// the broadcast input index (0 or 1), or -1; the un-broadcast 2-D source is returned
 /// via `broadcastSource`.
@@ -1638,34 +1636,50 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
   public:
     using OpRewritePattern::OpRewritePattern;
 
+    /// The rewrites of one matmul input that keep the batch_matmul. analyzeInput finds them
+    /// and does not change the IR. applyInputPlan creates the new ops.
+    struct InputPlan {
+        std::optional<BlockQuantizedInputPlan> dequant;
+        Value fold;
+        linalg::GenericOp expand;
+
+        bool empty() const { return !dequant && !fold && !expand; }
+    };
+
+    static InputPlan analyzeInput(Value input) {
+        InputPlan plan;
+        // Try the simple dequant form first (no div/mod in maps). Its result is
+        // expand_shape(collapse_shape(generic)), which no other step matches.
+        if (auto dequant = analyzeBlockQuantizedMatmulInput(input); succeeded(dequant)) {
+            plan.dequant = *dequant;
+            return plan;
+        }
+        Value value = input;
+        if ((plan.fold = analyzeFoldInput(input)))
+            value = plan.fold;
+        plan.expand = analyzeExpandConstantInput(value);
+        return plan;
+    }
+
+    static Value
+    applyInputPlan(const InputPlan &plan, Value input, PatternRewriter &rewriter, Location loc) {
+        if (plan.dequant)
+            return applyBlockQuantizedMatmulInput(*plan.dequant, rewriter, loc);
+        Value value = input;
+        if (plan.fold)
+            value = plan.fold;
+        if (plan.expand)
+            value = applyExpandConstantInput(plan.expand, rewriter);
+        return value;
+    }
+
     LogicalResult matchAndRewrite(linalg::BatchMatmulOp srcOp, PatternRewriter &rewriter) const {
         // Only the broadcast folds below assume standard batch/m/n/k roles.
         bool hasDefaultMaps = srcOp.getIndexingMapsArray() ==
                               linalg::BatchMatmulOp::getDefaultIndexingMaps(srcOp.getContext());
 
-        Value input0 = srcOp.getInputs()[0];
-        Value input1 = srcOp.getInputs()[1];
-        Value origInput0 = input0;
-        Value origInput1 = input1;
-
-        // Try the simple dequant pattern first (no div/mod in maps).
-        // This produces a separate dequant linalg.generic and keeps the batch_matmul.
-        if (auto simpleLhs =
-                rewriteBlockQuantizedMatmulInputSimple(input0, rewriter, srcOp.getLoc());
-            succeeded(simpleLhs)) {
-            input0 = *simpleLhs;
-        }
-        if (auto simpleRhs =
-                rewriteBlockQuantizedMatmulInputSimple(input1, rewriter, srcOp.getLoc());
-            succeeded(simpleRhs)) {
-            input1 = *simpleRhs;
-        }
-
-        foldInput(input0, rewriter);
-        foldInput(input1, rewriter);
-
-        expandConstantInput(input0, rewriter);
-        expandConstantInput(input1, rewriter);
+        InputPlan plan0 = analyzeInput(srcOp.getInputs()[0]);
+        InputPlan plan1 = analyzeInput(srcOp.getInputs()[1]);
 
         // Detect broadcast-batch pattern and replace with a linalg.generic that
         // expresses the broadcast via indexing maps. This avoids materializing
@@ -1734,7 +1748,7 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             }
         }
 
-        // Constant-weight batch broadcast left in place by expandConstantInput (the
+        // Constant-weight batch broadcast left in place by analyzeExpandConstantInput (the
         // #1767 fix): the matmul input is directly a [K,N] -> [B,K,N] broadcast generic.
         // Absorb it into the matmul via indexing maps instead of materializing the
         // [B,K,N] buffer, by first expanding the source [K,N] -> [1,K,N] (a zero-copy
@@ -1753,10 +1767,11 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             return replaceBatchMatmulWithBroadcastGeneric(srcOp, expanded, directIdx, rewriter);
         }
 
-        // Idempotence: if no input was actually changed do not touch the op.
-        if (input0 == origInput0 && input1 == origInput1)
+        if (plan0.empty() && plan1.empty())
             return failure();
 
+        Value input0 = applyInputPlan(plan0, srcOp.getInputs()[0], rewriter, srcOp.getLoc());
+        Value input1 = applyInputPlan(plan1, srcOp.getInputs()[1], rewriter, srcOp.getLoc());
         rewriter.modifyOpInPlace(srcOp, [&]() {
             srcOp->setOperand(0, input0);
             srcOp->setOperand(1, input1);

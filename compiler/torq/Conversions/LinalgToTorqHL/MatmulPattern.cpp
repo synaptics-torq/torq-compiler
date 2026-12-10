@@ -519,7 +519,7 @@ Value buildSplatReductionDimBias(
 }
 
 /// Matches the simplified block-quantized dequant linalg.generic produced by
-/// rewriteBlockQuantizedMatmulInputSimple in OptimizeMatmulOpPattern.
+/// applyBlockQuantizedMatmulInput in OptimizeMatmulOpPattern.
 ///
 /// The generic has the form:
 ///   linalg.generic {
