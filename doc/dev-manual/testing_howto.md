@@ -87,7 +87,9 @@ set up for it:
 
 - a Linux computer that serves TFTP (default root `/tftproot`) on `eth0` or `eth1`;
 - the boards' serial consoles connected to this computer;
-- a NetBooter power switch for each board, and the `netbooter` command on `PATH`;
+- a supported network PDU for each board (NetBooter NP-05, TopPDU, IP9258 or APC),
+  reachable directly over HTTP(S);
+- `NETBOOTER_USERNAME` and `NETBOOTER_PASSWORD` set to the PDU credentials;
 - `pip install "torq-compiler[burn]"`.
 
 Describe the boards in an INI file, one section per board (default `~/cases/env_config.ini`, or
@@ -131,6 +133,7 @@ Options (source: `torq-lab burn --help` and `torq.lab.burn.tool`):
 | `TFTP_ROOT` | TFTP root where images are staged (default `/tftproot`) |
 | `OUTPUT_DIR` | Logs and `platforminfo.json` (default: current directory) |
 | `USE_PDU_AC` | `0` to not power-cycle the board with the NetBooter (default `1`) |
+| `NETBOOTER_USERNAME`, `NETBOOTER_PASSWORD` | Credentials for native HTTP PDU power control; no external `netbooter` executable is needed |
 | `BUILD_VERSION`, `PROFILE`, `IMAGE_URL`, `IMAGE_BASE_URL`, `FORCE_FLASH` | Defaults of the options |
 
 Each section of the configuration file needs `serial_port`, `netbooter_ip` and `outlet`, and can

@@ -472,7 +472,7 @@ def test_sr_ssh_copies_are_bounded(monkeypatch):
         assert kwargs["timeout"] == 7
         raise subprocess.TimeoutExpired(args[0], 7)
 
-    monkeypatch.setattr(subprocess, "check_output", timeout)
+    monkeypatch.setattr(subprocess, "run", timeout)
     runner = SSHCommandRunner("bridge")
     with pytest.raises(RemoteCommandError, match="timed out"):
         runner.copy_files("source", "/destination", board_dst=True, timeout=7)

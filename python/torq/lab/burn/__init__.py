@@ -1,5 +1,8 @@
-"""SYNA U-Boot image burning API."""
+"""SYNA board flashing and power-control APIs."""
+from .tool import BurnTool, netbooter_ac_cycle, netbooter_ac_cycle_and_wait_for_adb
+from .netbooter import NetBooter, NetBooterError
 
-from .tool import BurnTool, netbooter_ac_cycle
-
-__all__ = ['BurnTool', 'netbooter_ac_cycle']
+__all__ = [
+    'BurnTool', 'NetBooter', 'NetBooterError',
+    'netbooter_ac_cycle', 'netbooter_ac_cycle_and_wait_for_adb',
+]

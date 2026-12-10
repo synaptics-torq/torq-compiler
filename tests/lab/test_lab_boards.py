@@ -12,10 +12,11 @@ import sys
 import tarfile
 import threading
 import zipfile
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -218,12 +219,190 @@ def test_setup_boards_preserves_local_inputs(monkeypatch, args, runner, ko):
     control.setup_boards.assert_called_once_with(runner, ko)
 
 
+def test_setup_boards_cli_accepts_runtime_wheel_and_remote_venv(monkeypatch):
+    control = Mock()
+    monkeypatch.setattr(boards, "create_boards_control", lambda *_, **__: control)
+
+    boards.main([
+        "setup",
+        "--local-runtime-wheel-path",
+        "runtime.whl",
+        "--remote-venv-path",
+        "/home/torq-examples/.venv",
+    ])
+
+    control.setup_boards.assert_called_once_with(
+        None,
+        None,
+        local_runtime_wheel_path="runtime.whl",
+        remote_venv_path="/home/torq-examples/.venv",
+    )
+
+
+def test_setup_boards_installs_runtime_wheel_on_each_board(tmp_path, monkeypatch):
+    wheel = tmp_path / "runtime.whl"
+    wheel.write_bytes(b"wheel")
+    control = boards.LocalAdbBoardsControl(str(tmp_path / "control.json"))
+    monkeypatch.setattr(control, "wait_boards_ready", Mock())
+    monkeypatch.setattr(control, "list_boards", Mock(return_value=["board-1", "board-2"]))
+    monkeypatch.setattr(control, "setup_board", Mock(return_value=None))
+
+    control.setup_boards(
+        local_runtime_wheel_path=wheel,
+        remote_venv_path="/home/torq-examples/.venv",
+    )
+
+    assert control.setup_board.call_args_list == [
+        call(
+            "board-1",
+            None,
+            None,
+            local_runtime_wheel_path=wheel,
+            remote_venv_path="/home/torq-examples/.venv",
+        ),
+        call(
+            "board-2",
+            None,
+            None,
+            local_runtime_wheel_path=wheel,
+            remote_venv_path="/home/torq-examples/.venv",
+        ),
+    ]
+
+
+def test_setup_board_installs_kernel_module_and_runtime_wheel(tmp_path, monkeypatch):
+    wheel = tmp_path / "torq_runtime-1.2.3-py3-none-any.whl"
+    ko = tmp_path / "syna_npu.ko"
+    wheel.write_bytes(b"wheel")
+    ko.write_bytes(b"module")
+    control = boards.LocalAdbBoardsControl(str(tmp_path / "control.json"))
+    remote = Mock()
+    board_context = nullcontext(("", "board-1", None))
+    monkeypatch.setattr(control, "board", Mock(return_value=board_context))
+    monkeypatch.setattr(
+        control,
+        "_read_board_software",
+        Mock(return_value="board-software"),
+    )
+    monkeypatch.setattr(
+        boards,
+        "remote_command_runner_factory",
+        Mock(return_value=nullcontext(remote)),
+    )
+
+    result = control.setup_board(
+        "board-1",
+        local_ko_path=ko,
+        local_runtime_wheel_path=wheel,
+        remote_venv_path="/home/torq-examples/.venv",
+    )
+
+    assert result == "board-software"
+    control._read_board_software.assert_called_once_with(remote)
+    control.board.assert_called_once_with("board-1")
+    assert remote.copy_files.call_args_list == [
+        ((str(ko), "/tmp/syna_npu.ko"), {
+            "board_dst": True,
+            "verbose": True,
+        }),
+        ((str(wheel), f"/tmp/{wheel.name}"), {
+            "board_dst": True,
+            "verbose": True,
+        }),
+    ]
+    assert [call.args[0] for call in remote.run_cmd.call_args_list] == [
+        "echo hello",
+        "rmmod syna_npu 2>/dev/null || true",
+        "insmod /tmp/syna_npu.ko",
+        "grep -qE '^syna_npu[[:space:]]' /proc/modules",
+        f"/home/torq-examples/.venv/bin/python -m pip install "
+        f"--force-reinstall --no-deps /tmp/{wheel.name}",
+        "/home/torq-examples/.venv/bin/python -m pip show torq-runtime",
+        f"/home/torq-examples/.venv/bin/python -c "
+        f"'import torq.runtime; print(\"torq.runtime import OK\")'",
+    ]
+
+
+def test_setup_board_uses_caller_runner_without_acquiring_another_board(
+    tmp_path, monkeypatch,
+):
+    ko = tmp_path / "syna_npu.ko"
+    ko.write_bytes(b"module")
+    control = boards.LocalAdbBoardsControl(str(tmp_path / "control.json"))
+    control.board = Mock(side_effect=AssertionError("must reuse caller's board lease"))
+    monkeypatch.setattr(
+        boards,
+        "remote_command_runner_factory",
+        Mock(side_effect=AssertionError("must reuse caller's runner")),
+    )
+    remote = Mock()
+    remote.run_cmd_result.side_effect = lambda command: subprocess.CompletedProcess(
+        ["adb", "-s", "board-1", "shell", command], 0,
+        stdout=f"ran: {command}\n", stderr="",
+    )
+    remote.copy_files.return_value = subprocess.CompletedProcess(
+        ["adb", "-s", "board-1", "push", str(ko), "/home/torq/syna_npu.ko"],
+        7, stdout="partial upload", stderr="copy failed",
+    )
+    results = []
+
+    result = control.setup_board(
+        "board-1",
+        local_ko_path=ko,
+        remote_ko_path="/home/torq/syna_npu.ko",
+        runner=remote,
+        command_results=results,
+        continue_on_error=True,
+    )
+
+    assert result is None
+    control.board.assert_not_called()
+    assert len(results) == 4
+    assert [proc.returncode for proc in results] == [0, 7, 0, 0]
+    assert [proc.args[-1] for proc in results if proc.args[-2] == "shell"] == [
+        "rmmod syna_npu 2>/dev/null || true",
+        "insmod /home/torq/syna_npu.ko",
+        "grep -qE '^syna_npu[[:space:]]' /proc/modules",
+    ]
+    remote.copy_files.assert_called_once_with(
+        str(ko), "/home/torq/syna_npu.ko",
+        board_dst=True, verbose=True, check=False,
+    )
+    remote.close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        (
+            {"local_runtime_wheel_path": "runtime.whl"},
+            "remote_venv_path is required",
+        ),
+        (
+            {"remote_venv_path": "/venv"},
+            "remote_venv_path requires local_runtime_wheel_path",
+        ),
+        ({}, "At least one runtime runner"),
+    ],
+)
+def test_setup_board_validates_installation_inputs(tmp_path, kwargs, error):
+    control = boards.LocalAdbBoardsControl("unused-control-file")
+    if "local_runtime_wheel_path" in kwargs:
+        wheel = tmp_path / "runtime.whl"
+        wheel.write_bytes(b"wheel")
+        kwargs = {**kwargs, "local_runtime_wheel_path": wheel}
+    with pytest.raises((ValueError, FileNotFoundError), match=error):
+        control.setup_board("board-1", **kwargs)
+
+
 @pytest.mark.parametrize("args", [
     ["--run", "123", "--release", "snapshot"],
     ["--archive", "runtime.zip", "--run", "123"],
     ["--soc-build-tree", "build", "--release", "snapshot"],
     ["--local-runner-path", "runner", "--archive", "runtime.tar.gz"],
     ["--local-ko-path", "driver"],
+    ["--local-runtime-wheel-path", "runtime.whl"],
+    ["--remote-venv-path", "/venv"],
     ["--run", "0"],
     ["--repo", "invalid"],
 ])

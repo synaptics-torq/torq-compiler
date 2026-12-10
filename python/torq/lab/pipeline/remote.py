@@ -213,12 +213,53 @@ class RemoteCommandRunner(ABC):
         """Run a shell script string or an argv list of unquoted arguments."""
         ...
 
+    @abstractmethod
+    def run_cmd_result(
+        self,
+        cmd: str | list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Return the command's exit code and separate stdout/stderr."""
+        ...
+
+    @abstractmethod
+    def run_cmd_result_with_input(
+        self,
+        cmd: str | list[str],
+        input_data: bytes,
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command with raw bytes on stdin and return its result."""
+        ...
+
     @staticmethod
     def _command_script(cmd: str | list[str]) -> str:
         return cmd if isinstance(cmd, str) else shlex.join(cmd)
 
+    @overload
+    def copy_files(
+        self, src: str, dst: str, recursive: bool = False,
+        board_dst: bool = False, verbose: bool = False, *,
+        timeout: float | None = None, check: Literal[True] = True,
+    ) -> None: ...
+
+    @overload
+    def copy_files(
+        self, src: str, dst: str, recursive: bool = False,
+        board_dst: bool = False, verbose: bool = False, *,
+        timeout: float | None = None, check: Literal[False],
+    ) -> subprocess.CompletedProcess[str]: ...
+
     @abstractmethod
-    def copy_files(self, src: str, dst: str, recursive: bool = False, board_dst: bool = False, verbose: bool = False) -> None: ...
+    def copy_files(
+        self, src: str, dst: str, recursive: bool = False,
+        board_dst: bool = False, verbose: bool = False, *,
+        timeout: float | None = None, check: bool = True,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """Copy files, raising on failure unless ``check=False``."""
+        ...
 
     @abstractmethod
     def _cleanup(self) -> None: ...
@@ -353,6 +394,20 @@ class SSHCommandRunner(RemoteCommandRunner):
         else:
             self._logger.warning("Multiplex connection is not enabled.")
 
+    def _ssh_cmd(self, cmd: str | list[str]) -> list[str]:
+        script = self._command_script(cmd)
+        if self.multiplex:
+            return [
+                "ssh", "-T",
+                "-o", "ControlMaster=no",
+                "-o", f"ControlPath={self.ssh_socket}",
+                "-p", str(self.port),
+            ] + self.ssh_options + [self.board_addr, script]
+        return [
+            "ssh", "-T",
+            "-p", str(self.port),
+        ] + self.ssh_options + [self.board_addr, script]
+
     def run_cmd(
         self, cmd: str | list[str], *, combine_stderr: bool = True,
         input_text: str | None = None, timeout: int | None = None,
@@ -360,20 +415,7 @@ class SSHCommandRunner(RemoteCommandRunner):
         script = self._command_script(cmd)
         command_timeout = timeout if timeout is not None else self.timeout
         try:
-            if self.multiplex:
-                full_cmd = [
-                    "ssh", "-T",
-                    "-o", "ControlMaster=no",
-                    "-o", f"ControlPath={self.ssh_socket}",
-                    "-p", str(self.port),
-                ] + self.ssh_options + [self.board_addr, script]
-            else:
-                full_cmd = [
-                    "ssh", "-T",
-                    "-p", str(self.port),
-                ] + self.ssh_options + [
-                    self.board_addr, script,
-                ]
+            full_cmd = self._ssh_cmd(cmd)
             proc = subprocess.run(
                 full_cmd, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT if combine_stderr else subprocess.PIPE,
@@ -401,10 +443,109 @@ class SSHCommandRunner(RemoteCommandRunner):
                 stdout=self._format_output(e.stdout),
             ) from e
 
+    def _run_ssh_cmd_result(
+        self,
+        cmd: str | list[str],
+        *,
+        input_data: bytes | None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        full_cmd = self._ssh_cmd(cmd)
+        effective_timeout = self.timeout if timeout is None else timeout
+        try:
+            if input_data is None:
+                result = subprocess.run(
+                    full_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+                stdout, stderr = result.stdout, result.stderr
+            else:
+                result = subprocess.run(
+                    full_cmd,
+                    input=input_data,
+                    capture_output=True,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+                stdout = self._format_output(result.stdout)
+                stderr = self._format_output(result.stderr)
+        except subprocess.TimeoutExpired as exc:
+            raise RemoteCommandError(
+                self._format_cmd(full_cmd),
+                f"Command timed out after {effective_timeout}s\n"
+                f"stdout:\n{self._format_output(exc.output)}\n"
+                f"stderr:\n{self._format_output(exc.stderr)}",
+            ) from exc
+        except OSError as exc:
+            raise RemoteCommandError(self._format_cmd(full_cmd), str(exc)) from exc
+        self._logger.info(
+            'Executed command "%s" on SSH host %s (return code %s)',
+            full_cmd[-1], self.board_addr, result.returncode,
+        )
+        return subprocess.CompletedProcess(
+            result.args, result.returncode, stdout, stderr,
+        )
+
+    def run_cmd_result(
+        self,
+        cmd: str | list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Return SSH command status and separate stdout/stderr.
+
+        Non-zero exit codes are returned, not raised. Timeouts and process
+        launch failures raise RemoteCommandError.
+        """
+        return self._run_ssh_cmd_result(cmd, input_data=None, timeout=timeout)
+
+    def run_cmd_result_with_input(
+        self,
+        cmd: str | list[str],
+        input_data: bytes,
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run an SSH command with raw bytes sent to its stdin."""
+        return self._run_ssh_cmd_result(
+            cmd, input_data=input_data, timeout=timeout,
+        )
+
+    @overload
     def copy_files(
         self, src: str, dst: str, recursive: bool = False,
-        board_dst: bool = False, verbose: bool = False, *, timeout: Optional[int] = None,
-    ) -> None:
+        board_dst: bool = False, verbose: bool = False, *,
+        timeout: float | None = None, check: Literal[True] = True,
+    ) -> None: ...
+
+    @overload
+    def copy_files(
+        self, src: str, dst: str, recursive: bool = False,
+        board_dst: bool = False, verbose: bool = False, *,
+        timeout: float | None = None, check: Literal[False],
+    ) -> subprocess.CompletedProcess[str]: ...
+
+    def copy_files(
+        self,
+        src: str,
+        dst: str,
+        recursive: bool = False,
+        board_dst: bool = False,
+        verbose: bool = False,
+        *,
+        timeout: float | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """Copy files through SCP, optionally returning a structured result.
+
+        With ``check=False``, the exit code and separate output streams are
+        returned. An omitted timeout preserves the historical SCP behavior:
+        quiet copies have no timeout, while verbose copies use the runner
+        timeout. A per-call timeout overrides that behavior.
+        """
         cmd = ["scp"]
         if recursive:
             cmd.append("-r")
@@ -426,30 +567,51 @@ class SSHCommandRunner(RemoteCommandRunner):
                 src,
                 dst
             ])
+        effective_timeout = (
+            timeout if timeout is not None
+            else (self.timeout if verbose else None)
+        )
         try:
-            if verbose:
-                subprocess.check_call(
-                    cmd, timeout=timeout if timeout is not None else self.timeout,
+            if verbose and check:
+                subprocess.run(
+                    cmd, text=True, timeout=effective_timeout, check=True,
                 )
+                result = None
             else:
-                subprocess.check_output(
+                completed = subprocess.run(
                     cmd,
+                    capture_output=True,
                     text=True,
-                    stderr=subprocess.STDOUT,
-                    timeout=timeout,
+                    timeout=effective_timeout,
+                    check=check,
                 )
-            if not self.multiplex:
+                result = completed if not check else None
+            if result is None or result.returncode == 0:
                 self._logger.info("Copied \"%s\" to \"%s\"", src, dst)
-        except subprocess.TimeoutExpired as e:
-            raise RemoteCommandError(
-                self._format_cmd(e.cmd), self._format_output(e.output, timeout),
-            ) from e
+            else:
+                self._logger.error(
+                    'Failed copying "%s" to "%s" (return code %s): %s',
+                    src, dst, result.returncode, result.stderr,
+                )
+            return result
         except subprocess.CalledProcessError as e:
             self.check_multiplex()
+            output = self._format_output(e.stdout or e.output)
+            if e.stderr:
+                output += f"\nstderr:\n{self._format_output(e.stderr)}"
             raise RemoteCommandError(
                 self._format_cmd(e.cmd),
-                self._format_output(e.stdout),
+                output,
             ) from e
+        except subprocess.TimeoutExpired as e:
+            raise RemoteCommandError(
+                self._format_cmd(e.cmd),
+                f"Command timed out after {effective_timeout}s\n"
+                f"stdout:\n{self._format_output(e.output)}\n"
+                f"stderr:\n{self._format_output(e.stderr)}",
+            ) from e
+        except OSError as e:
+            raise RemoteCommandError(self._format_cmd(cmd), str(e)) from e
 
 
 class ADBCommandRunner(RemoteCommandRunner):

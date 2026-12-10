@@ -94,6 +94,36 @@ The reference runs with ONNX Runtime; when ONNX Runtime can't run a node (some b
 | `--remote-runner PATH` | Path of `torq-run-module` on the board (default: the board's `PATH`) |
 | `--stage-runner PATH` | Local `torq-run-module` to copy to the board |
 
+## Remote transport API
+
+Source: `torq.lab.pipeline.remote`.
+
+`remote_command_runner_factory(address, timeout=15)` returns the shared SSH or ADB
+`RemoteCommandRunner`. Use a currently connected ADB serial to select a specific
+device, or an SSH address such as `user@host`. The runner supports:
+
+| Method | Contract |
+|---|---|
+| `run_cmd(cmd)` | Run a command and return stdout; raises `RemoteCommandError` on failure |
+| `run_cmd_result(cmd, timeout=None)` | Return exit code and separate stdout/stderr; non-zero exits are returned |
+| `run_cmd_result_with_input(cmd, input_data, timeout=None)` | As above, sending raw bytes on stdin |
+| `copy_files(src, dst, ..., timeout=None, check=True)` | Transfer files; `board_dst=True` uploads, otherwise downloads |
+
+For `copy_files`, the default `check=True` returns `None` and raises on failure.
+`check=False` returns a `CompletedProcess` with the exit code and separate output
+streams. An explicit timeout applies to that operation. With no timeout, ADB
+transfers use the runner timeout; quiet SSH/SCP transfers remain unbounded to
+preserve the existing large-transfer behavior.
+
+```python
+from torq.lab.pipeline.remote import remote_command_runner_factory
+
+with remote_command_runner_factory("adb") as runner:
+    result = runner.run_cmd_result(["uname", "-m"])
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+```
+
 **Output** (model commands)
 
 | Option | Description |
@@ -111,6 +141,57 @@ The reference runs with ONNX Runtime; when ONNX Runtime can't run a node (some b
 
 **inspect**: `--artifact MANIFEST` (read this manifest), `--source MODEL` (read the I/O from this
 `.mlir` or `.onnx`), `--function NAME`.
+
+## PDU power API
+
+Source: `torq.lab.burn.netbooter` and `torq.lab.burn.tool`.
+
+`NetBooter` controls NetBooter NP-05, TopPDU, IP9258 and APC devices directly
+over HTTP(S), without the external `netbooter` script, curl, Jenkins or monitoring
+callbacks. Provide `username` and `password`, or set `NETBOOTER_USERNAME` and
+`NETBOOTER_PASSWORD`. The public API has no built-in credentials.
+
+```python
+import os
+from torq.lab.burn import NetBooter
+
+with NetBooter(
+    "192.168.1.50",
+    username=os.environ["NETBOOTER_USERNAME"],
+    password=os.environ["NETBOOTER_PASSWORD"],
+) as pdu:
+    family = pdu.identify()        # INFO: auto-detect the PDU family
+    states = pdu.status("1 2")     # GET: {1: True/False, 2: True/False}
+    # These calls change power; only target outlets reserved for this test.
+    pdu.set_power([1, 2], False)   # OFF, then verify each outlet
+    pdu.set_power([1, 2], True)    # ON, then verify each outlet
+```
+
+Outlets are one-based integers, a whitespace-separated string or a sequence
+of integers. Multiple outlets are handled sequentially. `pdu_type` can be
+`auto` (default), `netbooter`, `toppdu`, `ip9258` or `apc`. HTTP requests have
+a per-request `timeout` (default 10 seconds). State verification polls for
+`verify_timeout` seconds (default 10), with `poll_interval` defaulting to
+0.5 seconds; an in-flight HTTP request is still bounded by its request timeout.
+Network, authentication, unrecognized responses and unconfirmed state changes
+raise `NetBooterError`. Invalid configuration raises `ValueError`.
+Failed writes are not repeated automatically because the NetBooter relay
+endpoint toggles the current state. The context manager logs out APC sessions.
+
+PDU requests bypass proxy environment variables and reject cross-origin
+redirects. Use legacy HTTP devices only on a trusted lab network.
+
+`netbooter_ac_cycle(...)` now uses this controller for OFF/ON, keeping its
+existing power-off/power-on delays. It accepts `username`, `password`,
+`pdu_type` and `http_timeout`. Its old `env_script` argument is deprecated
+and no longer configures PDU control: configure credentials in Python or
+the process environment instead.
+
+`netbooter_ac_cycle_and_wait_for_adb(...)` accepts the same PDU options, then
+uses the shared ADB discovery API. Its `env_script` configures only ADB.
+The ADB deadline starts after the ON operation is verified and includes the
+initial boot wait. Nonzero ADB results and missing/offline devices are retried;
+ADB launch errors and command timeouts propagate immediately.
 
 ## Exit codes
 
@@ -229,7 +310,7 @@ emulated. The other `boards` commands are for the Synaptics CI.
 |---|---|
 | `acquire` | Record an allocation: all boards that `adb devices` lists as `device`, or those given with `--adb-device SERIAL` (repeatable) |
 | `wait` | Check that the boards of the allocation are connected and ready |
-| `setup` | Install `torq-run-module` (as `/tmp/torq-run-module`) and the kernel driver on each board |
+| `setup` | Install supplied runtime artifacts on each board: runner, kernel module, and/or runtime wheel |
 | `connect` | Open a shell on a free board; the board is locked until the shell exits |
 | `release` | Delete the allocation (doesn't stop emulators or uninstall anything) |
 
@@ -244,9 +325,24 @@ for another one. Release an allocation before acquiring a new one in the same fi
 | `--release TAG` | A release |
 | `--archive PATH` | A local `astra-release.tar.gz` |
 | `--local-runner-path PATH` (and `--local-ko-path PATH`) | Your own `torq-run-module` (and kernel module); without `--local-ko-path` the driver isn't changed |
+| `--local-runtime-wheel-path PATH --remote-venv-path PATH` | Install a local `torq-runtime` wheel into the existing virtual environment on each board; the wheel is force-reinstalled without dependency changes and its import is checked |
 
 `--repo OWNER/REPO` downloads from another repository (default
-`synaptics-torq/torq-compiler`).
+`synaptics-torq/torq-compiler`). The local wheel can be combined with local runner or kernel-module
+paths, but not with release, archive, run, or repository download options. For example:
+
+```shell
+torq-lab boards setup \
+  --local-runtime-wheel-path ./torq_runtime.whl \
+  --remote-venv-path /home/torq-examples/.venv
+```
+
+Python callers that already hold a board lease can pass their existing remote
+runner to `BoardsControl.setup_board(..., runner=runner)`. This skips acquiring
+a second board lock and leaves runner cleanup to the caller. Passing a
+`command_results` list collects each command and transfer result; this is useful
+when the caller needs to preserve per-step logs. `remote_ko_path` selects the
+kernel-module staging path.
 
 ## Configuration keys
 

@@ -19,6 +19,7 @@ Environment:
 """
 
 import base64
+from email import parser
 import uuid
 import subprocess
 import tempfile
@@ -26,6 +27,7 @@ import argparse
 import logging
 import math
 import os
+import shlex
 import time
 import json
 import shutil
@@ -42,7 +44,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from torq.lab import LabError, _download_artifact
 from torq.lab.pipeline.remote import (
-    RemoteCommandError, RemoteTarget, SrPoolError, validate_sr_pool,
+    RemoteCommandError, RemoteCommandRunner, RemoteTarget, SrPoolError, validate_sr_pool,
     _make_sr_runner, remote_command_runner_factory,
 )
 
@@ -240,19 +242,196 @@ class BoardsControl(ABC):
             data["board_locks"][idx] = False
             self._write_control_data_locked(f, data)
 
-    def setup_board(self, ip, local_runner_path, local_ko_path=None):
+    @staticmethod
+    def _validate_setup_inputs(
+        local_runner_path,
+        local_ko_path,
+        local_runtime_wheel_path,
+        remote_venv_path,
+    ):
+        if local_runtime_wheel_path is None and remote_venv_path is not None:
+            raise ValueError("remote_venv_path requires local_runtime_wheel_path")
+        if local_runtime_wheel_path is not None and (
+            not remote_venv_path or not str(remote_venv_path).strip()
+        ):
+            raise ValueError("remote_venv_path is required when installing a runtime wheel")
+        if not any((local_runner_path, local_ko_path, local_runtime_wheel_path)):
+            raise ValueError("At least one runtime runner, kernel module, or runtime wheel is required")
+        if local_runner_path is not None and not Path(local_runner_path).is_file():
+            raise FileNotFoundError(f"Local runner binary not found at {local_runner_path}")
+        if local_ko_path is not None and not Path(local_ko_path).is_file():
+            raise FileNotFoundError(f"Local kernel module not found at {local_ko_path}")
+        if local_runtime_wheel_path is not None:
+            wheel = Path(local_runtime_wheel_path)
+            if not wheel.is_file() or not wheel.stat().st_size:
+                raise FileNotFoundError(
+                    f"Local runtime wheel is missing or empty at {local_runtime_wheel_path}"
+                )
+
+    @staticmethod
+    def _setup_command(runner, command, command_results, continue_on_error):
+        if command_results is None:
+            runner.run_cmd(command)
+            return
+
+        result = runner.run_cmd_result(command)
+        command_results.append(result)
+        if result.returncode and not continue_on_error:
+            command = result.args if isinstance(result.args, str) else shlex.join(result.args)
+            raise RemoteCommandError(
+                command,
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+    @staticmethod
+    def _setup_copy(
+        runner,
+        local_path,
+        remote_path,
+        command_results,
+        continue_on_error,
+    ):
+        if command_results is None:
+            runner.copy_files(
+                str(local_path), remote_path, board_dst=True, verbose=True,
+            )
+            return
+
+        result = runner.copy_files(
+            str(local_path),
+            remote_path,
+            board_dst=True,
+            verbose=True,
+            check=False,
+        )
+        command_results.append(result)
+        if result.returncode and not continue_on_error:
+            command = result.args if isinstance(result.args, str) else shlex.join(result.args)
+            raise RemoteCommandError(
+                command,
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+    @staticmethod
+    def _install_kernel_module(
+        runner,
+        local_ko_path,
+        remote_ko_path="/tmp/syna_npu.ko",
+        command_results=None,
+        continue_on_error=False,
+    ):
+        print(f"Copying kernel module from {local_ko_path}...")
+        BoardsControl._setup_command(
+            runner, "rmmod syna_npu 2>/dev/null || true",
+            command_results, continue_on_error,
+        )
+        BoardsControl._setup_copy(
+            runner, local_ko_path, remote_ko_path,
+            command_results, continue_on_error,
+        )
+        BoardsControl._setup_command(
+            runner, f"insmod {shlex.quote(remote_ko_path)}",
+            command_results, continue_on_error,
+        )
+        BoardsControl._setup_command(
+            runner, "grep -qE '^syna_npu[[:space:]]' /proc/modules",
+            command_results, continue_on_error,
+        )
+
+    @staticmethod
+    def _install_runtime_wheel(
+        runner,
+        local_runtime_wheel_path,
+        remote_venv_path,
+        command_results=None,
+        continue_on_error=False,
+    ):
+        wheel_name = Path(local_runtime_wheel_path).name
+        remote_wheel_path = f"/tmp/{wheel_name}"
+        remote_python = f"{str(remote_venv_path).rstrip('/')}/bin/python"
+        python_command = shlex.quote(remote_python)
+        wheel_command = shlex.quote(remote_wheel_path)
+
+        print(f"Copying torq-runtime wheel from {local_runtime_wheel_path}...")
+        BoardsControl._setup_copy(
+            runner,
+            local_runtime_wheel_path,
+            remote_wheel_path,
+            command_results,
+            continue_on_error,
+        )
+        BoardsControl._setup_command(
+            runner,
+            f"{python_command} -m pip install --force-reinstall --no-deps "
+            f"{wheel_command}",
+            command_results,
+            continue_on_error,
+        )
+        BoardsControl._setup_command(
+            runner,
+            f"{python_command} -m pip show torq-runtime",
+            command_results,
+            continue_on_error,
+        )
+        import_check = 'import torq.runtime; print("torq.runtime import OK")'
+        BoardsControl._setup_command(
+            runner,
+            f"{python_command} -c {shlex.quote(import_check)}",
+            command_results,
+            continue_on_error,
+        )
+
+    def setup_board(
+        self,
+        ip,
+        local_runner_path=None,
+        local_ko_path=None,
+        *,
+        local_runtime_wheel_path=None,
+        remote_venv_path=None,
+        remote_ko_path="/tmp/syna_npu.ko",
+        runner: RemoteCommandRunner | None = None,
+        command_results: list[subprocess.CompletedProcess[str]] | None = None,
+        continue_on_error: bool = False,
+    ):
         """
-        Installs torq-runtime and kernel driver to a board. Returns the board software (see
-        _read_board_software).
+        Install supplied runtime artifacts on one board.
+
+        ``local_runner_path`` stages the runtime runner, ``local_ko_path``
+        replaces the kernel module, and ``local_runtime_wheel_path`` installs
+        a torq-runtime wheel into ``remote_venv_path``. ``remote_ko_path``
+        selects where the kernel module is staged. With no supplied runner,
+        the board is locked during setup and its software is returned when
+        available.
+
+        If ``runner`` is supplied, the caller owns the board lease and runner
+        lifecycle; this method does not acquire another lock or close the
+        runner. When ``command_results`` is supplied, it receives the
+        structured result of each setup command and transfer. In this mode
+        the method returns ``None``. ``continue_on_error`` only applies when
+        command results are being collected.
         """
 
         print(f"Setting up board at {ip}...")
+        self._validate_setup_inputs(
+            local_runner_path,
+            local_ko_path,
+            local_runtime_wheel_path,
+            remote_venv_path,
+        )
 
-        if not Path(local_runner_path).exists():
-            raise Exception(f"Local runner binary not found at {local_runner_path}")
-
-        if local_ko_path is not None and not Path(local_ko_path).exists():
-            raise Exception(f"Local kernel module not found at {local_ko_path}")
+        if runner is not None:
+            self._setup_board_artifacts(
+                runner,
+                local_runner_path,
+                local_ko_path,
+                local_runtime_wheel_path,
+                remote_venv_path,
+                remote_ko_path,
+                command_results,
+                continue_on_error,
+            )
+            return None
 
         with self.board(ip) as (board_user, board_ip, private_key_path):
             with remote_command_runner_factory(
@@ -264,23 +443,68 @@ class BoardsControl(ABC):
             ) as r:
 
                 print("Checking board is alive...")
-                r.run_cmd("echo hello")
+                self._setup_command(
+                    r, "echo hello", command_results, continue_on_error,
+                )
 
-                print(f"Copying torq-run-module from {local_runner_path}...")
-                r.copy_files(str(local_runner_path), self.remote_runner_path, board_dst=True, verbose=True)
-
-                if local_ko_path is not None:
-                    print(f"Copying kernel module from {local_ko_path}...")
-                    r.copy_files(str(local_ko_path), "/tmp/syna_npu.ko", board_dst=True, verbose=True)
-                    r.run_cmd("rmmod syna_npu")
-                    r.run_cmd("insmod /tmp/syna_npu.ko")
-                else:
-                    print("No kernel module path provided, skipping kernel module installation")
+                self._setup_board_artifacts(
+                    r,
+                    local_runner_path,
+                    local_ko_path,
+                    local_runtime_wheel_path,
+                    remote_venv_path,
+                    remote_ko_path,
+                    command_results,
+                    continue_on_error,
+                )
 
                 software = self._read_board_software(r)
 
         print(f"Board at {board_ip} setup completed")
         return software
+
+    def _setup_board_artifacts(
+        self,
+        runner,
+        local_runner_path,
+        local_ko_path,
+        local_runtime_wheel_path,
+        remote_venv_path,
+        remote_ko_path,
+        command_results,
+        continue_on_error,
+    ):
+        if local_runner_path is not None:
+            print(f"Copying torq-run-module from {local_runner_path}...")
+            self._setup_copy(
+                runner,
+                local_runner_path,
+                self.remote_runner_path,
+                command_results,
+                continue_on_error,
+            )
+
+        if local_ko_path is not None:
+            self._install_kernel_module(
+                runner,
+                local_ko_path,
+                remote_ko_path,
+                command_results,
+                continue_on_error,
+            )
+        else:
+            print("No kernel module path provided, skipping kernel module installation")
+
+        if local_runtime_wheel_path is not None:
+            self._install_runtime_wheel(
+                runner,
+                local_runtime_wheel_path,
+                remote_venv_path,
+                command_results,
+                continue_on_error,
+            )
+        else:
+            print("No runtime wheel path provided, skipping wheel installation")
 
     def _read_board_software(self, runner):
         """
@@ -306,15 +530,43 @@ class BoardsControl(ABC):
             data = self._read_control_data_locked(f)
             return data.get("board_ips", [])
 
-    def setup_boards(self, local_runner_path, local_ko_path=None):
+    def setup_boards(
+        self,
+        local_runner_path=None,
+        local_ko_path=None,
+        *,
+        local_runtime_wheel_path=None,
+        remote_venv_path=None,
+    ):
         """
-        Installs torq runtime and kernel driver to all boards, and writes the board software to the
-        control file (see board_software).
+        Install supplied runtime artifacts on all boards and record common
+        board software information (see ``board_software``).
         """
 
+        self._validate_setup_inputs(
+            local_runner_path,
+            local_ko_path,
+            local_runtime_wheel_path,
+            remote_venv_path,
+        )
         self.wait_boards_ready()
 
-        found = {self.setup_board(ip, local_runner_path, local_ko_path) for ip in self.list_boards()}
+        if local_runtime_wheel_path is None:
+            found = {
+                self.setup_board(ip, local_runner_path, local_ko_path)
+                for ip in self.list_boards()
+            }
+        else:
+            found = {
+                self.setup_board(
+                    ip,
+                    local_runner_path,
+                    local_ko_path,
+                    local_runtime_wheel_path=local_runtime_wheel_path,
+                    remote_venv_path=remote_venv_path,
+                )
+                for ip in self.list_boards()
+            }
         software = found.pop() if len(found) == 1 else None
         if software is None:
             print("The board software is unknown or differs between boards: runs on these boards "
@@ -1075,14 +1327,23 @@ def clear_jenkins_queue():
 def _setup_boards(args, control):
     local_runner_path = args.local_runner_path
     local_ko_path = args.local_ko_path
+    local_runtime_wheel_path = args.local_runtime_wheel_path
     if args.soc_build_tree:
         if not local_runner_path:
             local_runner_path = os.path.join(args.soc_build_tree, "runtime", "tools", "torq-run-module")
         if not local_ko_path:
             local_ko_path = os.path.join(args.soc_build_tree, "third_party", "iree", "runtime", "plugins", "TORQ", "torq_hw", "hal", "SL2610", "syna_npu.ko")
 
-    if local_runner_path:
-        control.setup_boards(local_runner_path, local_ko_path)
+    if local_runner_path or local_runtime_wheel_path:
+        if local_runtime_wheel_path is None:
+            control.setup_boards(local_runner_path, local_ko_path)
+        else:
+            control.setup_boards(
+                local_runner_path,
+                local_ko_path,
+                local_runtime_wheel_path=local_runtime_wheel_path,
+                remote_venv_path=args.remote_venv_path,
+            )
         return
 
     repo = args.repo or _download_artifact.default_repo(Path(__file__).resolve().parent)
@@ -1571,6 +1832,8 @@ def main(argv, prog="torq-lab boards"):
     setup_boards_parser.add_argument("--soc-build-tree", help="Path to the SoC build tree")
     setup_boards_parser.add_argument("--local-runner-path", help="Path to the local torq-run-module binary")
     setup_boards_parser.add_argument("--local-ko-path", help="Path to the local kernel module (.ko) file")
+    setup_boards_parser.add_argument("--local-runtime-wheel-path", help="Path to a local torq-runtime wheel")
+    setup_boards_parser.add_argument("--remote-venv-path", help="Remote virtual environment where the runtime wheel is installed")
     setup_boards_parser.add_argument("--repo", help=f"GitHub owner/repo (default: the module's GitHub origin, or {_download_artifact.DEFAULT_REPO})")
     sources = setup_boards_parser.add_mutually_exclusive_group()
     sources.add_argument("--release", help="GitHub release tag (default: snapshot when no local input is given)")
@@ -1602,11 +1865,27 @@ def main(argv, prog="torq-lab boards"):
     if args.command == "setup":
         if backend == "sr-cli":
             parser.error("setup is not supported for the sr-cli backend; the torq-cli host installs the runtime when a board is burned")
-        local_input = args.soc_build_tree or args.local_runner_path or args.local_ko_path
+        local_input = (
+            args.soc_build_tree
+            or args.local_runner_path
+            or args.local_ko_path
+            or args.local_runtime_wheel_path
+        )
         if local_input and (args.release is not None or args.run is not None or args.archive is not None or args.repo is not None):
             parser.error("Local build/path options cannot be combined with --release, --run, --archive, or --repo")
-        if args.local_ko_path and not (args.local_runner_path or args.soc_build_tree):
-            parser.error("--local-ko-path requires --local-runner-path or --soc-build-tree")
+        if args.local_ko_path and not (
+            args.local_runner_path
+            or args.soc_build_tree
+            or args.local_runtime_wheel_path
+        ):
+            parser.error(
+                "--local-ko-path requires --local-runner-path, --soc-build-tree, "
+                "or --local-runtime-wheel-path"
+            )
+        if args.local_runtime_wheel_path and not args.remote_venv_path:
+            parser.error("--local-runtime-wheel-path requires --remote-venv-path")
+        if args.remote_venv_path and not args.local_runtime_wheel_path:
+            parser.error("--remote-venv-path requires --local-runtime-wheel-path")
         if args.run is not None and args.run < 1:
             parser.error("--run must be a positive integer")
         if args.repo is not None and not _download_artifact.REPO_PATTERN.fullmatch(args.repo):
