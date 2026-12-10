@@ -146,6 +146,10 @@ Sources: ``comparison_config_from_mlir`` and ``input_data_range_from_mlir`` in
   one is used, and a malformed one fails the test. The ``tweaked_input_data_range`` of the case
   settings (see below) takes precedence over the comment. With neither, 8 and 16-bit integer
   inputs use their whole range and the other types ``(-40, 40)``.
+- **Range of one input:** ``tweaked_input_data_range_by_input`` in the case settings,
+  ``{position: (low, high)}``. A negative position counts from the end, so ``{-1: (0, 32)}``
+  sets the range of the last input, e.g. an offset that must stay inside a tensor. It takes
+  precedence over the two above for the inputs it names; the other inputs keep their range.
 - **Other settings of a tosa_ops file:** the ``CONFIG`` table of ``test_tosa_ops.py``,
   ``{file stem or pattern: settings}``. A pattern uses ``*`` and ``?`` (``"identity-*"``).
   The keys are ``torq_compiler_options`` (added), ``torq_compiler_timeout`` and

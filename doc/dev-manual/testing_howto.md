@@ -286,6 +286,7 @@ $ lit -v tests/compiler/lit/lram-compaction.mlir
 | Compiler options | ``CONFIG = {"<name>": {"compiler_options": [...]}}`` | ``CONFIG``, ``compiler_options`` (replaces the default ones) | ``CONFIG`` table of ``test_tosa_ops.py``, ``torq_compiler_options`` |
 | Tolerances | ``CONFIG``, ``comparison``: ``{"fp_avg_tol": 0.05}`` | ``CONFIG``, ``comparison`` | a comment: ``// TORQ_FP_AVG_TOL: 0.05`` |
 | Range of the random inputs | | ``CONFIG``, ``input_range: [low, high]`` | a comment: ``// TORQ_INPUT_DATA_RANGE: 0 8``, or ``CONFIG`` table, ``tweaked_input_data_range`` |
+| Range of one input | | | case settings, ``tweaked_input_data_range_by_input``: ``{-1: (0, 32)}`` for the last input |
 | Runtime options | | ``CONFIG``, ``runtime_options`` (e.g. ``["--torq_fill_memory=0xff"]``) | |
 | Runtime timeout | | ``CONFIG``, ``sim_runtime_timeout`` (seconds) | |
 

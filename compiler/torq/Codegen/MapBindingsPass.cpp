@@ -383,33 +383,20 @@ class WorkloadOrdinalSubviewPattern : public OpRewritePattern<memref::SubViewOp>
 
     LogicalResult
     matchAndRewrite(memref::SubViewOp subviewOp, PatternRewriter &rewriter) const override {
-        // Accept: rank-N, offset[0] dynamic, offset[1..] = 0, all sizes static, all strides 1.
         auto offsets = subviewOp.getMixedOffsets();
-        auto sizes = subviewOp.getMixedSizes();
-        auto strides = subviewOp.getMixedStrides();
-        if (offsets.empty() || offsets.size() != sizes.size() || offsets.size() != strides.size()) {
+        if (offsets.empty())
             return failure();
-        }
         Value offsetValue = dyn_cast<Value>(offsets[0]);
         if (!offsetValue)
             return failure();
-        for (size_t i = 1; i < offsets.size(); ++i) {
-            auto a = dyn_cast<Attribute>(offsets[i]);
-            if (!a || cast<IntegerAttr>(a).getInt() != 0)
+        for (OpFoldResult offset : llvm::drop_begin(offsets)) {
+            if (!isZeroInteger(offset))
                 return failure();
         }
-        int64_t numElements = 1;
-        for (auto s : sizes) {
-            auto a = dyn_cast<Attribute>(s);
-            if (!a)
-                return failure();
-            numElements *= cast<IntegerAttr>(a).getInt();
-        }
-        for (auto s : strides) {
-            auto a = dyn_cast<Attribute>(s);
-            if (!a || cast<IntegerAttr>(a).getInt() != 1)
-                return failure();
-        }
+
+        MemRefType resultType = subviewOp.getType();
+        if (!isContiguousRowMajor(resultType))
+            return failure();
 
         IntegerAttr constantIdxAttr;
         IntegerAttr bindingIdxAttr;
@@ -424,24 +411,39 @@ class WorkloadOrdinalSubviewPattern : public OpRewritePattern<memref::SubViewOp>
             bindingIdxAttr = rewriter.getI32IntegerAttr(*bindingResult);
         }
 
-        auto resultType = subviewOp.getType();
         auto elementType = resultType.getElementType();
         int64_t elementBytes = div_ceil(elementType.getIntOrFloatBitWidth(), 8);
+        // The offset indexes the first dimension of the source, so one step moves the region by
+        // the source's first stride. The result's own first stride differs when the subview
+        // drops that dimension or steps over it.
+        SmallVector<int64_t> sourceStrides;
+        int64_t sourceOffset;
+        if (failed(subviewOp.getSourceType().getStridesAndOffset(sourceStrides, sourceOffset)) ||
+            ShapedType::isDynamic(sourceStrides[0]))
+            return failure();
+        int64_t offsetUnitBytes = sourceStrides[0] * elementBytes;
 
         auto staticDstType = MemRefType::get(
             resultType.getShape(), elementType, MemRefLayoutAttrInterface{},
             resultType.getMemorySpace()
         );
+
+        SmallVector<int64_t> fromStrides, toStrides, shape;
+        int64_t contiguousBytes;
+        if (failed(computeStrides(
+                resultType, staticDstType, fromStrides, toStrides, shape, contiguousBytes
+            )))
+            return failure();
+
         auto loc = subviewOp.getLoc();
         auto alloc = memref::AllocOp::create(rewriter, loc, staticDstType, ValueRange{});
 
         syna::torq_hl::DynamicHostCopyOp::create(
             rewriter, loc, alloc.getResult(), subviewOp.getSource(),
-            rewriter.getDenseI64ArrayAttr({elementBytes}),
-            rewriter.getDenseI64ArrayAttr({elementBytes}),
-            rewriter.getDenseI64ArrayAttr({numElements}), rewriter.getI64IntegerAttr(elementBytes),
+            rewriter.getDenseI64ArrayAttr(fromStrides), rewriter.getDenseI64ArrayAttr(toStrides),
+            rewriter.getDenseI64ArrayAttr(shape), rewriter.getI64IntegerAttr(contiguousBytes),
             constantIdxAttr, bindingIdxAttr,
-            /*index_unit_bytes=*/rewriter.getI64IntegerAttr(elementBytes),
+            /*index_unit_bytes=*/rewriter.getI64IntegerAttr(offsetUnitBytes),
             syna::torq_hl::DynamicHostCopyDirectionAttr::get(
                 rewriter.getContext(), syna::torq_hl::DynamicHostCopyDirection::PreDispatchRead
             )

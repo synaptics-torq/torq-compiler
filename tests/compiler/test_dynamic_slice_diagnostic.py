@@ -53,3 +53,49 @@ def test_dynamic_slice_reports_graceful_diagnostic(tmp_path, torq_compiler):
     # ... and NOT abort with an internal-compiler-error crash.
     assert "LLVM ERROR" not in result.stderr, result.stderr
     assert "Please report issues" not in result.stderr, result.stderr
+
+
+# The offset is on the first dim, but the slice cuts the inner dim, so its rows are not
+# contiguous in the input and it cannot be copied as one block.
+_NON_CONTIGUOUS_SLICE_MLIR = """\
+func.func @main(%input: tensor<64x64xbf16>, %off_tensor: tensor<1xi32>) -> tensor<32x32xbf16> {
+  %c0 = arith.constant 0 : index
+  %off_i32 = tensor.extract %off_tensor[%c0] : tensor<1xi32>
+  %off = arith.index_cast %off_i32 : i32 to index
+  %s = tensor.extract_slice %input[%off, 0] [32, 32] [1, 1] : tensor<64x64xbf16> to tensor<32x32xbf16>
+  %e = tensor.empty() : tensor<32x32xbf16>
+  %r = linalg.generic {
+      indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>],
+      iterator_types = ["parallel", "parallel"]
+  } ins(%s : tensor<32x32xbf16>) outs(%e : tensor<32x32xbf16>) {
+  ^bb0(%in: bf16, %out: bf16):
+    %m = arith.mulf %in, %in : bf16
+    linalg.yield %m : bf16
+  } -> tensor<32x32xbf16>
+  return %r : tensor<32x32xbf16>
+}
+"""
+
+
+@pytest.mark.ci
+def test_non_contiguous_slice_reports_graceful_diagnostic(tmp_path, torq_compiler):
+    src = tmp_path / "non_contiguous_slice.mlir"
+    src.write_text(_NON_CONTIGUOUS_SLICE_MLIR)
+
+    result = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            "--iree-input-type=auto",
+            "--iree-hal-target-backends=torq",
+            str(src),
+            "-o",
+            str(tmp_path / "non_contiguous_slice.vmfb"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0, "expected compilation to fail"
+    assert "data-dependent (dynamic) memory offset" in result.stderr, result.stderr
+    assert "LLVM ERROR" not in result.stderr, result.stderr
+    assert "Please report issues" not in result.stderr, result.stderr
