@@ -114,6 +114,13 @@ static llvm::cl::opt<bool> clVerifyTileFitProbeCache(
 // key would cost more than the rare hit saves.
 constexpr int64_t kMaxCachedProbeOps = 2000;
 
+static llvm::cl::opt<bool> clDeferTilePositionCheck(
+    "torq-defer-tile-position-check",
+    llvm::cl::desc("Check every tile position of the dual- and single-slice candidates of heavy "
+                   "convs only for the one the choice keeps (see probeSingleSliceTile)"),
+    llvm::cl::init(true), llvm::cl::Hidden
+);
+
 static llvm::cl::opt<bool> clValidateTilePositions(
     "torq-validate-tile-positions",
     llvm::cl::desc("Validate selected tiles without midpoint sampling; retry the search with "
@@ -1122,6 +1129,17 @@ llvm::LogicalResult tileModuleForMemoryCheck(
     return replaceUnfusedProducersWithArgs(funcOp, producerKinds);
 }
 
+// The dual-slice tile of heavy convs that fitSliceTile found without the full-position check
+// (clDeferTilePositionCheck), and what checkTilePositions needs to check it later.
+struct UncheckedDualTile {
+    SetVector<Operation *> producerOps;
+    TilingInfo tilingInfo;
+    SmallVector<int64_t> iterDomainSizes;
+    SmallVector<OpFoldResult> startOffsets, startSizes;
+    // The heavy convs that had kSingleSliceAttr during the search.
+    SmallVector<Operation *> singleSliced;
+};
+
 class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
   private:
     // Normally one should use OpPassManager, and run it with the pass'
@@ -1246,15 +1264,19 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         TilingInterface tiOp, const SetVector<Operation *> &producerOps,
         const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainConstSizes,
         SmallVector<Operation *> &heavyConvs, MutableArrayRef<OpFoldResult> tileOffsets,
-        MutableArrayRef<OpFoldResult> tileSizes
+        MutableArrayRef<OpFoldResult> tileSizes,
+        std::optional<UncheckedDualTile> *unchecked = nullptr
     );
+
+    class SliceCandidates;
 
     TileFit probeSingleSliceTile(
         TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
         const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
         ArrayRef<int64_t> iterDomainConstSizes, ArrayRef<OpFoldResult> iterDomainOffsets,
         ArrayRef<OpFoldResult> iterDomainSizes, TileFit tileFit,
-        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes,
+        std::optional<UncheckedDualTile> unchecked
     );
 
     TileFit finishTileFit(
@@ -1262,7 +1284,8 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
         const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
         SmallVector<Operation *> &heavyConvs, TileFit tileFit,
-        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
+        SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes,
+        std::optional<UncheckedDualTile> unchecked = std::nullopt
     );
 
     TileFit fitAndFinishTile(
@@ -3810,8 +3833,11 @@ std::optional<llvm::SmallPtrSet<Operation *, 8>> TileAndFusePass::findUnfusedPro
 TileFit TileAndFusePass::fitSliceTile(
     TilingInterface tiOp, const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     ArrayRef<int64_t> iterDomainConstSizes, SmallVector<Operation *> &heavyConvs,
-    MutableArrayRef<OpFoldResult> tileOffsets, MutableArrayRef<OpFoldResult> tileSizes
+    MutableArrayRef<OpFoldResult> tileOffsets, MutableArrayRef<OpFoldResult> tileSizes,
+    std::optional<UncheckedDualTile> *unchecked
 ) {
+    if (unchecked)
+        unchecked->reset();
     if (clDisableSlicing || this->sliceCount == 1) {
         heavyConvs.clear();
         // Align selected convs to one hardware tile. Leave heavyConvs empty: they
@@ -3828,13 +3854,34 @@ TileFit TileAndFusePass::fitSliceTile(
     heavyConvs = collectHeavyConvs(tiOp, producerOps, this->sliceCount);
     probeWithSharedSliceBuffers_ = !heavyConvs.empty();
     llvm::scope_exit stopSharingSliceBuffers([&] { probeWithSharedSliceBuffers_ = false; });
-    return fitTileToMemory(
-        tiOp, producerOps,
-        getAlignedTilingInfo(
-            tiOp, tilingInfo, producerOps, heavyConvs, this->sliceCount, iterDomainConstSizes
-        ),
-        iterDomainConstSizes, tileOffsets, tileSizes
+    TilingInfo dualTilingInfo = getAlignedTilingInfo(
+        tiOp, tilingInfo, producerOps, heavyConvs, this->sliceCount, iterDomainConstSizes
     );
+
+    // probeSingleSliceTile also fits the heavy convs on one slice and keeps one of the two
+    // tiles: given `unchecked`, leave the full-position check of the dual-slice tile to it. The
+    // matmul tile budget (finishTileFit) reads the checked tile, so it is checked here.
+    if (!unchecked || !clDeferTilePositionCheck || !clValidateTilePositions || heavyConvs.empty() ||
+        getsMatmulTileBudget(tiOp))
+        return fitTileToMemory(
+            tiOp, producerOps, dualTilingInfo, iterDomainConstSizes, tileOffsets, tileSizes
+        );
+    UncheckedDualTile dual{
+        producerOps,
+        dualTilingInfo,
+        llvm::to_vector(iterDomainConstSizes),
+        llvm::to_vector(tileOffsets),
+        llvm::to_vector(tileSizes),
+        llvm::filter_to_vector(
+            heavyConvs, [](Operation *conv) { return conv->hasAttr(kSingleSliceAttr); }
+        )
+    };
+    TileFit fit =
+        searchTile(tiOp, producerOps, dualTilingInfo, iterDomainConstSizes, tileOffsets, tileSizes);
+    // checkTilePositions checks only a shrunk tile
+    if (fit == TileFit::FitsShrunk)
+        *unchecked = std::move(dual);
+    return fit;
 }
 
 // A loop that tiles only the output channels of the heavy convs loads each
@@ -3859,6 +3906,127 @@ static bool tilesOnlyHeavyConvChannels(
     return true;
 }
 
+// Give kSingleSliceAttr to the convs of `singleSliced` among `heavyConvs`, and remove it from the
+// others.
+static void setSingleSlice(ArrayRef<Operation *> heavyConvs, ArrayRef<Operation *> singleSliced) {
+    for (Operation *conv : heavyConvs) {
+        if (llvm::is_contained(singleSliced, conv))
+            conv->setAttr(kSingleSliceAttr, UnitAttr::get(conv->getContext()));
+        else
+            conv->removeAttr(kSingleSliceAttr);
+    }
+}
+
+// Whether probeSingleSliceTile keeps the dual-slice tile without trying one slice: a failed or
+// unchanged fit, or a tile of the heavy convs' output channels only.
+static bool keepsDualSliceTile(
+    TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
+    const SetVector<Operation *> &producerOps, ArrayRef<int64_t> iterDomainConstSizes, TileFit fit,
+    ArrayRef<OpFoldResult> sizes
+) {
+    return clDisableSlicing || heavyConvs.empty() ||
+           (fit != TileFit::FitsShrunk && fit != TileFit::NoFit) ||
+           tilesOnlyHeavyConvChannels(tiOp, heavyConvs, producerOps, iterDomainConstSizes, sizes);
+}
+
+// The dual- and single-slice tiles that probeSingleSliceTile compares (its fits, offsets and
+// sizes), with the full-position check of the dual-slice tile that fitSliceTile left to it
+// (`unchecked`). While that check is pending, the single-slice tile is searched without its own
+// check too, and each tile is checked only when the choice needs it (checkFewerTilesFirst).
+class TileAndFusePass::SliceCandidates {
+  public:
+    struct Tile {
+        TileFit &fit;
+        SmallVector<OpFoldResult> &offsets, &sizes;
+    };
+
+    SliceCandidates(
+        TileAndFusePass &pass, TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
+        const SetVector<Operation *> &producerOps, ArrayRef<int64_t> iterDomainConstSizes,
+        ArrayRef<OpFoldResult> iterDomainOffsets, ArrayRef<OpFoldResult> iterDomainSizes,
+        std::optional<UncheckedDualTile> unchecked, Tile dual, Tile single
+    )
+        : pass_(pass), tiOp_(tiOp), heavyConvs_(heavyConvs), producerOps_(producerOps),
+          iterDomainConstSizes_(iterDomainConstSizes), iterDomainOffsets_(iterDomainOffsets),
+          iterDomainSizes_(iterDomainSizes), unchecked_(std::move(unchecked)), dual_(dual),
+          single_(single) {}
+
+    bool dualChecked() const { return !unchecked_; }
+
+    // Check the dual-slice tile, with the kSingleSliceAttr and the shared slice buffers of its
+    // search.
+    void checkDual() {
+        SmallVector<Operation *> singleSliced =
+            llvm::filter_to_vector(heavyConvs_, [](Operation *conv) {
+                return conv->hasAttr(kSingleSliceAttr);
+            });
+        setSingleSlice(heavyConvs_, unchecked_->singleSliced);
+        llvm::scope_exit restoreSingleSlice([&] { setSingleSlice(heavyConvs_, singleSliced); });
+        llvm::SaveAndRestore shareSliceBuffers(pass_.probeWithSharedSliceBuffers_, true);
+        dual_.fit = pass_.checkTilePositions(
+            tiOp_, unchecked_->producerOps, unchecked_->tilingInfo, unchecked_->iterDomainSizes,
+            unchecked_->startOffsets, unchecked_->startSizes, dual_.fit, dual_.offsets, dual_.sizes
+        );
+        unchecked_.reset();
+    }
+
+    // Fit the single-slice tile with `tilingInfo` from the whole iteration domain, without the
+    // full-position check while the one of the dual-slice tile is pending.
+    void fitSingle(const TilingInfo &tilingInfo) {
+        singleTilingInfo_ = &tilingInfo;
+        single_.offsets.assign(iterDomainOffsets_.begin(), iterDomainOffsets_.end());
+        single_.sizes.assign(iterDomainSizes_.begin(), iterDomainSizes_.end());
+        single_.fit = dualChecked() ? pass_.fitTileToMemory(
+                                          tiOp_, producerOps_, tilingInfo, iterDomainConstSizes_,
+                                          single_.offsets, single_.sizes
+                                      )
+                                    : pass_.searchTile(
+                                          tiOp_, producerOps_, tilingInfo, iterDomainConstSizes_,
+                                          single_.offsets, single_.sizes
+                                      );
+    }
+
+    // Check the tile fitSingle searched.
+    void checkSingle() {
+        single_.fit = pass_.checkTilePositions(
+            tiOp_, producerOps_, *singleTilingInfo_, iterDomainConstSizes_, iterDomainOffsets_,
+            iterDomainSizes_, single_.fit, single_.offsets, single_.sizes
+        );
+    }
+
+    // Check the candidate with fewer tiles (`singleFirst`), and the other one too only if the
+    // check changed the first. Returns true when the checked dual-slice tile ends the choice
+    // (`keepsDual`), as it would without the deferral.
+    bool checkFewerTilesFirst(bool singleFirst, function_ref<bool()> keepsDual) {
+        Tile first = singleFirst ? single_ : dual_;
+        TileFit uncheckedFit = first.fit;
+        SmallVector<OpFoldResult> uncheckedSizes = first.sizes;
+        if (singleFirst)
+            checkSingle();
+        else
+            checkDual();
+        bool changed = first.fit != uncheckedFit || first.sizes != uncheckedSizes;
+        if (changed && singleFirst)
+            checkDual();
+        if (!(singleFirst && !changed) && keepsDual())
+            return true;
+        if (changed && !singleFirst)
+            checkSingle();
+        return false;
+    }
+
+  private:
+    TileAndFusePass &pass_;
+    TilingInterface tiOp_;
+    ArrayRef<Operation *> heavyConvs_;
+    const SetVector<Operation *> &producerOps_;
+    ArrayRef<int64_t> iterDomainConstSizes_;
+    ArrayRef<OpFoldResult> iterDomainOffsets_, iterDomainSizes_;
+    std::optional<UncheckedDualTile> unchecked_;
+    Tile dual_, single_;
+    const TilingInfo *singleTilingInfo_ = nullptr;
+};
+
 // The dual-slice probe (fitSliceTile) lets LinalgSlicing dual-slice big-weight
 // convs. Each slice keeps its own weight copy, which can force a smaller tile that
 // re-streams the weights. Probe again with such convs on one slice, and keep
@@ -3867,33 +4035,66 @@ static bool tilesOnlyHeavyConvChannels(
 // `tileFit`, `tileOffsets` and `tileSizes` are the dual-slice result. Returns the
 // chosen fit; when single-slice wins, the heavy convs keep kSingleSliceAttr and
 // `tileOffsets`/`tileSizes` hold the single-slice tile.
+//
+// When fitSliceTile left the full-position check of the dual-slice tile to it (`unchecked`), the
+// two candidates are first compared unchecked. The check keeps a tile or shrinks the domains it
+// tiles, so it can only add tiles: the candidate with fewer tiles is checked, and the other one
+// too only if the check changed it. The choice is then the one of two checked candidates. The
+// check keeps the set of tiled domains and the fit unless it shrinks nothing and searches again
+// (its last resort), so the result differs from checking both candidates only when that search
+// runs for an unchecked candidate: when it would find fewer tiles than the unchecked tile, or
+// for the dual-slice tile, no tile at all (see the fallback in tileAndFuse).
 TileFit TileAndFusePass::probeSingleSliceTile(
     TilingInterface tiOp, ArrayRef<Operation *> heavyConvs,
     const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     ArrayRef<int64_t> iterDomainConstSizes, ArrayRef<OpFoldResult> iterDomainOffsets,
     ArrayRef<OpFoldResult> iterDomainSizes, TileFit tileFit, SmallVector<OpFoldResult> &tileOffsets,
-    SmallVector<OpFoldResult> &tileSizes
+    SmallVector<OpFoldResult> &tileSizes, std::optional<UncheckedDualTile> unchecked
 ) {
-    if (clDisableSlicing || heavyConvs.empty() ||
-        (tileFit != TileFit::FitsShrunk && tileFit != TileFit::NoFit) ||
-        tilesOnlyHeavyConvChannels(tiOp, heavyConvs, producerOps, iterDomainConstSizes, tileSizes))
-        return tileFit;
+    TileFit singleFit = TileFit::NoFit;
+    SmallVector<OpFoldResult> singleOffsets, singleSizes;
+    SliceCandidates candidates(
+        *this, tiOp, heavyConvs, producerOps, iterDomainConstSizes, iterDomainOffsets,
+        iterDomainSizes, std::move(unchecked), {tileFit, tileOffsets, tileSizes},
+        {singleFit, singleOffsets, singleSizes}
+    );
+    auto keepsDualSlice = [&] {
+        return keepsDualSliceTile(
+            tiOp, heavyConvs, producerOps, iterDomainConstSizes, tileFit, tileSizes
+        );
+    };
+    if (keepsDualSlice()) {
+        if (candidates.dualChecked())
+            return tileFit;
+        candidates.checkDual();
+        if (keepsDualSlice())
+            return tileFit;
+    }
 
     MLIRContext *context = tiOp->getContext();
     for (Operation *conv : heavyConvs)
         conv->setAttr(kSingleSliceAttr, UnitAttr::get(context));
 
-    SmallVector<OpFoldResult> singleOffsets(iterDomainOffsets), singleSizes(iterDomainSizes);
     // Keep the candidate's existing spatial minimums and tiling heuristics,
     // while aligning heavy-convolution channels for its single-slice execution.
     TilingInfo singleTilingInfo =
         getAlignedTilingInfo(tiOp, tilingInfo, producerOps, heavyConvs, 1, iterDomainConstSizes);
-    TileFit singleFit = fitTileToMemory(
-        tiOp, producerOps, singleTilingInfo, iterDomainConstSizes, singleOffsets, singleSizes
-    );
-    int64_t dualCount = countTiles(tileFit, tileSizes, tilingInfo, iterDomainConstSizes);
-    int64_t singleCount =
-        countTiles(singleFit, singleSizes, singleTilingInfo, iterDomainConstSizes);
+    candidates.fitSingle(singleTilingInfo);
+    auto countBoth = [&] {
+        return std::pair{
+            countTiles(tileFit, tileSizes, tilingInfo, iterDomainConstSizes),
+            countTiles(singleFit, singleSizes, singleTilingInfo, iterDomainConstSizes)
+        };
+    };
+    auto [dualCount, singleCount] = countBoth();
+    if (!candidates.dualChecked()) {
+        if (candidates.checkFewerTilesFirst(singleCount < dualCount, keepsDualSlice)) {
+            for (Operation *conv : heavyConvs)
+                conv->removeAttr(kSingleSliceAttr);
+            return tileFit;
+        }
+        std::tie(dualCount, singleCount) = countBoth();
+    }
     LLVM_DEBUG(
         llvm::dbgs() << "  heavy-weight conv tiles: dual-slice=" << dualCount
                      << " single-slice=" << singleCount << "\n"
@@ -3917,7 +4118,7 @@ TileFit TileAndFusePass::finishTileFit(
     ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
     const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     SmallVector<Operation *> &heavyConvs, TileFit tileFit, SmallVector<OpFoldResult> &tileOffsets,
-    SmallVector<OpFoldResult> &tileSizes
+    SmallVector<OpFoldResult> &tileSizes, std::optional<UncheckedDualTile> unchecked
 ) {
     // The smaller budget pays only when the matmul streams its weight once. If the tile
     // also splits the rows (the domains the weight does not index), every row tile loads
@@ -3937,7 +4138,7 @@ TileFit TileAndFusePass::finishTileFit(
     // slice instead when that needs fewer tiles.
     return probeSingleSliceTile(
         tiOp, heavyConvs, producerOps, tilingInfo, iterDomainConstSizes, iterDomainOffsets,
-        iterDomainSizes, tileFit, tileOffsets, tileSizes
+        iterDomainSizes, tileFit, tileOffsets, tileSizes, std::move(unchecked)
     );
 }
 
@@ -3952,12 +4153,14 @@ TileFit TileAndFusePass::fitAndFinishTile(
 ) {
     tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
     tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
+    std::optional<UncheckedDualTile> unchecked;
     TileFit fit = fitSliceTile(
-        tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+        tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes,
+        &unchecked
     );
     return finishTileFit(
         tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, producerOps, tilingInfo,
-        heavyConvs, fit, tileOffsets, tileSizes
+        heavyConvs, fit, tileOffsets, tileSizes, std::move(unchecked)
     );
 }
 
@@ -4429,9 +4632,14 @@ void TileAndFusePass::tileAndFuse(
     // always included by extractOpsForMemoryCheck). With multiple slices enabled,
     // heavy convs are probed dual-sliced first; see fitSliceTile.
     SmallVector<Operation *> heavyConvs;
+    std::optional<UncheckedDualTile> uncheckedDual;
     TileFit tileFit = fitSliceTile(
-        tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+        tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes,
+        &uncheckedDual
     );
+    // fitSliceTile may leave the full-position check of the dual-slice tile to finishTileFit, so
+    // a NoFit or ProbeFail it gives shows only after finishTileFit.
+    bool checkDeferred = uncheckedDual.has_value();
 
     // MaxProducers fallback: if the consumer tile plus all candidate producers
     // can't fit in LRAM even at the smallest tile size, give up on fusing
@@ -4442,22 +4650,34 @@ void TileAndFusePass::tileAndFuse(
     // the smallest tile does not fit. Fusing fewer producers may find a tile
     // that really fits, and OnlyPatterns needs less memory either way. So this
     // retry either finds a real fit or leaves the recovery more room.
-    if ((tileFit == TileFit::ProbeFail || tileFit == TileFit::NoFit) &&
-        fuseMode == TileAndFuseProducersFuseMode::MaxProducers) {
+    auto needsFallback = [&] {
+        return (tileFit == TileFit::ProbeFail || tileFit == TileFit::NoFit) &&
+               fuseMode == TileAndFuseProducersFuseMode::MaxProducers;
+    };
+    if (needsFallback()) {
         fuseMode = TileAndFuseProducersFuseMode::OnlyPatterns;
         resetTilingInfoAndProducerOps(tiOp, *iterDomainConstSizes, producerOps, tilingInfo);
         // fitTileToMemory expects the full iteration domain as the starting tile.
         tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
         tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
         tileFit = fitSliceTile(
-            tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+            tiOp, producerOps, tilingInfo, *iterDomainConstSizes, heavyConvs, tileOffsets,
+            tileSizes, &uncheckedDual
         );
     }
 
     tileFit = finishTileFit(
         tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, producerOps, tilingInfo,
-        heavyConvs, tileFit, tileOffsets, tileSizes
+        heavyConvs, tileFit, tileOffsets, tileSizes, std::move(uncheckedDual)
     );
+    if (checkDeferred && needsFallback()) {
+        fuseMode = TileAndFuseProducersFuseMode::OnlyPatterns;
+        resetTilingInfoAndProducerOps(tiOp, *iterDomainConstSizes, producerOps, tilingInfo);
+        tileFit = fitAndFinishTile(
+            tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, producerOps,
+            tilingInfo, heavyConvs, tileOffsets, tileSizes
+        );
+    }
     llvm::scope_exit clearConvDecisions([&] { convDecisions_.rejected.clear(); });
     if (probeConvFusion() && fuseMode == TileAndFuseProducersFuseMode::MaxProducers &&
         tileFit == TileFit::FitsShrunk)
