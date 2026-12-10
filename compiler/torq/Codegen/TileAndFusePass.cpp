@@ -1265,6 +1265,14 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
         SmallVector<OpFoldResult> &tileOffsets, SmallVector<OpFoldResult> &tileSizes
     );
 
+    TileFit fitAndFinishTile(
+        TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+        ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+        const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+        SmallVector<Operation *> &heavyConvs, SmallVector<OpFoldResult> &tileOffsets,
+        SmallVector<OpFoldResult> &tileSizes
+    );
+
     void refitWithoutUnfusedProducers(
         IRRewriter &rewriter, TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
         ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
@@ -1308,6 +1316,24 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     TileFit fitTileToMemory(
         Operation *consumerOp, const SetVector<Operation *> &producerOps,
         const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainSizes,
+        MutableArrayRef<OpFoldResult> offsets, MutableArrayRef<OpFoldResult> sizes
+    );
+
+    TileFit searchTile(
+        Operation *consumerOp, const SetVector<Operation *> &producerOps,
+        const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainSizes,
+        MutableArrayRef<OpFoldResult> offsets, MutableArrayRef<OpFoldResult> sizes
+    );
+
+    TileFit checkTilePositions(
+        Operation *consumerOp, const SetVector<Operation *> &producerOps,
+        const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainSizes,
+        ArrayRef<OpFoldResult> startOffsets, ArrayRef<OpFoldResult> startSizes, TileFit fit,
+        MutableArrayRef<OpFoldResult> offsets, MutableArrayRef<OpFoldResult> sizes
+    );
+
+    FailureOr<bool> shrinkRejectedTile(
+        ModuleOp validation, const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainSizes,
         MutableArrayRef<OpFoldResult> offsets, MutableArrayRef<OpFoldResult> sizes
     );
 
@@ -2272,52 +2298,79 @@ static bool isElementwiseGroup(Operation *consumerOp, const SetVector<Operation 
     });
 }
 
-// Find a tile for `consumerOp` that the memory probe accepts, and write it to
-// `sizes`. Prefer a tile whose LRAM plan does not relocate buffers, if it needs
-// only a few more tiles than the largest tile the probe accepts.
+// Find a tile for `consumerOp` that the memory probe accepts (searchTile) and, with
+// clValidateTilePositions, check it at every tile position (checkTilePositions). `offsets` and
+// `sizes` hold the starting tile, then the tile found.
 TileFit TileAndFusePass::fitTileToMemory(
     Operation *consumerOp, const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
     ArrayRef<int64_t> iterDomainSizes, MutableArrayRef<OpFoldResult> offsets,
     MutableArrayRef<OpFoldResult> sizes
 ) {
-    probeCountsSpills_ = clProbeAvoidSpills && isElementwiseGroup(consumerOp, producerOps);
-    llvm::scope_exit resetCountSpills([&] { probeCountsSpills_ = false; });
-    SmallVector<OpFoldResult> originalOffsets(offsets.begin(), offsets.end());
-    SmallVector<OpFoldResult> originalSizes(sizes.begin(), sizes.end());
-    auto search = [&]() -> TileFit {
-        TileFit fit = fitTileToMemoryAnyPlan(
-            consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, sizes
-        );
-        // The returned tile is the last one the probe accepted.
-        // A small relocation costs less than the extra tile, see clProbeRelocationMinBytes.
-        if (!clProbeAvoidRelocation || fit != TileFit::FitsShrunk || lastFitRelocatedBytes_ == 0 ||
-            lastFitRelocatedBytes_ < clProbeRelocationMinBytes)
-            return fit;
+    SmallVector<OpFoldResult> startOffsets(offsets.begin(), offsets.end());
+    SmallVector<OpFoldResult> startSizes(sizes.begin(), sizes.end());
+    TileFit fit = searchTile(consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, sizes);
+    return checkTilePositions(
+        consumerOp, producerOps, tilingInfo, iterDomainSizes, startOffsets, startSizes, fit,
+        offsets, sizes
+    );
+}
 
-        int64_t count = countTiles(fit, sizes, tilingInfo, iterDomainSizes);
-        SmallVector<OpFoldResult> strictSizes(sizes.begin(), sizes.end());
-        FailureOr<std::optional<int64_t>> strictCount = findRelocationFreeTile(
-            consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, strictSizes,
-            maxRelocationFreeTiles(count, lastFitRelocatedBytes_, probeCountsSpills_)
-        );
-        // The relocating tile is valid, so a broken strict probe keeps it.
-        if (failed(strictCount)) {
-            LLVM_DEBUG(llvm::dbgs() << "relocation-free probe failed, keeping the tile\n");
-            return fit;
-        }
-        LLVM_DEBUG({
-            llvm::dbgs() << "relocating tile: " << count << " tiles, relocation-free: "
-                         << (*strictCount ? std::to_string(**strictCount) : "none") << "\n";
-        });
-        if (*strictCount)
-            llvm::copy(strictSizes, sizes.begin());
+// Find a tile for `consumerOp` that the memory probe accepts, and write it to
+// `sizes`. Prefer a tile whose LRAM plan does not relocate buffers, if it needs
+// only a few more tiles than the largest tile the probe accepts.
+TileFit TileAndFusePass::searchTile(
+    Operation *consumerOp, const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+    ArrayRef<int64_t> iterDomainSizes, MutableArrayRef<OpFoldResult> offsets,
+    MutableArrayRef<OpFoldResult> sizes
+) {
+    llvm::SaveAndRestore countSpills(
+        probeCountsSpills_, clProbeAvoidSpills && isElementwiseGroup(consumerOp, producerOps)
+    );
+    TileFit fit = fitTileToMemoryAnyPlan(
+        consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, sizes
+    );
+    // The returned tile is the last one the probe accepted.
+    // A small relocation costs less than the extra tile, see clProbeRelocationMinBytes.
+    if (!clProbeAvoidRelocation || fit != TileFit::FitsShrunk || lastFitRelocatedBytes_ == 0 ||
+        lastFitRelocatedBytes_ < clProbeRelocationMinBytes)
         return fit;
-    };
 
-    TileFit fit = search();
+    int64_t count = countTiles(fit, sizes, tilingInfo, iterDomainSizes);
+    SmallVector<OpFoldResult> strictSizes(sizes.begin(), sizes.end());
+    FailureOr<std::optional<int64_t>> strictCount = findRelocationFreeTile(
+        consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, strictSizes,
+        maxRelocationFreeTiles(count, lastFitRelocatedBytes_, probeCountsSpills_)
+    );
+    // The relocating tile is valid, so a broken strict probe keeps it.
+    if (failed(strictCount)) {
+        LLVM_DEBUG(llvm::dbgs() << "relocation-free probe failed, keeping the tile\n");
+        return fit;
+    }
+    LLVM_DEBUG({
+        llvm::dbgs() << "relocating tile: " << count << " tiles, relocation-free: "
+                     << (*strictCount ? std::to_string(**strictCount) : "none") << "\n";
+    });
+    if (*strictCount)
+        llvm::copy(strictSizes, sizes.begin());
+    return fit;
+}
+
+// With clValidateTilePositions, check the tile that searchTile found from `startOffsets` and
+// `startSizes` (`fit`, `offsets` and `sizes`) at every tile position, where the search probes
+// sampled ones. A tile that fails is shrunk, or else searched for again from the starting tile
+// with the full-position probe. Returns the fit; `offsets` and `sizes` hold its tile.
+TileFit TileAndFusePass::checkTilePositions(
+    Operation *consumerOp, const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+    ArrayRef<int64_t> iterDomainSizes, ArrayRef<OpFoldResult> startOffsets,
+    ArrayRef<OpFoldResult> startSizes, TileFit fit, MutableArrayRef<OpFoldResult> offsets,
+    MutableArrayRef<OpFoldResult> sizes
+) {
     if (!clValidateTilePositions || fit != TileFit::FitsShrunk)
         return fit;
 
+    llvm::SaveAndRestore countSpills(
+        probeCountsSpills_, clProbeAvoidSpills && isElementwiseGroup(consumerOp, producerOps)
+    );
     OwningOpRef<ModuleOp> validation = extractOpsForMemoryCheck(
         "validate_tile_positions", cast<TilingInterface>(consumerOp), tilingInfo, producerOps
     );
@@ -2341,38 +2394,9 @@ TileFit TileAndFusePass::fitTileToMemory(
     if (*allPositionsFit)
         return fit;
 
-    // Shrink the rejected tile first: a smaller tile in the domains the search shrank is the
-    // likely fit, and each full-position probe peels the tile loops, so restarting the search
-    // from the full domain costs many of them. Binary-search each shrunk domain, in tiling
-    // order, between its rejected size and its minimum, stopping at the first one whose
-    // minimum fits; a domain whose minimum does not fit stays at its minimum.
     LLVM_DEBUG(llvm::dbgs() << "sampled tile fails full-position validation; shrinking it\n");
-    auto shrinkRejectedTile = [&]() -> FailureOr<bool> {
-        IRRewriter rewriter(validation->getContext());
-        for (int64_t domain : tilingInfo.tilingOrder) {
-            int64_t domainSize = iterDomainSizes[domain];
-            int64_t rejected = *getConstantIntValue(sizes[domain]);
-            int64_t minSize = tilingInfo.minSize[domain];
-            if (rejected == domainSize || rejected <= minSize)
-                continue;
-            sizes[domain] = rewriter.getIndexAttr(minSize);
-            FailureOr<bool> minFits =
-                checkTileFitsInMemory(*validation, tilingInfo, offsets, sizes);
-            if (failed(minFits))
-                return failure();
-            if (!*minFits)
-                continue;
-            if (failed(searchTileSizeForDim(
-                    rewriter, *validation, tilingInfo, offsets, sizes, domain, domainSize,
-                    /*minFactor=*/div_ceil(domainSize, rejected),
-                    /*maxFactor=*/div_ceil(domainSize, minSize)
-                )))
-                return failure();
-            return true;
-        }
-        return false;
-    };
-    FailureOr<bool> shrunk = shrinkRejectedTile();
+    FailureOr<bool> shrunk =
+        shrinkRejectedTile(*validation, tilingInfo, iterDomainSizes, offsets, sizes);
     if (succeeded(shrunk) && *shrunk)
         return TileFit::FitsShrunk;
 
@@ -2380,9 +2404,43 @@ TileFit TileAndFusePass::fitTileToMemory(
     // predicate. Do not repeatedly shrink the winning dimension or reselect the
     // same sampled false fit. All candidates of this retry see the full shapes.
     LLVM_DEBUG(llvm::dbgs() << "shrinking the rejected tile found no fit; retrying search\n");
-    llvm::copy(originalOffsets, offsets.begin());
-    llvm::copy(originalSizes, sizes.begin());
-    return search();
+    llvm::copy(startOffsets, offsets.begin());
+    llvm::copy(startSizes, sizes.begin());
+    return searchTile(consumerOp, producerOps, tilingInfo, iterDomainSizes, offsets, sizes);
+}
+
+// Shrink the tile in `sizes` that the full-position probe of `validation` rejected: a smaller
+// tile in the domains the search shrank is the likely fit, and each full-position probe peels
+// the tile loops, so restarting the search from the full domain costs many of them.
+// Binary-search each shrunk domain, in tiling order, between its rejected size and its minimum,
+// stopping at the first one whose minimum fits; a domain whose minimum does not fit stays at its
+// minimum. True when a domain was searched, false when no minimum fits.
+FailureOr<bool> TileAndFusePass::shrinkRejectedTile(
+    ModuleOp validation, const TilingInfo &tilingInfo, ArrayRef<int64_t> iterDomainSizes,
+    MutableArrayRef<OpFoldResult> offsets, MutableArrayRef<OpFoldResult> sizes
+) {
+    IRRewriter rewriter(validation->getContext());
+    for (int64_t domain : tilingInfo.tilingOrder) {
+        int64_t domainSize = iterDomainSizes[domain];
+        int64_t rejected = *getConstantIntValue(sizes[domain]);
+        int64_t minSize = tilingInfo.minSize[domain];
+        if (rejected == domainSize || rejected <= minSize)
+            continue;
+        sizes[domain] = rewriter.getIndexAttr(minSize);
+        FailureOr<bool> minFits = checkTileFitsInMemory(validation, tilingInfo, offsets, sizes);
+        if (failed(minFits))
+            return failure();
+        if (!*minFits)
+            continue;
+        if (failed(searchTileSizeForDim(
+                rewriter, validation, tilingInfo, offsets, sizes, domain, domainSize,
+                /*minFactor=*/div_ceil(domainSize, rejected),
+                /*maxFactor=*/div_ceil(domainSize, minSize)
+            )))
+            return failure();
+        return true;
+    }
+    return false;
 }
 
 // Find a tile for `consumerOp` that the memory probe accepts, and write it to
@@ -3883,6 +3941,26 @@ TileFit TileAndFusePass::finishTileFit(
     );
 }
 
+// Fit the tile of `tiOp` from its whole iteration domain: fitSliceTile, then finishTileFit.
+// Returns the fit; `tileOffsets` and `tileSizes` hold its tile.
+TileFit TileAndFusePass::fitAndFinishTile(
+    TilingInterface tiOp, ArrayRef<OpFoldResult> iterDomainOffsets,
+    ArrayRef<OpFoldResult> iterDomainSizes, ArrayRef<int64_t> iterDomainConstSizes,
+    const SetVector<Operation *> &producerOps, const TilingInfo &tilingInfo,
+    SmallVector<Operation *> &heavyConvs, SmallVector<OpFoldResult> &tileOffsets,
+    SmallVector<OpFoldResult> &tileSizes
+) {
+    tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
+    tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
+    TileFit fit = fitSliceTile(
+        tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
+    );
+    return finishTileFit(
+        tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, producerOps, tilingInfo,
+        heavyConvs, fit, tileOffsets, tileSizes
+    );
+}
+
 // True if `tileSizes`, fitted again with fewer producers, is better than `previousSizes`, which
 // still fits with them:
 // - its loop reads no more bytes: the search shrinks dimensions in an order that depends on the
@@ -3960,14 +4038,9 @@ void TileAndFusePass::refitWithoutUnfusedProducers(
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
-    tileOffsets.assign(iterDomainOffsets.begin(), iterDomainOffsets.end());
-    tileSizes.assign(iterDomainSizes.begin(), iterDomainSizes.end());
-    TileFit refit = fitSliceTile(
-        tiOp, producerOps, tilingInfo, iterDomainConstSizes, heavyConvs, tileOffsets, tileSizes
-    );
-    refit = finishTileFit(
+    TileFit refit = fitAndFinishTile(
         tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, producerOps, tilingInfo,
-        heavyConvs, refit, tileOffsets, tileSizes
+        heavyConvs, tileOffsets, tileSizes
     );
     if (isRefitBetter(
             rewriter, tiOp, iterDomainSizes, iterDomainConstSizes, toTileOps, producerOps,
@@ -4060,13 +4133,11 @@ std::optional<NestCost> TileAndFusePass::measureWithout(
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
-    SmallVector<OpFoldResult> offsets(iterDomainOffsets), sizes(iterDomainSizes);
+    SmallVector<OpFoldResult> offsets, sizes;
     SmallVector<Operation *> heavyConvs;
-    TileFit fit =
-        fitSliceTile(tiOp, kept, tilingInfo, iterDomainConstSizes, heavyConvs, offsets, sizes);
-    fit = finishTileFit(
+    TileFit fit = fitAndFinishTile(
         tiOp, iterDomainOffsets, iterDomainSizes, iterDomainConstSizes, kept, tilingInfo,
-        heavyConvs, fit, offsets, sizes
+        heavyConvs, offsets, sizes
     );
     if (fit != TileFit::FitsShrunk || llvm::equal(sizes, iterDomainSizes))
         return std::nullopt;
@@ -4107,12 +4178,11 @@ std::optional<NestCost> TileAndFusePass::measureAlone(
     applySliceAlignedTiles(tilingInfo, tiOp, *constSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
-    SmallVector<OpFoldResult> offsets(domainOffsets), sizes(domainSizes);
+    SmallVector<OpFoldResult> offsets, sizes;
     SmallVector<Operation *> heavyConvs;
-    TileFit fit = fitSliceTile(tiOp, groupOps, tilingInfo, *constSizes, heavyConvs, offsets, sizes);
-    fit = finishTileFit(
-        tiOp, domainOffsets, domainSizes, *constSizes, groupOps, tilingInfo, heavyConvs, fit,
-        offsets, sizes
+    TileFit fit = fitAndFinishTile(
+        tiOp, domainOffsets, domainSizes, *constSizes, groupOps, tilingInfo, heavyConvs, offsets,
+        sizes
     );
     if (fit == TileFit::FitsUnchanged || llvm::equal(sizes, domainSizes)) {
         // Untiled, the group reads each of its inputs once.
