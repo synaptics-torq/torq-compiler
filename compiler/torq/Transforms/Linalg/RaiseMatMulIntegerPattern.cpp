@@ -531,15 +531,23 @@ class RaiseMatMulInteger : public OpRewritePattern<linalg::GenericOp> {
                     lhsOperand = collapse.getSrc();
             }
         }
-        if (failed(
-                matchZpSubtractedOperand(lhsOperand, /*isUnsigned=*/true, A, aZpNarrow, aZp, false)
-            ))
+        if ((A = peelExtGeneric(lhsOperand, /*isUnsigned=*/true))) {
+            // The zero-point subtraction may already have folded away when a_zp is zero.
+            auto zeroTy = RankedTensorType::get({1}, rewriter.getI8Type());
+            aZpNarrow = arith::ConstantOp::create(
+                rewriter, op.getLoc(), zeroTy, rewriter.getZeroAttr(zeroTy)
+            );
+        }
+        else if (failed(matchZpSubtractedOperand(
+                     lhsOperand, /*isUnsigned=*/true, A, aZpNarrow, aZp, false
+                 ))) {
             return rewriter.notifyMatchFailure(op, "lhs is not a zp-subtracted u8 activation");
+        }
         // ONNX lets B be int8 or uint8, and the front end widens it with the matching
         // extension, so which one it is is readable off the chain.
         bool wUnsigned = false;
-        // True when the depthwise weight chain is a bare widening: the front end's
-        // zero-point subtract was folded away, so w_zp is zero.
+        // A bare widening means the front end's zero-point subtraction was folded away,
+        // so w_zp is zero.
         bool wBareExtension = false;
         if (depthwise) {
             if ((W = peelExtGeneric(weightOperand, /*isUnsigned=*/false)))
@@ -561,6 +569,12 @@ class RaiseMatMulInteger : public OpRewritePattern<linalg::GenericOp> {
                         op, "rhs is not a (zp-subtracted) i8 per-channel weight"
                     );
             }
+        }
+        else if ((W = peelExtGeneric(weightOperand, /*isUnsigned=*/false)))
+            wBareExtension = true;
+        else if ((W = peelExtGeneric(weightOperand, /*isUnsigned=*/true))) {
+            wBareExtension = true;
+            wUnsigned = true;
         }
         else if ((W = peelFoldedWideConstant(weightOperand, wUnsigned)))
             wBareExtension = true;

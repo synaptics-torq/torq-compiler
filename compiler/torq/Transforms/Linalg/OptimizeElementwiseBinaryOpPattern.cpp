@@ -50,6 +50,68 @@ class GenericConstantToFillPattern : public OpRewritePattern<linalg::GenericOp> 
 
 // elementwise binary ops with 2 inputs
 
+// x + 0 and x - 0 are x. On floats this deliberately ignores the sign of zero: IEEE gives
+// -0.0 + 0.0 = +0.0, the fold keeps -0.0.
+class FoldAddZeroSplatPattern : public OpRewritePattern<linalg::GenericOp> {
+  public:
+    using OpRewritePattern::OpRewritePattern;
+
+    LogicalResult
+    matchAndRewrite(linalg::GenericOp srcOp, PatternRewriter &rewriter) const override {
+        if (srcOp.getNumDpsInputs() != 2 || srcOp.getNumDpsInits() != 1 ||
+            srcOp.getNumLoops() != srcOp.getNumParallelLoops()) {
+            return failure();
+        }
+        Block *body = srcOp.getBody();
+        if (body->getOperations().size() != 2) {
+            return failure();
+        }
+        Operation *op = &body->front();
+        if (!isa<arith::AddIOp, arith::SubIOp, arith::AddFOp, arith::SubFOp>(op) ||
+            body->getTerminator()->getOperand(0) != op->getResult(0)) {
+            return failure();
+        }
+        for (unsigned zeroIdx = 0; zeroIdx < 2; ++zeroIdx) {
+            // only the subtrahend may be the zero
+            if (isa<arith::SubIOp, arith::SubFOp>(op) && zeroIdx == 0) {
+                continue;
+            }
+            if (op->getOperand(zeroIdx) != body->getArgument(zeroIdx) ||
+                op->getOperand(1 - zeroIdx) != body->getArgument(1 - zeroIdx)) {
+                continue;
+            }
+            auto zeroAttr = returnDenseElementAttr(srcOp.getDpsInputs()[zeroIdx]);
+            if (!zeroAttr || !zeroAttr.isSplat()) {
+                continue;
+            }
+            bool isZero = zeroAttr.getElementType().isInteger()
+                              ? zeroAttr.getSplatValue<APInt>().isZero()
+                              : zeroAttr.getSplatValue<APFloat>().isZero();
+            if (!isZero) {
+                continue;
+            }
+            OpOperand *other = srcOp.getDpsInputOperand(1 - zeroIdx);
+            Value result = srcOp->getResult(0);
+            if (other->get().getType() != result.getType() ||
+                srcOp.getMatchingIndexingMap(other) !=
+                    srcOp.getMatchingIndexingMap(srcOp.getDpsInitOperand(0))) {
+                continue;
+            }
+            // Keep zero bias adds attached to contractions so conv/matmul fusion can extract them.
+            Operation *producer = other->get().getDefiningOp();
+            auto producerLinalg = dyn_cast_if_present<linalg::LinalgOp>(producer);
+            if (producer &&
+                (isa<linalg::ConvolutionOpInterface>(producer) ||
+                 (producerLinalg && linalg::isaContractionOpInterface(producerLinalg)))) {
+                continue;
+            }
+            rewriter.replaceOp(srcOp, other->get());
+            return success();
+        }
+        return failure();
+    }
+};
+
 class RewriteIfScalarConstantPattern : public OpRewritePattern<linalg::GenericOp> {
   public:
     using OpRewritePattern::OpRewritePattern;
@@ -366,6 +428,7 @@ class BroadcastElementwiseBinaryOpPattern : public OpRewritePattern<linalg::Gene
 void populateOptimizeElementwiseBinaryOpPatterns(
     MLIRContext *context, RewritePatternSet &patterns
 ) {
+    patterns.add<FoldAddZeroSplatPattern>(context);
     patterns.add<RewriteIfScalarConstantPattern>(context);
     patterns.add<GenericConstantToFillPattern>(context);
 }

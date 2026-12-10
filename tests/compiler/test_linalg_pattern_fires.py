@@ -756,6 +756,44 @@ func.func @main(%lhs: {input_type}, %rhs: {rhs_type}) -> {output_type} {{
 
 
 @pytest.mark.ci
+# x + 0 and x - 0 are x, on floats too (the sign of zero is ignored).
+@pytest.mark.parametrize("body, dtype, zero, zero_first, folded", [
+    ("arith.addi", "i32", "0", False, True),
+    ("arith.addi", "i32", "0", True, True),
+    ("arith.subi", "i32", "0", False, True),
+    ("arith.subi", "i32", "0", True, False),
+    ("arith.addi", "i32", "1", False, False),
+    ("arith.addf", "bf16", "0.000000e+00", False, True),
+    ("arith.addf", "bf16", "-0.000000e+00", True, True),
+    ("arith.subf", "bf16", "0.000000e+00", False, True),
+    ("arith.subf", "bf16", "0.000000e+00", True, False),
+    ("arith.addf", "bf16", "1.000000e+00", False, False),
+])
+def test_add_of_zero_splat_is_dropped(torq_compiler, tmp_path, body, dtype, zero, zero_first, folded):
+    output_type = f"tensor<1x32x8x16x{dtype}>"
+    zero_type = f"tensor<1x32x1x1x{dtype}>"
+    lhs, rhs = ("%zero", "%x") if zero_first else ("%x", "%zero")
+    lhs_map, rhs_map = ("(d0, d1, 0, 0)", "(d0, d1, d2, d3)") if zero_first else ("(d0, d1, d2, d3)", "(d0, d1, 0, 0)")
+    lhs_type, rhs_type = (zero_type, output_type) if zero_first else (output_type, zero_type)
+    module = f"""
+func.func @main(%x: {output_type}) -> {output_type} {{
+  %zero = arith.constant dense<{zero}> : {zero_type}
+  %empty = tensor.empty() : {output_type}
+  %result = linalg.generic {{indexing_maps = [
+      affine_map<(d0, d1, d2, d3) -> {lhs_map}>,
+      affine_map<(d0, d1, d2, d3) -> {rhs_map}>,
+      affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}}
+      ins({lhs}, {rhs} : {lhs_type}, {rhs_type}) outs(%empty : {output_type}) {{
+  ^bb0(%a: {dtype}, %b: {dtype}, %init: {dtype}):
+    %v = {body} %a, %b : {dtype}
+    linalg.yield %v : {dtype}
+  }} -> {output_type}
+  return %result : {output_type}
+}}
+"""
+    result = run_optimize_pass_standalone(torq_compiler, tmp_path, module, "torq-optimize-linalg-for-torq")
+    assert ("linalg.generic" not in result) is folded, result
 @pytest.mark.parametrize("op,weights,out_channels", [
     ("conv_2d_nchw_fchw", "4x2x3x3", 4),
     ("depthwise_conv_2d_nchw_chw", "2x3x3", 2),
