@@ -8,6 +8,7 @@
 #include "TilingUtils.h"
 
 #include "torq/Codegen/BufferizationUtils.h"
+#include "torq/Codegen/PrefetchPassUtils.h"
 #include "torq/Conversions/LinalgToTorqHL/Passes.h"
 #include "torq/Conversions/TorqHLToTorqHW/Passes.h"
 #include "torq/Conversions/TosaToTorqHL/Passes.h"
@@ -161,6 +162,12 @@ PrefetchAlgorithm prefetchAlgorithm() {
 
 bool prefetchInputsEnabled() { return prefetchAlgorithm() == PrefetchAlgorithm::StreamSchedule; }
 
+// The part of addPassesPostTileAndFuseUpToAssignLramAddresses before the NSS passes.
+void addPassesPostTileAndFuseUpToNss(
+    OpPassManager &pipeline, bool optimizeForTileAndFuse, SliceBufferSharing sliceBufferSharing,
+    int budgetPercent
+);
+
 namespace {
 
 // The usable LRAM size for a pipeline built with `budgetPercent` of LRAM. Only a tile-fit
@@ -285,12 +292,12 @@ void addCpuPasses(OpPassManager &pm, int budgetPercent = 100) {
     funcPm.addPass(createCanonicalizerPass());
 }
 
-void addNssUpToAssignLramAddresses(
-    OpPassManager &pm, bool optimizeForTileAndFuse = false, bool isRealPipeline = false,
-    int budgetPercent = 100
+// The NSS passes up to LRAM address assignment. They all run on each function alone, so
+// runAfterTileAndFuse can run them again on one function.
+void addNssFuncPassesUpToAssignLramAddresses(
+    OpPassManager &funcPm, bool optimizeForTileAndFuse, bool isRealPipeline, int budgetPercent,
+    SliceBufferSharing sliceBufferSharing
 ) {
-    auto &funcPm = pm.nest<func::FuncOp>();
-
     if (!clFromPreBufferizedIR) {
 
         // TODO: Do we really need torq_hl::ConstOp? It is used only to get XRAM address, can't
@@ -335,9 +342,20 @@ void addNssUpToAssignLramAddresses(
     // saving replicates onto every slice. Must run pre-unroll: the slices share LRAM,
     // but this pass would merge loads made inside different slice bodies, which is
     // known to miscompile. Loads that FoldConvert moved in front of the forall are
-    // already shared by all the slices.
-    funcPm.addPass(createEliminateRedundantLramLoadsPass());
+    // already shared by all the slices. With InputsAndOutputsAcrossLoops, a second run after the
+    // unroll keeps the loads of a slice for the same slice of the next scf.forall, e.g. the
+    // weight columns of a matmul sliced along N for each of its row tiles.
+    const bool acrossSliceLoops =
+        sliceBufferSharing == SliceBufferSharing::InputsAndOutputsAcrossLoops;
+    funcPm.addPass(createEliminateRedundantLramLoadsPass(
+        acrossSliceLoops ? RedundantLramLoadsMode::BlockAndTagSliceLoops
+                         : RedundantLramLoadsMode::Block
+    ));
     funcPm.addPass(createUnrollForallLoopsPass());
+    if (acrossSliceLoops)
+        funcPm.addPass(
+            createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode::AcrossSliceLoops)
+        );
     funcPm.addPass(createScheduleSliceProgramsPass());
 
     // Canonicalize to fold constants and types after the loop unrolling in the
@@ -371,6 +389,16 @@ void addNssUpToAssignLramAddresses(
     }
 
     addNssLramAllocationPasses(funcPm, isRealPipeline, lramPoolSize);
+}
+
+void addNssUpToAssignLramAddresses(
+    OpPassManager &pm, bool optimizeForTileAndFuse = false, bool isRealPipeline = false,
+    int budgetPercent = 100, SliceBufferSharing sliceBufferSharing = SliceBufferSharing::None
+) {
+    addNssFuncPassesUpToAssignLramAddresses(
+        pm.nest<func::FuncOp>(), optimizeForTileAndFuse, isRealPipeline, budgetPercent,
+        sliceBufferSharing
+    );
 }
 
 void addNssPostAssignLramAddressesPasses(OpPassManager &pm) {
@@ -523,15 +551,6 @@ void addPassesUpToTileAndFuse(OpPassManager &pm) {
     funcPm.addPass(createTileAndFusePass(TorqHw::get().getSliceCount()));
 }
 
-void addPassesAfterTileAndFuse(OpPassManager &pm, SliceBufferSharing sliceBufferSharing) {
-    // NB: do not add passes after Tile and Fuse here, place them in
-    // addPassesPostTileAndFuseUpToAssignLramAddresses, so T&F can use them too.
-    addPassesPostTileAndFuseUpToAssignLramAddresses(
-        pm, false, /*isRealPipeline=*/true, sliceBufferSharing
-    );
-    addNssPostAssignLramAddressesPasses(pm);
-}
-
 LogicalResult saveDebugInfo(FunctionOpInterface op, const std::string &outputPath) {
 
     auto funcName = op.getName();
@@ -589,56 +608,147 @@ struct TORQLowerExecutableTargetPass
 
     using RunPipelineFn = function_ref<LogicalResult(function_ref<void(OpPassManager &)>)>;
 
+    // The outcome of a pipeline run, with its diagnostics held back.
+    struct Attempt {
+        LogicalResult result = failure();
+        bool outOfMemory = false;
+        SmallVector<Diagnostic> diagnostics;
+    };
+
+    // Run `run`, holding back its diagnostics: they are dropped if we try again.
+    Attempt holdingDiagnostics(function_ref<LogicalResult()> run) {
+        Attempt attempt;
+        MLIRContext *context = getOperation().getContext();
+        // The handler is on the shared context, so leave other threads' diagnostics alone.
+        const uint64_t ownerThreadId = llvm::get_threadid();
+        ScopedDiagnosticHandler holdBack(context, [&](Diagnostic &diag) {
+            if (llvm::get_threadid() != ownerThreadId)
+                return failure();
+            attempt.outOfMemory |= diag.str() == OUT_OF_MEMORY_MESSAGE;
+            attempt.diagnostics.push_back(std::move(diag));
+            return success();
+        });
+        attempt.result = run();
+        return attempt;
+    }
+
+    void emitDiagnostics(Attempt &attempt) {
+        for (Diagnostic &diag : attempt.diagnostics)
+            getOperation().getContext()->getDiagEngine().emit(std::move(diag));
+        attempt.diagnostics.clear();
+    }
+
+    // The passes before the NSS passes, then the NSS passes, up to LRAM address assignment.
+    // When loads kept across slice loops are to be compared with the stream model,
+    // `beforeNss` receives the module between the two. The model needs the slice cycles that
+    // only the PrefetchInputs (stream-schedule) pipeline annotates: with another prefetch
+    // algorithm, kept loads stay without a comparison.
+    LogicalResult runPostTileAndFuseThenNss(
+        RunPipelineFn runPipeline, SliceBufferSharing sharing, OwningOpRef<ModuleOp> &beforeNss
+    ) {
+        if (failed(runPipeline([sharing](OpPassManager &pm) {
+                addPassesPostTileAndFuseUpToNss(pm, false, sharing, 100);
+            })))
+            return failure();
+        if (sharing == SliceBufferSharing::InputsAndOutputsAcrossLoops && prefetchInputsEnabled())
+            beforeNss = getOperation().clone();
+        return runPipeline([sharing](OpPassManager &pm) {
+            addNssUpToAssignLramAddresses(pm, false, /*isRealPipeline=*/true, 100, sharing);
+        });
+    }
+
+    // Run the real pipeline after TileAndFuse up to LRAM address assignment (see
+    // runPostTileAndFuseThenNss), holding back its diagnostics.
+    Attempt runUpToAssignLramAddresses(
+        RunPipelineFn runPipeline, SliceBufferSharing sharing, OwningOpRef<ModuleOp> &beforeNss
+    ) {
+        return holdingDiagnostics([&] {
+            return runPostTileAndFuseThenNss(runPipeline, sharing, beforeNss);
+        });
+    }
+
+    // The functions where EliminateRedundantLramLoads kept loads across slice loops. Clears
+    // the mark.
+    SmallVector<func::FuncOp> takeSliceLoopLoadsReused() {
+        SmallVector<func::FuncOp> funcOps;
+        for (auto funcOp : getOperation().getOps<func::FuncOp>())
+            if (funcOp->removeAttr(kSliceLoopLoadsReusedAttr))
+                funcOps.push_back(funcOp);
+        return funcOps;
+    }
+
+    // Run the NSS passes without loads kept across slice loops on the copy of `funcOp` in
+    // `beforeNss`, and replace `funcOp` with it when the NSS stream model (the one
+    // PrefetchInputs schedules with) predicts it faster. A kept buffer takes the LRAM
+    // PrefetchInputs would load the next tile into, so the copy can be faster despite moving
+    // more bytes. The NSS passes only change the function they run on.
+    void keepFasterOfSliceLoopReuse(func::FuncOp funcOp, ModuleOp beforeNss) {
+        auto copy = beforeNss.lookupSymbol<func::FuncOp>(funcOp.getSymName());
+        if (!copy)
+            return;
+        PassManager pm(getOperation().getContext(), func::FuncOp::getOperationName());
+        addNssFuncPassesUpToAssignLramAddresses(
+            pm, false, /*isRealPipeline=*/true, 100, SliceBufferSharing::InputsAndOutputs
+        );
+        if (failed(mlir::applyPassManagerCLOptions(pm)))
+            return;
+        Attempt without = holdingDiagnostics([&] { return pm.run(copy); });
+        if (failed(without.result))
+            return;
+        const int64_t reuseCycles = simulateStream(funcOp);
+        const int64_t cycles = simulateStream(copy);
+        LLVM_DEBUG(
+            llvm::dbgs() << funcOp.getSymName() << ": predicted cycles with loads kept across "
+                         << "slice loops " << reuseCycles << ", without " << cycles << "\n"
+        );
+        if (cycles >= reuseCycles)
+            return;
+        copy->removeAttr(kSliceLoopLoadsReusedAttr);
+        OpBuilder(funcOp).clone(*copy.getOperation());
+        funcOp.erase();
+        emitDiagnostics(without);
+    }
+
     // Run the pipeline after TileAndFuse with the slices of each scf.forall sharing their
     // buffers (see FoldConvert). Sharing keeps a buffer resident across all the slices, and
     // TileAndFuse picked its tiles without it, so on rare occasions LRAM planning then fails.
     // Only the real planner can tell, so in that case run again from the same IR with less
-    // sharing. The shared outputs are what add residency, so drop them first and keep the
-    // shared inputs, which save LRAM.
+    // sharing. Loads kept across slice loops and shared outputs are what add residency, so
+    // drop them first, in that order, and keep the shared inputs, which save LRAM. Loads kept
+    // across slice loops can also cost prefetch overlap, so with stream-schedule prefetching,
+    // each function that kept some is also lowered without them, and the faster version is
+    // kept.
     LogicalResult runAfterTileAndFuse(RunPipelineFn runPipeline) {
         ModuleOp moduleOp = getOperation();
         OwningOpRef<ModuleOp> original = moduleOp.clone();
 
-        auto runWith = [&](SliceBufferSharing sharing) {
-            return runPipeline([sharing](OpPassManager &pm) {
-                addPassesAfterTileAndFuse(pm, sharing);
-            });
-        };
-
         for (SliceBufferSharing sharing :
-             {SliceBufferSharing::InputsAndOutputs, SliceBufferSharing::Inputs}) {
-            SmallVector<Diagnostic> diagnostics;
-            bool outOfMemory = false;
-            LogicalResult result = failure();
-            {
-                // Hold back this attempt's diagnostics: they are dropped if we try again. The
-                // handler is on the shared context, so leave other threads' diagnostics alone.
-                const uint64_t ownerThreadId = llvm::get_threadid();
-                ScopedDiagnosticHandler holdBack(moduleOp.getContext(), [&](Diagnostic &diag) {
-                    if (llvm::get_threadid() != ownerThreadId)
-                        return failure();
-                    outOfMemory |= diag.str() == OUT_OF_MEMORY_MESSAGE;
-                    diagnostics.push_back(std::move(diag));
-                    return success();
-                });
-                result = runWith(sharing);
+             {SliceBufferSharing::InputsAndOutputsAcrossLoops, SliceBufferSharing::InputsAndOutputs,
+              SliceBufferSharing::Inputs, SliceBufferSharing::None}) {
+            OwningOpRef<ModuleOp> beforeNss;
+            Attempt attempt = runUpToAssignLramAddresses(runPipeline, sharing, beforeNss);
+            if (failed(attempt.result) && attempt.outOfMemory &&
+                sharing != SliceBufferSharing::None) {
+                LLVM_DEBUG(
+                    llvm::dbgs() << "LRAM planning failed with slice buffer sharing "
+                                 << static_cast<int>(sharing) << ", retrying with less\n"
+                );
+                OwningOpRef<ModuleOp> copy = original->clone();
+                moduleOp.getBodyRegion().takeBody(copy->getBodyRegion());
+                continue;
             }
 
-            if (succeeded(result) || !outOfMemory) {
-                for (Diagnostic &diag : diagnostics)
-                    moduleOp.getContext()->getDiagEngine().emit(std::move(diag));
-                return result;
-            }
+            emitDiagnostics(attempt);
+            if (failed(attempt.result))
+                return failure();
 
-            LLVM_DEBUG(
-                llvm::dbgs() << "LRAM planning failed with slice buffer sharing "
-                             << static_cast<int>(sharing) << ", retrying with less\n"
-            );
-            OwningOpRef<ModuleOp> copy = original->clone();
-            moduleOp.getBodyRegion().takeBody(copy->getBodyRegion());
+            for (func::FuncOp funcOp : takeSliceLoopLoadsReused())
+                if (beforeNss)
+                    keepFasterOfSliceLoopReuse(funcOp, *beforeNss);
+
+            return runPipeline(addNssPostAssignLramAddressesPasses);
         }
-
-        return runWith(SliceBufferSharing::None);
+        llvm_unreachable("the last attempt shares no buffers and always returns");
     }
 
     // At 3.12 the export workgroup-count region keeps a workgroup_count_from_slice
@@ -752,13 +862,10 @@ struct TORQLowerExecutableTargetPass
 
 } // namespace
 
-void addPassesPostTileAndFuseUpToAssignLramAddresses(
-    OpPassManager &pipeline, bool optimizeForTileAndFuse, bool isRealPipeline,
-    SliceBufferSharing sliceBufferSharing, int budgetPercent
+void addPassesPostTileAndFuseUpToNss(
+    OpPassManager &pipeline, bool optimizeForTileAndFuse, SliceBufferSharing sliceBufferSharing,
+    int budgetPercent
 ) {
-    // NB: This is the post-tiling pipeline used by TileAndFusePass for its memory-fit
-    // simulation. It must match exactly what happens after TileAndFuse in the real
-    // pipeline, up to and including LRAM address assignment.
     auto &funcPm = pipeline.nest<func::FuncOp>();
 
     // Keep the fuse group on reshapes that canonicalize rebuilds (dynamic -> static).
@@ -777,8 +884,21 @@ void addPassesPostTileAndFuseUpToAssignLramAddresses(
     if (!clDisableCSS || !clDisableHost) {
         addCpuPasses(pipeline, budgetPercent);
     }
+}
 
-    addNssUpToAssignLramAddresses(pipeline, optimizeForTileAndFuse, isRealPipeline, budgetPercent);
+void addPassesPostTileAndFuseUpToAssignLramAddresses(
+    OpPassManager &pipeline, bool optimizeForTileAndFuse, bool isRealPipeline,
+    SliceBufferSharing sliceBufferSharing, int budgetPercent
+) {
+    // NB: This is the post-tiling pipeline used by TileAndFusePass for its memory-fit
+    // simulation. It must match exactly what happens after TileAndFuse in the real
+    // pipeline, up to and including LRAM address assignment.
+    addPassesPostTileAndFuseUpToNss(
+        pipeline, optimizeForTileAndFuse, sliceBufferSharing, budgetPercent
+    );
+    addNssUpToAssignLramAddresses(
+        pipeline, optimizeForTileAndFuse, isRealPipeline, budgetPercent, sliceBufferSharing
+    );
 }
 
 void addNssLramAllocationPasses(OpPassManager &funcPm, bool isRealPipeline, int64_t lramSize) {

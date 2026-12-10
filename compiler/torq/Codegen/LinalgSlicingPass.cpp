@@ -469,57 +469,139 @@ template <class ConvOp> struct ConvPattern : public OpRewritePattern<ConvOp> {
     }
 }; // class Conv2DPattern
 
-// BatchMatmul pattern. Slices on the N dimension (last dim of input B /
-// output columns), distributing rows of the second input across hardware slices.
-// For batch_matmul A[batch, M, K] x B[batch, K, N] -> C[batch, M, N],
-// we slice B along N (and correspondingly C along N).
-struct BatchMatmulPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
+// The op whose result the fuse group of `op` produces (`op` itself outside a group).
+static Operation *getGroupOutputOp(Operation *op) {
+    IntegerAttr fuseGroup = isFuseGroupPrincipalOp(op);
+    return fuseGroup ? getFuseGroupOutputOp(op, fuseGroup) : op;
+}
+
+// Whether an op of the dispatch computes with the result of `op` (of its fuse group when `op` is
+// its principal), looking through reshapes and slices: a consumer that LinalgSlicing sliced
+// first reads it through the tensor.extract_slice ops of its scf.forall.
+static bool resultFeedsComputeOp(Operation *op) {
+    SmallVector<Value> values(getGroupOutputOp(op)->getResults());
+    while (!values.empty()) {
+        for (Operation *user : values.pop_back_val().getUsers()) {
+            if (isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp, tensor::ExtractSliceOp>(user))
+                values.push_back(user->getResult(0));
+            else if (isa<TilingInterface>(user))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Whether the output dims of `op` are its first loops, in order: output shape indices are then
+// iteration-domain indices.
+static bool outputDimsInLoopOrder(linalg::LinalgOp op) {
+    AffineMap outputMap = op.getMatchingIndexingMap(op.getDpsInitOperand(0));
+    for (auto [i, expr] : llvm::enumerate(outputMap.getResults())) {
+        auto dimExpr = dyn_cast<AffineDimExpr>(expr);
+        if (!dimExpr || dimExpr.getPosition() != i)
+            return false;
+    }
+    return true;
+}
+
+// Whether the output of the fuse group of `matmulOp` has the matmul's output layout. peelAndSlice
+// slices the iteration domain of the group output: N is its last dimension only then, not after
+// a reshape or a transpose.
+static bool groupOutputHasMatmulLayout(linalg::LinalgOp matmulOp) {
+    auto outputOp = dyn_cast<linalg::LinalgOp>(getGroupOutputOp(matmulOp));
+    if (!outputOp || outputOp->getNumResults() != 1 || outputOp.getNumDpsInits() != 1)
+        return false;
+    return cast<ShapedType>(outputOp->getResult(0).getType()).getShape() ==
+               cast<ShapedType>(matmulOp->getResult(0).getType()).getShape() &&
+           outputDimsInLoopOrder(outputOp);
+}
+
+// Whether to slice `matmulOp` along N. Each slice then writes a column block of the output,
+// which the slices cannot share in LRAM (see FoldConvert): an op that reads the result would read
+// it back from XRAM. N is the vectorized axis, so a peeled remainder of a few columns would run
+// nearly empty, and a small matmul does not pay for the second slice program.
+static bool preferNSlicing(linalg::LinalgOp matmulOp) {
+    SmallVector<int64_t> ranges = matmulOp.getStaticLoopRanges();
+    if (ShapedType::isDynamicShape(ranges))
+        return false;
+    int64_t n = cast<ShapedType>(matmulOp->getResult(0).getType()).getShape().back();
+    int64_t macs = 1;
+    for (int64_t range : ranges)
+        macs *= range;
+    int64_t sliceCount = TorqHw::get().getSliceCount();
+    return n % (sliceCount * kGrouping) == 0 && macs >= kMinMacsForMatmulNSlicing &&
+           groupOutputHasMatmulLayout(matmulOp) && !resultFeedsComputeOp(matmulOp);
+}
+
+// The iteration-domain dimension MatmulSlicePattern slices `op` on, or nullopt (with the reason)
+// when it leaves `op` on one slice.
+static std::optional<int64_t> getMatmulSlicingDim(Operation *op, StringRef *reason) {
+    auto skip = [&](StringRef why) -> std::optional<int64_t> {
+        if (reason)
+            *reason = why;
+        return std::nullopt;
+    };
+    if (!isa<linalg::MatmulOp, linalg::BatchMatmulOp>(op))
+        return skip("not a linalg.matmul or linalg.batch_matmul");
+    auto matmulOp = cast<linalg::LinalgOp>(op);
+
+    // A raised MatMulInteger (per-channel depthwise GEMV) is the principal of a fuse
+    // group carrying its i32 correction epilogue: it must not be sliced away from that
+    // epilogue or the chain's intermediates would round-trip through DRAM at the collapse
+    // edge.
+    if (op->hasAttr(TORQ_RAISED_MATMUL_INTEGER))
+        return skip("raised MatMulInteger stays whole with its correction epilogue");
+
+    if (isMarkedFuseGroup(op) && !isFuseGroupPrincipalOp(op))
+        return skip("not the principal operation");
+
+    // The output shape must be fully static: getIterationDomain mutates the IR and would
+    // cause the rewrite driver to spin on a dynamic-shaped op.
+    auto outputType = cast<ShapedType>(op->getResult(0).getType());
+    if (!outputType.hasStaticShape())
+        return skip("output shape is not static");
+
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+    if (!outputDimsInLoopOrder(matmulOp))
+        return skip("output dims are not in loop order");
+
+    auto isLargeEnough = [](int64_t size) { return size >= 2 * kGrouping; };
+    bool isBatch = isa<linalg::BatchMatmulOp>(op);
+
+    if (isBatch && isLargeEnough(outputShape.front()))
+        return 0;
+    if (preferNSlicing(matmulOp))
+        return outputShape.size() - 1;
+    if (isBatch) {
+        for (auto [i, size] : llvm::enumerate(outputShape)) {
+            if (isLargeEnough(size))
+                return i;
+        }
+    }
+    return skip("no suitable output dimension to slice");
+}
+
+// Matmul pattern, for linalg.batch_matmul and linalg.matmul:
+//   C[(batch,) M, N] = A[(batch,) M, K] x B[(batch,) K, N]
+// - A batch_matmul with a batch of at least 2 * kGrouping is sliced along the batch: each slice
+//   gets its own operands.
+// - Otherwise the op is sliced along N when that pays (see preferNSlicing): each slice loads its
+//   half of B (usually the weight), and both read one copy of A (FoldConvert).
+// - Otherwise a batch_matmul is sliced along the first dimension that is large enough, and a
+//   linalg.matmul stays on one slice.
+template <typename MatmulOpTy> struct MatmulSlicePattern : public OpRewritePattern<MatmulOpTy> {
     int64_t sliceCount_;
 
-    BatchMatmulPattern(MLIRContext *context, int64_t sliceCount)
-        : OpRewritePattern<linalg::BatchMatmulOp>(context), sliceCount_(sliceCount) {}
+    MatmulSlicePattern(MLIRContext *context, int64_t sliceCount)
+        : OpRewritePattern<MatmulOpTy>(context), sliceCount_(sliceCount) {}
 
-    LogicalResult
-    matchAndRewrite(linalg::BatchMatmulOp matmulOp, PatternRewriter &rewriter) const override {
-        // A raised MatMulInteger (per-channel depthwise GEMV) is the principal of a fuse
-        // group carrying its i32 correction epilogue; like linalg.matmul (no slicing
-        // pattern for it here), it must not be sliced away from that epilogue or the
-        // chain's intermediates would round-trip through DRAM at the collapse edge.
-        if (matmulOp->hasAttr(TORQ_RAISED_MATMUL_INTEGER))
-            return rewriter.notifyMatchFailure(
-                matmulOp, "raised MatMulInteger stays whole with its correction epilogue"
-            );
-
-        if (isMarkedFuseGroup(matmulOp) && !isFuseGroupPrincipalOp(matmulOp))
-            return rewriter.notifyMatchFailure(matmulOp, "not the principal operation");
-
-        // Check that the output shape is fully static before calling getIterationDomain;
-        // that call mutates the IR and would cause the rewrite driver to spin if invoked
-        // on a dynamic-shaped op.
-        if (!cast<ShapedType>(matmulOp->getResult(0).getType()).hasStaticShape())
-            return rewriter.notifyMatchFailure(matmulOp, "output shape is not static");
-
-        // Scan the output shape to find the slicing dimension. Using the output
-        // shape (parallel dims only) avoids accidentally picking a reduction dim,
-        // which must not be sliced. Output shape indices map directly to
-        // iteration-domain indices because linalg orders parallel dims first.
-        ArrayRef<int64_t> outputShape =
-            cast<ShapedType>(matmulOp->getResult(0).getType()).getShape();
-
-        std::optional<size_t> slicingIter;
-        for (auto [i, size] : llvm::enumerate(outputShape)) {
-            if (size > 1 && size >= 2 * kGrouping) {
-                slicingIter = i;
-                break;
-            }
-        }
-
+    LogicalResult matchAndRewrite(MatmulOpTy matmulOp, PatternRewriter &rewriter) const override {
+        StringRef reason;
+        std::optional<int64_t> slicingIter = getMatmulSlicingDim(matmulOp, &reason);
         if (!slicingIter)
-            return rewriter.notifyMatchFailure(matmulOp, "no suitable output dimension to slice");
-
+            return rewriter.notifyMatchFailure(matmulOp, reason);
         return peelAndSlice(rewriter, matmulOp, *slicingIter, kGrouping, sliceCount_);
     }
-}; // class BatchMatmulPattern
+}; // class MatmulSlicePattern
 
 // Minimum contiguous elements that must remain inside one transpose slice chunk.
 constexpr int64_t kMinTransposeSliceRun = 64;
@@ -872,10 +954,10 @@ struct LinalgSlicingPass : public impl::LinalgSlicingBase<LinalgSlicingPass> {
             context, SlicingIterationDomainIndex::PoolingNcwMaxOp, this->sliceCount
         );
 
-        // Batch matmul: slice on the largest parallel output dimension
-        patterns.add<BatchMatmulPattern>(context, this->sliceCount);
+        // Matmuls: see MatmulSlicePattern
+        patterns.add<MatmulSlicePattern<linalg::BatchMatmulOp>>(context, this->sliceCount);
+        patterns.add<MatmulSlicePattern<linalg::MatmulOp>>(context, this->sliceCount);
 
-        // TODO: support matmul too
         // Elementwise generic ops: dynamically slice on leftmost non-unit dim
         patterns.add<TransposePattern>(context, this->sliceCount);
         patterns.add<ElementwisePattern>(context, this->sliceCount);

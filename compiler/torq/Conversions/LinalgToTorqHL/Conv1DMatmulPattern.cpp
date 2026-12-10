@@ -51,8 +51,9 @@ bool isElementwiseOverShape(Operation *op, ArrayRef<int64_t> shape) {
 // elementwise ops over the matmul's own [M,N] shape. Left unmarked,
 // LinalgSlicing slices each of those ops into its own scf.forall.
 // Collecting the whole block into the matmul's fuse group makes the matmul
-// its principal, and since LinalgSlicing has no linalg.matmul pattern the group
-// stays unsliced and every intermediate stays in LRAM.
+// its principal, and since LinalgSlicing leaves a raised MatMulInteger whole
+// (TORQ_RAISED_MATMUL_INTEGER) the group stays unsliced and every intermediate
+// stays in LRAM.
 void collectRaisedMatmulEpilogue(
     linalg::MatmulOp matmulOp, SmallVectorImpl<Operation *> &groupOps, SmallVector<Value> &boundary
 ) {

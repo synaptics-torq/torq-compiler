@@ -1831,7 +1831,8 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>>
 createFoldConvertPass(int64_t lramSize, SliceBufferSharing sliceBufferSharing) {
     return std::make_unique<FoldConvertPass>(FoldConvertOptions{
         lramSize, sliceBufferSharing != SliceBufferSharing::None,
-        sliceBufferSharing == SliceBufferSharing::InputsAndOutputs
+        sliceBufferSharing == SliceBufferSharing::InputsAndOutputs ||
+            sliceBufferSharing == SliceBufferSharing::InputsAndOutputsAcrossLoops
     });
 }
 

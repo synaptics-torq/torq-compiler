@@ -34,6 +34,11 @@ def _tile(torq_compiler, tmp_path, fixture, mode="only-patterns", extra=(), hw="
     return output.read_text()
 
 
+# LinalgSlicing slices some matmul tiles along N, which changes what fits LRAM. The tests of the
+# one-slice tile choices disable it.
+ONE_SLICE = ("--torq-disable-slicing",)
+
+
 def _loop_steps(ir):
     constants = dict(re.findall(r"(%[\w]+) = arith.constant (\d+) : index", ir))
     steps = re.findall(r"scf.for %\w+ = %\w+ to %\w+ step (%\w+)", ir)
@@ -43,7 +48,7 @@ def _loop_steps(ir):
 @pytest.mark.ci
 @pytest.mark.parametrize("mode", ["max-producers", "only-patterns", "max-size"])
 def test_fused_int8_weight_controls_loop_order(torq_compiler, tmp_path, mode):
-    ir = _tile(torq_compiler, tmp_path, "matmul-fused-i8", mode)
+    ir = _tile(torq_compiler, tmp_path, "matmul-fused-i8", mode, extra=ONE_SLICE)
     outer, inner = re.findall(r"scf.for (%\w+) =", ir)
     # The outer IV slices A's rows and the inner IV slices B's columns. Pricing
     # the live int8 source as bf16 reverses this order for this shape.
@@ -56,10 +61,10 @@ def test_fused_int8_weight_controls_loop_order(torq_compiler, tmp_path, mode):
 @pytest.mark.ci
 @pytest.mark.parametrize("mode", ["max-producers", "only-patterns"])
 def test_fused_extract_keeps_legacy_tile_shape(torq_compiler, tmp_path, mode):
-    ir = _tile(torq_compiler, tmp_path, "matmul-fused-extract", mode)
+    ir = _tile(torq_compiler, tmp_path, "matmul-fused-extract", mode, extra=ONE_SLICE)
     disabled = _tile(
         torq_compiler, tmp_path, "matmul-fused-extract", mode,
-        extra=("--torq-disable-matmul-size-order", "--torq-disable-matmul-vector-align"),
+        extra=ONE_SLICE + ("--torq-disable-matmul-size-order", "--torq-disable-matmul-vector-align"),
     )
     assert "tensor.extract " in ir
     assert _loop_steps(ir) == _loop_steps(disabled)
@@ -115,6 +120,6 @@ def test_matmul_that_fits_lram_is_tiled_to_the_matmul_budget(torq_compiler, tmp_
 def test_matmul_whose_budget_tile_splits_rows_stays_whole(torq_compiler, tmp_path):
     # The matmul tile budget would split the rows of the first matmul, so it fits against the
     # whole LRAM, where it stays whole. The second matmul gets the matmul tile budget.
-    ir = _tile(torq_compiler, tmp_path, "matmul-rows-fit-lram-over-budget")
+    ir = _tile(torq_compiler, tmp_path, "matmul-rows-fit-lram-over-budget", extra=ONE_SLICE)
     assert _loop_steps(ir) == [192]
     assert "tensor.extract_slice %arg0[" not in ir

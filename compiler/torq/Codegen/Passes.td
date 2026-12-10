@@ -983,6 +983,21 @@ def EliminateRedundantLramLoads :
     InterfacePass<"torq-eliminate-redundant-lram-loads", "mlir::FunctionOpInterface"> {
         let summary = "Reuse LRAM buffers for repeated read-only loads within a region";
         let constructor = "mlir::syna::torq::createEliminateRedundantLramLoadsPass()";
+        let options = [
+          Option<"mode", "mode", "mlir::syna::torq::RedundantLramLoadsMode",
+                 /*default=*/"mlir::syna::torq::RedundantLramLoadsMode::Block",
+                 "Which loads to reuse",
+                 [{::llvm::cl::values(
+                   clEnumValN(mlir::syna::torq::RedundantLramLoadsMode::Block, "block",
+                              "repeated loads within each block"),
+                   clEnumValN(mlir::syna::torq::RedundantLramLoadsMode::BlockAndTagSliceLoops,
+                              "block-and-tag-slice-loops",
+                              "like block, and tag the loads of the slice loops (scf.forall) "
+                              "for a later across-slice-loops run"),
+                   clEnumValN(mlir::syna::torq::RedundantLramLoadsMode::AcrossSliceLoops,
+                              "across-slice-loops",
+                              "after the unroll, reuse a tagged load in a later slice loop"))}]>
+        ];
         let dependentDialects = [
             "syna::torq_hl::TorqHLDialect"
         ];

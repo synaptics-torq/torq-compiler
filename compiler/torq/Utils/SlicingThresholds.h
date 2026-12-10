@@ -14,4 +14,8 @@ namespace mlir::syna::torq {
 // operands has at least this many elements.
 inline constexpr int64_t kMinElementsForSlicing = 2000;
 
+// LinalgSlicingPass slices a matmul along N only when it computes at least this many
+// multiply-accumulates: below, the second slice program costs more than the work it takes over.
+inline constexpr int64_t kMinMacsForMatmulNSlicing = int64_t(1) << 18;
+
 } // namespace mlir::syna::torq

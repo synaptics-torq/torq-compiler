@@ -100,7 +100,21 @@ std::unique_ptr<OperationPass<ModuleOp>> createAssignDtcmItcmXramAddressesPass()
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createOutlineSliceProgramsPass();
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createEliminateRedundantLramLoadsPass();
+// Block: reuse repeated loads within each block. BlockAndTagSliceLoops: also tag the loads of
+// scf.forall bodies for a later AcrossSliceLoops run, which, after UnrollForallLoops, reuses the
+// loads of one slice loop in the next ones (see the pass).
+enum class RedundantLramLoadsMode { Block, BlockAndTagSliceLoops, AcrossSliceLoops };
+
+// Unit attribute an AcrossSliceLoops run sets on a function where it reused loads.
+inline constexpr llvm::StringLiteral kSliceLoopLoadsReusedAttr = "torq.slice_loop_loads_reused";
+
+// An AcrossSliceLoops run keeps loads only when they save at least this part (in percent) of the
+// function's DMA-in bytes: with stream-schedule prefetching, TORQLowerExecutableTarget lowers
+// each function that keeps some a second time without them, which costs compile time.
+inline constexpr int64_t kMinSliceLoopReuseSavedPercent = 10;
+
+std::unique_ptr<InterfacePass<FunctionOpInterface>>
+createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode = RedundantLramLoadsMode::Block);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createMergeEmptyTensorPairsPass();
 
@@ -175,7 +189,10 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createAssignObjectsIdentifie
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPairDmaChannelsPass();
 
 // Which buffers the slices of an scf.forall share (see FoldConvert). Real pipeline only.
-enum class SliceBufferSharing { None, Inputs, InputsAndOutputs };
+// InputsAndOutputsAcrossLoops also keeps a load made in one scf.forall for a later scf.forall that
+// loads the same data, instead of loading it again (see EliminateRedundantLramLoads). The slices
+// share LRAM, so a later loop can read it from any slice.
+enum class SliceBufferSharing { None, Inputs, InputsAndOutputs, InputsAndOutputsAcrossLoops };
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createFoldConvertPass(
     int64_t lramSize = 0, SliceBufferSharing sliceBufferSharing = SliceBufferSharing::None

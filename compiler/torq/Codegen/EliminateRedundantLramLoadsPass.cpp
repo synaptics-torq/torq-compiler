@@ -37,6 +37,20 @@
 // LRAM usage (buffer size over its live interval) and accepts a reuse only when
 // it does not push the peak above the block's own baseline (bounded below by the
 // usable LRAM size (lramSize), derived from the hardware LRAM size). See filterByLramSize.
+//
+// Across slice loops. Each tile of a sliced op is its own scf.forall, and the
+// loads in its body are per slice: a matmul sliced along N loads one column block
+// of its weight on each slice, and the next tile loads the same blocks again. The
+// block-local run cannot see this: the loads are in different forall bodies. With
+// RedundantLramLoadsMode::BlockAndTagSliceLoops, the run before UnrollForallLoops
+// tags each load of a forall body whose source depends on the induction variable
+// with the forall's id. The AcrossSliceLoops run after the unroll then reuses a
+// tagged load only for a tagged load of another forall that reads the same data
+// (the same view of the same buffer, compared structurally since each unrolled
+// body has its own view ops). The loads of the slices of one forall are never
+// merged, and untagged loads are left to the first run. It removes the tags. It
+// keeps loads across slice loops only when they save at least
+// kMinSliceLoopReuseSavedPercent of the function's DMA-in bytes.
 
 #include "PassesDetail.h"
 
@@ -47,6 +61,8 @@
 #include "torq/Utils/TorqHw.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -159,6 +175,63 @@ static bool sameLoadShape(torq_hl::LoadOp a, torq_hl::LoadOp b) {
     return a.getElementSizeBytes() == b.getElementSizeBytes() &&
            a.getInputStridesBytes() == b.getInputStridesBytes() && a.getShape() == b.getShape() &&
            a.getUnsafe() == b.getUnsafe();
+}
+
+// The id of the scf.forall a load was in before UnrollForallLoops (see the file comment).
+static constexpr llvm::StringLiteral kSliceLoopAttr = "torq.slice_loop_id";
+
+static std::optional<int64_t> getSliceLoopId(torq_hl::LoadOp load) {
+    if (auto id = load->getAttrOfType<IntegerAttr>(kSliceLoopAttr))
+        return id.getInt();
+    return std::nullopt;
+}
+
+// True when `v` is computed from `iv` by ops of `body` (view and index arithmetic).
+static bool dependsOn(Value v, Value iv, Block *body, int depth = 0) {
+    if (v == iv)
+        return true;
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != body || depth > 16)
+        return false;
+    return llvm::any_of(def->getOperands(), [&](Value operand) {
+        return dependsOn(operand, iv, body, depth + 1);
+    });
+}
+
+// Tag the loads of each scf.forall body whose source depends on the induction variable.
+static void tagSliceLoopLoads(FunctionOpInterface funcOp) {
+    int64_t nextId = 0;
+    funcOp->walk([&](scf::ForallOp forallOp) {
+        if (forallOp.getRank() != 1)
+            return;
+        Block *body = forallOp.getBody();
+        Value iv = forallOp.getInductionVar(0);
+        IntegerAttr id = IntegerAttr::get(IntegerType::get(funcOp->getContext(), 64), nextId++);
+        for (auto load : body->getOps<torq_hl::LoadOp>())
+            if (dependsOn(load.getInput(), iv, body))
+                load->setAttr(kSliceLoopAttr, id);
+    });
+}
+
+// True when `a` and `b` are the same value, or are computed by equivalent pure ops (views,
+// index arithmetic, constants) from the same values.
+static bool sameSource(Value a, Value b, int depth = 0) {
+    if (a == b)
+        return true;
+    Operation *defA = a.getDefiningOp();
+    Operation *defB = b.getDefiningOp();
+    if (!defA || !defB || depth > 16 ||
+        cast<OpResult>(a).getResultNumber() != cast<OpResult>(b).getResultNumber())
+        return false;
+    Attribute constA, constB;
+    if (matchPattern(a, m_Constant(&constA)) && matchPattern(b, m_Constant(&constB)))
+        return constA == constB;
+    if (!isPure(defA))
+        return false;
+    return OperationEquivalence::isEquivalentTo(
+        defA, defB, [&](Value x, Value y) { return success(sameSource(x, y, depth + 1)); },
+        /*markEquivalent=*/nullptr, OperationEquivalence::IgnoreLocations
+    );
 }
 
 // A candidate reuse: `load`'s destination `dst` can be replaced by the already
@@ -341,6 +414,24 @@ static unsigned applyReuses(ArrayRef<ReuseCandidate> candidates) {
     return candidates.size();
 }
 
+// The load of `residents` (same source base) that `load`, tagged, can reuse: one of another
+// slice loop with the same data and layout. Only the latest residents are compared, as an
+// older one is rarely kept by filterByLramSize and the list can be long on big models.
+static torq_hl::LoadOp
+findSliceLoopResident(torq_hl::LoadOp load, ArrayRef<torq_hl::LoadOp> residents) {
+    std::optional<int64_t> loopId = getSliceLoopId(load);
+    if (!loopId)
+        return nullptr;
+    constexpr size_t kMaxCompared = 64;
+    for (torq_hl::LoadOp resident : llvm::reverse(residents.take_back(kMaxCompared))) {
+        if (getSliceLoopId(resident) != loopId &&
+            resident.getOutput().getType() == load.getOutput().getType() &&
+            sameLoadShape(load, resident) && sameSource(load.getInput(), resident.getInput()))
+            return resident;
+    }
+    return nullptr;
+}
+
 // Order-aware, block-local redundant-load elimination.
 //
 // `resident` maps a source VALUE (exact subview/const identity) to the load that
@@ -357,10 +448,14 @@ static unsigned applyReuses(ArrayRef<ReuseCandidate> candidates) {
 //
 // Data-flow-valid candidates are then filtered against lramSize
 // (filterByLramSize) so a reuse never makes address assignment run out of
-// LRAM, and the survivors are applied (applyReuses). A non-positive `lramSize`
+// LRAM; the caller applies the survivors (applyReuses). A non-positive `lramSize`
 // disables the lramSize filter (reuse whenever data flow allows it).
-static unsigned dedupBlock(
-    Block &block, llvm::DenseMap<Operation *, llvm::DenseSet<unsigned>> &progCache, int64_t lramSize
+//
+// With `acrossSliceLoops`, only tagged loads are considered, and a load reuses an
+// earlier load of another slice loop that reads the same data (see the file comment).
+static SmallVector<ReuseCandidate> collectReuses(
+    Block &block, llvm::DenseMap<Operation *, llvm::DenseSet<unsigned>> &progCache,
+    int64_t lramSize, bool acrossSliceLoops
 ) {
     // Whole-block set of written base buffers (used for resident-buffer safety).
     llvm::DenseSet<Value> writtenBases;
@@ -380,6 +475,8 @@ static unsigned dedupBlock(
     // its residents directly. A per-write scan of every resident (re-walking
     // each one's view chain) is quadratic and hangs on heavily-tiled blocks.
     llvm::DenseMap<Value, SmallVector<Value>> residentsByBase;
+    // acrossSliceLoops: the tagged loads that can be reused, by the view base of their source.
+    llvm::DenseMap<Value, SmallVector<torq_hl::LoadOp>> loopResidents;
     SmallVector<ReuseCandidate> candidates;
     SmallVector<Value> writes;
 
@@ -389,6 +486,7 @@ static unsigned dedupBlock(
         writes.clear();
         appendWrites(&op, progCache, writes);
         for (Value v : writes) {
+            loopResidents.erase(getViewBase(v));
             auto baseIt = residentsByBase.find(getViewBase(v));
             if (baseIt == residentsByBase.end())
                 continue;
@@ -404,6 +502,20 @@ static unsigned dedupBlock(
         Value src = ld.getInput();
         Value dst = ld.getOutput();
 
+        if (acrossSliceLoops) {
+            // Both the kept load and the one it replaces must fill a whole buffer that nothing
+            // writes: the reuse erases the load and points the readers of its buffer to the kept
+            // one.
+            if (!getSliceLoopId(ld) || !dst.getDefiningOp<memref::AllocOp>() ||
+                writtenBases.contains(getViewBase(dst)))
+                continue;
+            if (auto keep = findSliceLoopResident(ld, loopResidents[getViewBase(src)]))
+                candidates.push_back({ld, keep.getOutput(), dst});
+            else
+                loopResidents[getViewBase(src)].push_back(ld);
+            continue;
+        }
+
         auto it = resident.find(src);
         if (it != resident.end() && it->second.getOutput().getType() == dst.getType() &&
             sameLoadShape(ld, it->second)) {
@@ -416,17 +528,47 @@ static unsigned dedupBlock(
         }
     }
 
-    // Phase 2: drop reuses that would exceed lramSize. Phase 3: apply.
+    // Phase 2: drop reuses that would exceed lramSize.
     if (lramSize > 0 && !candidates.empty())
         candidates = filterByLramSize(block, candidates, lramSize);
-    return applyReuses(candidates);
+    return candidates;
+}
+
+static int64_t loadBytes(torq_hl::LoadOp load) {
+    int64_t bytes = load.getElementSizeBytes();
+    for (int64_t size : load.getShape())
+        bytes *= size;
+    return bytes;
+}
+
+// Whether the loads kept across slice loops save enough of the DMA-in bytes of `funcOp`. Below,
+// the saving is not worth comparing (see TORQLowerExecutableTarget) and the loads are left alone.
+// The loads of slice program code are left out: they still have their reserved size here, which
+// torq-size-slice-code-sections later shrinks to the compiled code's.
+static bool
+sliceLoopReusesWorthIt(FunctionOpInterface funcOp, ArrayRef<SmallVector<ReuseCandidate>> reuses) {
+    int64_t saved = 0, total = 0;
+    for (const SmallVector<ReuseCandidate> &blockReuses : reuses)
+        for (const ReuseCandidate &c : blockReuses)
+            saved += loadBytes(c.load);
+    funcOp->walk([&](torq_hl::LoadOp load) {
+        if (!getViewBase(load.getInput()).getDefiningOp<torq_hl::CreateInvocationOp>())
+            total += loadBytes(load);
+    });
+    LLVM_DEBUG(
+        llvm::dbgs() << "EliminateRedundantLramLoads: loads kept across slice loops save " << saved
+                     << " of " << total << " DMA-in bytes\n"
+    );
+    return saved * 100 >= kMinSliceLoopReuseSavedPercent * total;
 }
 
 class EliminateRedundantLramLoadsPass
     : public impl::EliminateRedundantLramLoadsBase<EliminateRedundantLramLoadsPass> {
   public:
-    EliminateRedundantLramLoadsPass() = default;
-    EliminateRedundantLramLoadsPass(const EliminateRedundantLramLoadsPass &) {}
+    explicit EliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode) { this->mode = mode; }
+    EliminateRedundantLramLoadsPass(const EliminateRedundantLramLoadsPass &other) {
+        this->mode = other.mode.getValue();
+    }
 
     void runOnOperation() override {
         // lramSize (usable LRAM) = total LRAM minus the reserved NSS program pool,
@@ -440,9 +582,28 @@ class EliminateRedundantLramLoadsPass
         funcOp->walk([&](Block *b) { blocks.push_back(b); });
 
         llvm::DenseMap<Operation *, llvm::DenseSet<unsigned>> progCache;
+        bool acrossSliceLoops = mode == RedundantLramLoadsMode::AcrossSliceLoops;
         unsigned total = 0;
-        for (Block *b : blocks)
-            total += dedupBlock(*b, progCache, lramSize);
+        SmallVector<SmallVector<ReuseCandidate>> sliceLoopReuses;
+        for (Block *b : blocks) {
+            SmallVector<ReuseCandidate> reuses =
+                collectReuses(*b, progCache, lramSize, acrossSliceLoops);
+            if (acrossSliceLoops)
+                sliceLoopReuses.push_back(std::move(reuses));
+            else
+                total += applyReuses(reuses);
+        }
+        if (acrossSliceLoops && sliceLoopReusesWorthIt(funcOp, sliceLoopReuses))
+            for (const SmallVector<ReuseCandidate> &reuses : sliceLoopReuses)
+                total += applyReuses(reuses);
+
+        if (mode == RedundantLramLoadsMode::BlockAndTagSliceLoops)
+            tagSliceLoopLoads(funcOp);
+        if (acrossSliceLoops) {
+            funcOp->walk([](torq_hl::LoadOp load) { load->removeAttr(kSliceLoopAttr); });
+            if (total)
+                funcOp->setAttr(kSliceLoopLoadsReusedAttr, UnitAttr::get(funcOp->getContext()));
+        }
 
         LLVM_DEBUG(llvm::dbgs() << "EliminateRedundantLramLoads: removed " << total << " loads\n");
     }
@@ -450,8 +611,9 @@ class EliminateRedundantLramLoadsPass
 
 } // namespace
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createEliminateRedundantLramLoadsPass() {
-    return std::make_unique<EliminateRedundantLramLoadsPass>();
+std::unique_ptr<InterfacePass<FunctionOpInterface>>
+createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode) {
+    return std::make_unique<EliminateRedundantLramLoadsPass>(mode);
 }
 
 } // namespace mlir::syna::torq
