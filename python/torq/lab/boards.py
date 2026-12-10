@@ -530,8 +530,19 @@ class JenkinsBoardsControl(BoardsControl):
         Fetch the status of a build item from Jenkins. 
         Build items represent tasks that are currently executing or have completed execution.
         Once a queue item starts executing, it becomes a build item and gets a build URL.
+        Retry network failures up to three times, five seconds apart.
         """
-        return self._fetch_data(f"{build_item_url}api/json")    
+        url = f"{build_item_url}api/json"
+        for attempt in range(4):
+            try:
+                return self._fetch_data(url)
+            except (OSError, RuntimeError) as exc:
+                if isinstance(exc, RuntimeError) and not isinstance(exc.__cause__, URLError):
+                    raise
+                if attempt == 3:
+                    raise
+                logger.warning("Failed to fetch %s: %s; retry %d/3 in 5 seconds", url, exc, attempt + 1)
+                time.sleep(5)
 
 
     def _fetch_ready_dut_file(self, build_item_url):
