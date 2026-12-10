@@ -1,6 +1,7 @@
 import re
 import subprocess
 from pathlib import Path
+from string import Template
 
 import pytest
 
@@ -145,3 +146,74 @@ def test_constant_load_that_fits_once_moves(torq_compiler, tmp_path):
     load = next(i for i, line in enumerate(lines) if "memref<100000xi8> to" in line)
     wait = next(i for i, line in enumerate(lines) if "torq_hl.wait_program" in line)
     assert load < wait, "the constant load did not move in front of the first wait_program"
+
+
+# The pass applies its moves in one loop, which must stay linear in the number of moves: the loop
+# used to ask the block for the order of its ops after each move, and MLIR then re-scans the whole
+# block. The generated block has K programs, each followed by a constant load that moves in front
+# of the wait_program of its program. With K = 40000 (440k ops), the pass takes a few seconds; the
+# quadratic loop took more than 15 minutes.
+SCALE_CONST = Template(
+    '  %w$i = "torq_hl.const"() <{value = dense<1> : tensor<1000xi8>}> : () -> memref<1000xi8>'
+)
+SCALE_PROGRAM = Template("""\
+  %p$i = torq_hl.program "p$i" : !torq_hl.program<slice> {
+  ^bb0(%arg0: memref<1024xi8, #lram>):
+    torq_hl.return
+  }""")
+SCALE_UNIT = Template("""\
+  %inv$i, %code$i = torq_hl.create_invocation "p$i" program(%p$i : !torq_hl.program<slice>) on 0 : !torq_hl.invocation<slice>, memref<16xi8>
+  %c$i = memref.alloc() : memref<16xi8, #lram>
+  torq_hl.load %code$i : memref<16xi8> to %c$i : memref<16xi8, #lram> {element_size_bytes = 16 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  torq_hl.start_program %inv$i : !torq_hl.invocation<slice> args(%big : memref<1024xi8, #lram>) code(%c$i : memref<16xi8, #lram>) {arg_accesses = [2 : i32]}
+  torq_hl.wait_program %inv$i : !torq_hl.invocation<slice>
+  memref.dealloc %c$i : memref<16xi8, #lram>
+  %a$i = memref.alloc() : memref<1000xi8, #lram>
+  torq_hl.load %w$i : memref<1000xi8> to %a$i : memref<1000xi8, #lram> {element_size_bytes = 1000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  memref.dealloc %a$i : memref<1000xi8, #lram>""")
+
+
+def generate_move_scale_ir(k):
+    def each(template):
+        return [template.substitute(i=i) for i in range(k)]
+
+    return "\n".join([
+        "#lram = #torq_hl<enc mem_space = lram>",
+        "func.func @f() {",
+        "  %big = memref.alloc() : memref<1024xi8, #lram>",
+        *each(SCALE_CONST),
+        *each(SCALE_PROGRAM),
+        *each(SCALE_UNIT),
+        "  memref.dealloc %big : memref<1024xi8, #lram>",
+        "  return",
+        "}",
+        "",
+    ])
+
+
+@pytest.mark.ci
+def test_move_loop_stays_linear(torq_compiler, tmp_path):
+    """The pass applies the 40000 moves of the generated block well within the time limit, each
+    load in front of the wait_program of its own program."""
+    iree_opt = Path(torq_compiler.file_path).parent / "iree-opt"
+    k = 40000
+    model = tmp_path / "model.mlir"
+    model.write_text(generate_move_scale_ir(k))
+    cmd = [
+        str(iree_opt),
+        str(model),
+        "--torq-hw=SL2610",
+        "--pass-pipeline=builtin.module(func.func(torq-prefetch-constant-loads))",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the pass did not apply the {k} moves in 120 s: is its move loop quadratic?")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    starts = [i for i, line in enumerate(lines) if "torq_hl.start_program" in line]
+    loads = [i for i, line in enumerate(lines) if "memref<1000xi8> to" in line]
+    waits = [i for i, line in enumerate(lines) if "torq_hl.wait_program" in line]
+    assert len(starts) == len(loads) == len(waits) == k
+    assert all(s < l < w for s, l, w in zip(starts, loads, waits)), \
+        "a constant load did not move in front of the wait_program of its program"

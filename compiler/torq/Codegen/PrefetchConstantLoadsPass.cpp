@@ -248,11 +248,24 @@ class PrefetchConstantLoadsPass
             undo.emplace_back(&op, anchor);
         }
 
-        // A view that another load already moved further up stays there.
+        // A view that another load already moved further up stays there. The loop
+        // answers "is `op` still behind `wait`?" without querying the block's live
+        // order: every moveBefore invalidates the block's cached order (MLIR
+        // invalidates it in the splice) and the next isBeforeInBlock would pay a
+        // full-block recompute, O(block size) per moved op. Waits are never moved
+        // (a wait_program is in no load's ops), and a moved op stays in front of
+        // the wait it was last moved to (a later move to that wait splices between
+        // them; moves elsewhere do not change its relative order to waits), so
+        // `op` is behind `wait` iff the wait it was last moved to (or, if never
+        // moved, `op` itself) was originally behind it: O(1) in the static `index`.
+        DenseMap<Operation *, Operation *> movedBefore;
         for (auto [load, wait] : moves) {
             for (Operation *op : load->ops) {
-                if (wait->isBeforeInBlock(op))
+                Operation *anchor = movedBefore.lookup(op);
+                if ((anchor ? index.lookup(anchor) : index.lookup(op)) > index.lookup(wait)) {
                     op->moveBefore(wait);
+                    movedBefore[op] = wait;
+                }
             }
         }
         // The plan defers a load it has no room for, but a buffer it then cannot place at
