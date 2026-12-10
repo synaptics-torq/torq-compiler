@@ -14,47 +14,42 @@
 
 namespace mlir::syna::torq {
 
+static Alu::Mode opTypeToAluOpMode(torq_hl::ElementwiseOpEnum opType) {
+    switch (opType) {
+    case torq_hl::ElementwiseOpEnum::BITWISE_NOT:
+        return Alu::Mode::bitNot;
+    case torq_hl::ElementwiseOpEnum::LOGICAL_NOT:
+        return Alu::Mode::logicalNot;
+    default:
+        break;
+    }
+    llvm::errs() << "Unsupported elementwise unary op: " << opType << "\n";
+    assert(false && "Unsupported elementwise unary op");
+    return {};
+}
+
 template <>
 LogicalResult ElementWiseUnaryPattern::transform(
     torq_hl::ElementWiseUnaryOp op, PatternRewriter &rewriter
 ) const {
+    struct In : Vectorized {
+        enum { NonDenseDims };
+    };
 
-    auto input_type = llvm::cast<MemRefType>(op.getInput().getType());
-    auto input_shape = input_type.getShape();
-    assert(input_shape.size() > 0);
-
-    Alu::Mode aluMode = Alu::Mode::acc;
-    torq_hl::ElementwiseOpEnum opType = op.getOpType();
-
-    if (opType == torq_hl::ElementwiseOpEnum::BITWISE_NOT) {
-        aluMode = Alu::Mode::bitNot;
-    }
-    else if (opType == torq_hl::ElementwiseOpEnum::LOGICAL_NOT) {
-        aluMode = Alu::Mode::logicalNot;
-    }
-    else {
-        llvm::errs() << "Unsupported elementwise unary  op: " << opType << "\n";
-        return failure();
-    }
-
-    Slice slice(std::string("Eltwise-") + std::string(stringifyElementwiseOpEnum(opType)));
     LData input(op.getInput());
     LData output(op.getInit());
-    if (input.denseDims() != (int)input.dims().size() ||
-        output.denseDims() != (int)output.dims().size()) {
-        return op.emitError("elementwise unary input and output must be dense");
-    }
 
-    // Process the data as a flat array of blocks; the last block is read and written whole
-    int blockSize = slice.act.width(input.elementType());
-    input.fuse(input.dims().size()).forceReshapeDim(-1, {-1, blockSize});
-    output.fuse(output.dims().size()).forceReshapeDim(-1, {-1, blockSize});
+    Slice slice(std::string("Eltwise-") + std::string(stringifyElementwiseOpEnum(op.getOpType())));
+    int vectorSize = slice.act.width(input.elementType());
+    input.fuse(std::min(input.denseDims(), output.denseDims())).vectorize(vectorSize);
 
-    For(auto b = slice.iterate(input.dim(0))) {
-        IData idata = slice.iram.load(input[b]);
-        PData pdata = slice.alu.accumulate(idata, aluMode);
-        QData res = slice.act.load(pdata);
-        slice.store(output[b], res);
+    For(auto ndd = slice.iterate(input.dims(In::NonDenseDims, In::Vectors))) {
+        For(auto iv = slice.iterate(input.dim(In::Vectors))) {
+            IData idata = slice.iram.load(input[ndd][iv]);
+            PData pdata = slice.alu.accumulate(idata, opTypeToAluOpMode(op.getOpType()));
+            QData res = slice.act.load(pdata);
+            slice.append(output[ndd], res);
+        }
     }
 
     rewriter.replaceOp(op, slice.createOp(rewriter, op.getLoc()));

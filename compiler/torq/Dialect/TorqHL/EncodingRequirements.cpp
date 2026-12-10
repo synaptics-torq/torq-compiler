@@ -299,20 +299,6 @@ KernelEncoding ElementWiseShiftOp::getKernelEncoding() {
     return encoding;
 }
 
-template <typename ActOp> static KernelEncoding getActLikeEncoding(ActOp op) {
-
-#if 0
-    // FIXME: this must be enabled (currently disabled as it crashes FoldUselessConvertPattern)
-    auto inputEnc = denseEncoding(rewriter.getContext(), resultType.getShape());
-    inEncoding = {
-        {op.getInputMutable().getOperandNumber(), inputEnc},
-    };
-#endif
-
-    // Just adds padding to the size of the out vector.
-    return {{}, {{}, 64}};
-}
-
 KernelEncoding MulOp::getKernelEncoding() { return getNoEncoding(); }
 
 KernelEncoding MatMulOp::getKernelEncoding() { return getNoEncoding(); }
@@ -382,7 +368,7 @@ KernelEncoding FullyConnectedOp::getKernelEncoding() { return getNoEncoding(); }
 
 KernelEncoding ActOp::getKernelEncoding() { return getNoEncoding(); }
 
-KernelEncoding ElementWiseUnaryOp::getKernelEncoding() { return getActLikeEncoding(*this); }
+KernelEncoding ElementWiseUnaryOp::getKernelEncoding() { return getNoEncoding(); }
 
 KernelEncoding FMAOp::getKernelEncoding() { return getNoEncoding(); }
 
