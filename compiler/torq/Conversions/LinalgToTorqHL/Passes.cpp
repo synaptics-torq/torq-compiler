@@ -263,8 +263,15 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createLinalgToTorqHLConversi
 
 class LinalgToTorqHLPreConversionPass
     : public impl::LinalgToTorqHLPreConversionBase<LinalgToTorqHLPreConversionPass> {
+    // The canonicalizer run after the conversions. A member pipeline is initialized once (its
+    // canonicalization patterns collected and frozen), not on every run: the tile-fit probes of
+    // TileAndFuse run this pass thousands of times.
+    mlir::OpPassManager localPm_;
+
   public:
-    using LinalgToTorqHLPreConversionBase::LinalgToTorqHLPreConversionBase;
+    LinalgToTorqHLPreConversionPass() { localPm_.addPass(mlir::createCanonicalizerPass()); }
+    LinalgToTorqHLPreConversionPass(const LinalgToTorqHLPreConversionPass &pass)
+        : LinalgToTorqHLPreConversionBase(pass), localPm_(pass.localPm_) {}
 
     void runOnOperation() override {
         auto funcOp = getOperation();
@@ -357,9 +364,7 @@ class LinalgToTorqHLPreConversionPass
             return signalPassFailure();
         }
 
-        mlir::OpPassManager localPm;
-        localPm.addPass(mlir::createCanonicalizerPass());
-        if (failed(runPipeline(localPm, funcOp))) {
+        if (failed(runPipeline(localPm_, funcOp))) {
             return signalPassFailure();
         }
     }
