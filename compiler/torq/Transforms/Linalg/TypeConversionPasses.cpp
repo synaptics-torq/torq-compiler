@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "PassesDetail.h"
+#include "torq/Utils/ExecutorAssignment.h"
 
 #include "iree/compiler/Dialect/Util/IR/UtilOps.h"
 #include "iree/compiler/Dialect/Util/IR/UtilTypes.h"
@@ -31,8 +32,13 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/CommandLine.h"
 #include <algorithm>
 #include <cmath>
@@ -43,7 +49,8 @@ namespace mlir::syna::torq {
 namespace {
 
 static llvm::cl::opt<bool> clConvertDtypes(
-    "torq-convert-dtypes", llvm::cl::desc("Enable Torq dtype conversion passes"),
+    "torq-convert-dtypes",
+    llvm::cl::desc("Narrow Torq dtypes, preserving operations mapped to CSS or Host"),
     llvm::cl::init(false)
 );
 
@@ -79,8 +86,70 @@ Type cloneTypeWithElementType(Type type, Type elementType) {
     return elementType;
 }
 
-/// Shared materialization helper for float conversions.
-Value convertRankedFloat(OpBuilder &builder, Type type, ValueRange inputs, Location loc) {
+/// Creates a constant of `type` (a scalar or a statically shaped tensor) holding `value`, or
+/// returns null when `type` has a dynamic shape.
+template <typename ValueTy>
+Value createSplatConstant(OpBuilder &builder, Location loc, Type type, ValueTy value) {
+    Type elementType = getElementTypeOrSelf(type);
+    TypedAttr attr;
+    if (auto shaped = dyn_cast<ShapedType>(type)) {
+        if (!shaped.hasStaticShape()) {
+            return nullptr;
+        }
+        attr = DenseElementsAttr::get(shaped, ArrayRef<ValueTy>(value));
+    }
+    else if constexpr (std::is_same_v<ValueTy, APFloat>) {
+        attr = FloatAttr::get(elementType, value);
+    }
+    else {
+        attr = IntegerAttr::get(elementType, value);
+    }
+    return arith::ConstantOp::create(builder, loc, attr);
+}
+
+/// Clamps a value cast from `sourceType` to the largest finite magnitude of its float type, so
+/// values that overflowed to infinity saturate, like narrowed constants. NaN stays NaN. Clamping
+/// after the cast keeps the extra ops in the narrow type. Values that cannot overflow (from f16 to
+/// bf16, say) and values with a dynamic shape are left as they are.
+Value clampToLargestFinite(OpBuilder &builder, Location loc, Value value, FloatType sourceType) {
+    Type type = value.getType();
+    const auto &semantics = cast<FloatType>(getElementTypeOrSelf(type)).getFloatSemantics();
+    APFloat sourceLargest = APFloat::getLargest(sourceType.getFloatSemantics());
+    bool losesInfo = false;
+    if (!(sourceLargest.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo) &
+          APFloat::opOverflow)) {
+        return value;
+    }
+    Value upper = createSplatConstant(builder, loc, type, APFloat::getLargest(semantics, false));
+    Value lower = createSplatConstant(builder, loc, type, APFloat::getLargest(semantics, true));
+    if (!upper || !lower) {
+        return value;
+    }
+    Value clamped = arith::MinimumFOp::create(builder, loc, value, upper);
+    return arith::MaximumFOp::create(builder, loc, clamped, lower);
+}
+
+/// Clamps an integer value to the signed range of `width` bits, so that truncating it to that
+/// width saturates, like narrowed constants. Values with a dynamic shape are left as they are.
+Value saturateToSignedWidth(OpBuilder &builder, Location loc, Value value, unsigned width) {
+    Type type = value.getType();
+    unsigned sourceWidth = getElementTypeOrSelf(type).getIntOrFloatBitWidth();
+    APInt max = APInt::getSignedMaxValue(width).sext(sourceWidth);
+    APInt min = APInt::getSignedMinValue(width).sext(sourceWidth);
+    Value upper = createSplatConstant(builder, loc, type, max);
+    Value lower = createSplatConstant(builder, loc, type, min);
+    if (!upper || !lower) {
+        return value;
+    }
+    Value clamped = arith::MinSIOp::create(builder, loc, value, upper);
+    return arith::MaxSIOp::create(builder, loc, clamped, lower);
+}
+
+/// Shared materialization helper for float conversions. With `saturate`, a narrowing cast clamps
+/// its result to the largest finite magnitude of the target type.
+Value convertRankedFloat(
+    OpBuilder &builder, Type type, ValueRange inputs, Location loc, bool saturate = false
+) {
     Type elementType = getElementTypeOrSelf(type);
     Type inputElementType = getElementTypeOrSelf(inputs[0].getType());
     if (!isa<FloatType>(elementType) || !isa<FloatType>(inputElementType)) {
@@ -92,7 +161,9 @@ Value convertRankedFloat(OpBuilder &builder, Type type, ValueRange inputs, Locat
     }
 
     if (inputElementType.getIntOrFloatBitWidth() > elementType.getIntOrFloatBitWidth()) {
-        return arith::TruncFOp::create(builder, loc, type, inputs[0]);
+        Value narrowed = arith::TruncFOp::create(builder, loc, type, inputs[0]);
+        auto sourceType = cast<FloatType>(inputElementType);
+        return saturate ? clampToLargestFinite(builder, loc, narrowed, sourceType) : narrowed;
     }
 
     if (inputElementType.getIntOrFloatBitWidth() < elementType.getIntOrFloatBitWidth()) {
@@ -105,14 +176,19 @@ Value convertRankedFloat(OpBuilder &builder, Type type, ValueRange inputs, Locat
         Type f32ElementType = Float32Type::get(builder.getContext());
         Type f32Type = cloneTypeWithElementType(type, f32ElementType);
         Value extended = arith::ExtFOp::create(builder, loc, f32Type, inputs[0], nullptr);
-        return arith::TruncFOp::create(builder, loc, type, extended);
+        Value narrowed = arith::TruncFOp::create(builder, loc, type, extended);
+        auto sourceType = cast<FloatType>(inputElementType);
+        return saturate ? clampToLargestFinite(builder, loc, narrowed, sourceType) : narrowed;
     }
 
     return nullptr;
 }
 
-/// Shared materialization helper for integer conversions.
-Value convertRankedInteger(OpBuilder &builder, Type type, ValueRange inputs, Location loc) {
+/// Shared materialization helper for integer conversions. With `saturate`, a narrowing cast
+/// saturates to the signed range of the target type instead of wrapping.
+Value convertRankedInteger(
+    OpBuilder &builder, Type type, ValueRange inputs, Location loc, bool saturate = false
+) {
     Type elementType = getElementTypeOrSelf(type);
     Type inputElementType = getElementTypeOrSelf(inputs[0].getType());
     if (!isa<IntegerType>(elementType) || !isa<IntegerType>(inputElementType)) {
@@ -123,7 +199,9 @@ Value convertRankedInteger(OpBuilder &builder, Type type, ValueRange inputs, Loc
     int64_t inWidth = cast<IntegerType>(inputElementType).getWidth();
     int64_t outWidth = cast<IntegerType>(elementType).getWidth();
     if (inWidth > outWidth) {
-        return arith::TruncIOp::create(builder, loc, type, inputs[0]);
+        Value input =
+            saturate ? saturateToSignedWidth(builder, loc, inputs[0], outWidth) : inputs[0];
+        return arith::TruncIOp::create(builder, loc, type, input);
     }
     if (inWidth < outWidth) {
         if (isUnsigned)
@@ -137,8 +215,13 @@ Value convertRankedInteger(OpBuilder &builder, Type type, ValueRange inputs, Loc
 
 /// Declares an op legal iff all observable types (operands, results, regions, signatures) are
 /// legal.
-void markAllTypesLegal(ConversionTarget &target, TypeConverter &tc) {
+void markAllTypesLegal(
+    ConversionTarget &target, TypeConverter &tc, const DenseSet<Operation *> &keepTypes
+) {
     target.markUnknownOpDynamicallyLegal([&](Operation *op) {
+        if (keepTypes.contains(op)) {
+            return true;
+        }
         if (auto g = dyn_cast<iree_compiler::IREE::Util::GlobalOpInterface>(op)) {
             return tc.isLegal(g.getGlobalType());
         }
@@ -298,72 +381,65 @@ LogicalResult addBoundaryCasts(func::FuncOp funcOp, FunctionType originalType, T
     return success();
 }
 
-/// Base type converter used for primitive element changes.
-template <typename SourceType, typename TargetType>
-struct PrimitiveTypeConverter : public TypeConverter {
-    PrimitiveTypeConverter() {
-        addConversion([](Type type) { return type; });
-        addConversion([&](SourceType type) -> Type {
-            if (!isSourceType(type)) {
-                return type;
+/// Check the result of each actual conversion and optionally collect finite rounding metrics.
+struct FloatNarrowingReport {
+    double maxAbs = 0, sumAbs = 0, sumSquared = 0, maxRel = 0, maxMagnitude = 0;
+    size_t values = 0, sourceNonFinite = 0, clamped = 0;
+
+    APFloat narrow(const APFloat &source, FloatType target, size_t count) {
+        const auto &semantics = target.getFloatSemantics();
+        APFloat result = source;
+        bool losesInfo = false;
+        auto status = result.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+
+        values += count;
+        if (!source.isFinite()) {
+            sourceNonFinite += count;
+            return result;
+        }
+        if (status & APFloat::opOverflow) {
+            clamped += count;
+            result = APFloat::getLargest(semantics, source.isNegative());
+        }
+        if (clReportDtypeConversion) {
+            double original = source.convertToDouble();
+            double error = std::abs(original - result.convertToDouble());
+            maxMagnitude = std::max(maxMagnitude, std::abs(original));
+            maxAbs = std::max(maxAbs, error);
+            sumAbs += count * error;
+            sumSquared += count * error * error;
+            if (original != 0) {
+                maxRel = std::max(maxRel, error / std::abs(original));
             }
-            return getTargetType(type);
-        });
-        addConversion([&](ComplexType type) {
-            return ComplexType::get(convertType(type.getElementType()));
-        });
-        addConversion([&](RankedTensorType type) {
-            return RankedTensorType::get(
-                type.getShape(), convertType(type.getElementType()), type.getEncoding()
-            );
-        });
-        addConversion([&](VectorType type) {
-            return VectorType::get(type.getShape(), convertType(type.getElementType()));
-        });
-        addConversion([&](iree_compiler::IREE::Util::PtrType ptrType) {
-            return iree_compiler::IREE::Util::PtrType::get(convertType(ptrType.getTargetType()));
-        });
+        }
+        return result;
     }
 
-    virtual ~PrimitiveTypeConverter() = default;
-
-    virtual bool isSourceType(SourceType type) { return true; }
-    virtual Type getTargetType(SourceType type) = 0;
+    void emit(Location loc, FloatType target) const {
+        // NaN and infinities are kept as they are (a max reduction starts from -inf, for
+        // example), so only clamping is worth a warning. The report counts them.
+        if (clamped) {
+            emitWarning(loc) << "narrowing floating-point constant to " << target
+                             << " clamps overflow to the largest finite magnitude: "
+                             << "non-finite source values=" << sourceNonFinite
+                             << ", clamped finite values=" << clamped;
+        }
+        if (!clReportDtypeConversion) {
+            return;
+        }
+        size_t finite = values - sourceNonFinite;
+        emitRemark(loc) << "constant " << target << ": values=" << values
+                        << " max_abs_error=" << maxAbs
+                        << " mean_abs_error=" << (finite ? sumAbs / finite : 0)
+                        << " rmse=" << (finite ? std::sqrt(sumSquared / finite) : 0)
+                        << " max_rel_error=" << maxRel << " non_finite=" << sourceNonFinite;
+        if (clDtypeReportMaxFloat.getValue() > 0 &&
+            maxMagnitude > clDtypeReportMaxFloat.getValue()) {
+            emitWarning(loc) << "constant magnitude " << maxMagnitude << " exceeds "
+                             << "--torq-dtype-max-float=" << clDtypeReportMaxFloat.getValue();
+        }
+    }
 };
-
-/// Reports rounding error for finite values of a float constant.
-template <typename ValueRange, typename Narrow>
-void reportFloatNarrowing(Location loc, ValueRange values, Type newElemTy, Narrow narrow) {
-    double maxAbsError = 0, sumAbsError = 0, sumSquaredError = 0, maxRelError = 0;
-    double maxMagnitude = 0;
-    size_t count = 0, nonFinite = 0;
-    for (const APFloat &src : values) {
-        ++count;
-        if (!src.isFinite()) {
-            ++nonFinite;
-            continue;
-        }
-        double original = src.convertToDouble();
-        double error = std::abs(original - narrow(src).convertToDouble());
-        maxMagnitude = std::max(maxMagnitude, std::abs(original));
-        maxAbsError = std::max(maxAbsError, error);
-        sumAbsError += error;
-        sumSquaredError += error * error;
-        if (original != 0) {
-            maxRelError = std::max(maxRelError, error / std::abs(original));
-        }
-    }
-    size_t finite = count - nonFinite;
-    emitRemark(loc) << "constant " << newElemTy << ": values=" << count
-                    << " max_abs_error=" << maxAbsError
-                    << " mean_abs_error=" << (finite ? sumAbsError / finite : 0)
-                    << " rmse=" << (finite ? std::sqrt(sumSquaredError / finite) : 0)
-                    << " max_rel_error=" << maxRelError << " non_finite=" << nonFinite;
-    if (clDtypeReportMaxFloat.getValue() > 0 && maxMagnitude > clDtypeReportMaxFloat.getValue()) {
-        emitWarning(loc) << "constant magnitude " << maxMagnitude << " exceeds "
-                         << "--torq-dtype-max-float=" << clDtypeReportMaxFloat.getValue();
-    }
-}
 
 /// True for the source width's INT_MIN, INT_MAX and -INT_MAX, which exported graphs use to mean
 /// "the most" in either direction.
@@ -453,45 +529,22 @@ Attribute convertConstantAttribute(Location loc, Attribute oldAttr, const TypeCo
                 return saturated;
             }
 
-            if (isa<FloatAttr, DenseFPElementsAttr>(typedAttr)) {
-                auto newElemTy = cast<FloatType>(getElementTypeOrSelf(newType));
-                const auto &sem = newElemTy.getFloatSemantics();
-                bool overflow = false;
-                auto narrow = [&](const APFloat &src) {
-                    APFloat value = src;
-                    bool losesInfo = false;
-                    if (value.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo) &
-                        APFloat::opOverflow) {
-                        overflow = true;
-                        return APFloat::getLargest(sem, src.isNegative());
-                    }
-                    return value;
-                };
-
-                Attribute result;
-                if (auto floatAttr = dyn_cast<FloatAttr>(typedAttr)) {
-                    APFloat src = floatAttr.getValue();
-                    result = FloatAttr::get(newElemTy, narrow(src));
-                    if (clReportDtypeConversion) {
-                        reportFloatNarrowing(loc, ArrayRef(src), newElemTy, narrow);
-                    }
-                }
-                else {
-                    auto denseAttr = cast<DenseFPElementsAttr>(typedAttr);
-                    result = denseAttr.mapValues(newElemTy, [&](const APFloat &src) {
-                        return narrow(src).bitcastToAPInt();
-                    });
-                    if (clReportDtypeConversion) {
-                        reportFloatNarrowing(
-                            loc, denseAttr.getValues<APFloat>(), newElemTy, narrow
-                        );
-                    }
-                }
-                if (overflow) {
-                    emitWarning(loc) << "narrowing floating-point constant to " << newElemTy
-                                     << " clamps overflow to the largest finite magnitude";
-                }
-                return result;
+            if (auto floatAttr = dyn_cast<FloatAttr>(typedAttr)) {
+                auto newFloatTy = cast<FloatType>(newType);
+                FloatNarrowingReport report;
+                APFloat value = report.narrow(floatAttr.getValue(), newFloatTy, 1);
+                report.emit(loc, newFloatTy);
+                return FloatAttr::get(newFloatTy, value);
+            }
+            if (auto denseAttr = dyn_cast<DenseFPElementsAttr>(typedAttr)) {
+                auto newElemTy = cast<FloatType>(cast<ShapedType>(newType).getElementType());
+                FloatNarrowingReport report;
+                size_t count = denseAttr.isSplat() ? denseAttr.getNumElements() : 1;
+                auto converted = denseAttr.mapValues(newElemTy, [&](const APFloat &source) {
+                    return report.narrow(source, newElemTy, count).bitcastToAPInt();
+                });
+                report.emit(loc, newElemTy);
+                return converted;
             }
         }
     }
@@ -610,25 +663,28 @@ struct ConvertTypeSensitiveArithCastOp : public OpConversionPattern<OpTy> {
     }
 };
 
-using CastPatternInserter = function_ref<void(RewritePatternSet &, TypeConverter &, MLIRContext *)>;
-
-/// Shared driver for whole-op primitive type conversion passes.
-///
-/// Applies generic cloning, cast normalization, signature rewriting, and dynamic legality.
-LogicalResult runTypeConversion(
-    Operation *op, TypeConverter &tc, CastPatternInserter addCasts,
-    bool preserveIO = !clConvertIODType
-) {
+/// Converts primitive element types, including casts, signatures, and region arguments.
+LogicalResult
+runTypeConversion(Operation *op, TypeConverter &tc, const DenseSet<Operation *> &keepTypes) {
     MLIRContext *ctx = op->getContext();
-    SmallVector<PreservedIOFuncInfo> preservedIO;
-    ModuleOp module = dyn_cast<ModuleOp>(op);
-    if (preserveIO) {
-        collectPreservedIO(op, preservedIO);
-    }
-
     RewritePatternSet patterns(ctx);
     patterns.insert<GenericTypeConversionPattern>(ctx, tc);
-    addCasts(patterns, tc, ctx);
+    patterns
+        .insert<ConvertFloatArithCastOp<arith::TruncFOp>, ConvertFloatArithCastOp<arith::ExtFOp>>(
+            tc, ctx
+        );
+    patterns.insert<
+        ConvertTypeSensitiveArithCastOp<arith::TruncIOp, IntegerType, std::greater<unsigned>>>(
+        tc, ctx
+    );
+    patterns
+        .insert<ConvertTypeSensitiveArithCastOp<arith::ExtUIOp, IntegerType, std::less<unsigned>>>(
+            tc, ctx
+        );
+    patterns
+        .insert<ConvertTypeSensitiveArithCastOp<arith::ExtSIOp, IntegerType, std::less<unsigned>>>(
+            tc, ctx
+        );
     populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, tc);
     populateFunctionOpInterfaceTypeConversionPattern<iree_compiler::IREE::Util::InitializerOp>(
         patterns, tc
@@ -637,58 +693,12 @@ LogicalResult runTypeConversion(
         patterns, tc
     );
     ConversionTarget target(*ctx);
-    markAllTypesLegal(target, tc);
-    LogicalResult conversionResult = applyFullConversion(op, target, std::move(patterns));
-    if (failed(conversionResult) || preservedIO.empty()) {
-        return conversionResult;
-    }
-
-    for (const auto &ioInfo : preservedIO) {
-        func::FuncOp funcOp = module.lookupSymbol<func::FuncOp>(ioInfo.name.getValue());
-        if (!funcOp) {
-            return op->emitError("failed to locate function after type conversion: ")
-                   << ioInfo.name;
-        }
-        if (failed(addBoundaryCasts(funcOp, ioInfo.originalType, tc))) {
-            return failure();
-        }
-    }
-
-    return success();
+    markAllTypesLegal(target, tc, keepTypes);
+    return applyFullConversion(op, target, std::move(patterns));
 }
 
-LogicalResult
-runFloatConversion(Operation *op, TypeConverter &tc, bool preserveIO = !clConvertIODType) {
-    return runTypeConversion(
-        op, tc,
-        [](RewritePatternSet &p, TypeConverter &tc, MLIRContext *ctx) {
-            p.insert<
-                ConvertFloatArithCastOp<arith::TruncFOp>, ConvertFloatArithCastOp<arith::ExtFOp>>(
-                tc, ctx
-            );
-        },
-        preserveIO
-    );
-}
-
-template <typename SourceType, typename TargetType>
-struct FloatTypeConverter : public PrimitiveTypeConverter<SourceType, TargetType> {
-    explicit FloatTypeConverter() {
-        this->addSourceMaterialization(convertRankedFloat);
-        this->addTargetMaterialization(convertRankedFloat);
-    }
-};
-
-template <typename SourceType, typename TargetType>
-struct IntegerTypeConverter : public PrimitiveTypeConverter<SourceType, TargetType> {
-    explicit IntegerTypeConverter() {
-        this->addSourceMaterialization(convertRankedInteger);
-        this->addTargetMaterialization(convertRankedInteger);
-    }
-};
-
-struct ConvertDTypesBoundaryConverter : public TypeConverter {
-    ConvertDTypesBoundaryConverter() {
+struct ConvertDTypesConverter : public TypeConverter {
+    explicit ConvertDTypesConverter(bool mixedPrecision) {
         addConversion([](Type type) { return type; });
         addConversion([](Float16Type type) -> Type {
             return BFloat16Type::get(type.getContext());
@@ -719,43 +729,213 @@ struct ConvertDTypesBoundaryConverter : public TypeConverter {
         addConversion([&](iree_compiler::IREE::Util::PtrType ptrType) {
             return iree_compiler::IREE::Util::PtrType::get(convertType(ptrType.getTargetType()));
         });
-        addSourceMaterialization(convertRankedFloat);
-        addTargetMaterialization(convertRankedFloat);
-        addSourceMaterialization(convertRankedInteger);
-        addTargetMaterialization(convertRankedInteger);
+        auto boundaryLocation = [mixedPrecision](Location loc) -> Location {
+            // Location-based assignments apply to the original operations.
+            if (mixedPrecision) {
+                return NameLoc::get(StringAttr::get(loc.getContext(), kDtypeBoundaryLocName), loc);
+            }
+            return loc;
+        };
+        // A computed value that is narrowed between kept and converted ops saturates, like a
+        // narrowed constant: a -FLT_MAX mask must not become -inf, nor INT64_MAX become -1.
+        // Public inputs are cast as without an executor map.
+        auto saturates = [mixedPrecision](ValueRange v) {
+            return mixedPrecision && v[0].getDefiningOp();
+        };
+        auto floatCast = [=](OpBuilder &b, Type t, ValueRange v, Location loc) {
+            return convertRankedFloat(b, t, v, boundaryLocation(loc), saturates(v));
+        };
+        auto intCast = [=](OpBuilder &b, Type t, ValueRange v, Location loc) {
+            return convertRankedInteger(b, t, v, boundaryLocation(loc), saturates(v));
+        };
+        addSourceMaterialization(floatCast);
+        addTargetMaterialization(floatCast);
+        addSourceMaterialization(intCast);
+        addTargetMaterialization(intCast);
     }
 };
 
-/// Demotes f32 element types to bf16 element types.
-struct DemoteF32ToBF16Converter : public FloatTypeConverter<Float32Type, BFloat16Type> {
-    Type getTargetType(Float32Type type) override { return BFloat16Type::get(type.getContext()); }
-};
+/// True for constants and for ops that only create, fill, reshape or slice a tensor. Helpers are
+/// not matched by location: CSE merges identical helpers of different source ops, so the location
+/// of a helper does not tell which executor uses it. A helper stays wide when a kept op uses it.
+bool isTensorHelperOp(Operation *op) {
+    return op->hasTrait<OpTrait::ConstantLike>() ||
+           isa<tensor::EmptyOp, linalg::FillOp, tensor::CastOp, tensor::CollapseShapeOp,
+               tensor::ExpandShapeOp, tensor::ExtractSliceOp, tensor::ReshapeOp>(op);
+}
 
-/// Converts f16 element types to bf16 element types.
-struct ConvertF16ToBF16Converter : public FloatTypeConverter<Float16Type, BFloat16Type> {
-    Type getTargetType(Float16Type type) override { return BFloat16Type::get(type.getContext()); }
-};
+bool hasComplexValues(Operation *op) {
+    auto isComplex = [](Type type) { return isa<ComplexType>(getElementTypeOrSelf(type)); };
+    return llvm::any_of(op->getOperandTypes(), isComplex) ||
+           llvm::any_of(op->getResultTypes(), isComplex);
+}
 
-/// Demotes i64 element types to i32 element types.
-struct DemoteI64ToI32Converter : public IntegerTypeConverter<IntegerType, IntegerType> {
-    // Restrict to signless i64: arith trunci/extsi/extui require signless operands, so
-    // converting signed/unsigned i64 would materialize invalid casts.
-    bool isSourceType(IntegerType type) override { return type.isSignlessInteger(64); }
-    Type getTargetType(IntegerType type) override {
-        return IntegerType::get(type.getContext(), 32, type.getSignedness());
+bool hasRankedTensorValues(Operation *op) {
+    return llvm::any_of(op->getOperandTypes(), llvm::IsaPred<RankedTensorType>) ||
+           llvm::any_of(op->getResultTypes(), llvm::IsaPred<RankedTensorType>);
+}
+
+/// True when `op` can keep its original types. Executor assignment only assigns linalg and tensor
+/// ops (tensor elementwise ops are lowered to linalg before it runs), and the casts at the
+/// boundary of kept ops do not handle complex values.
+bool canPreserveMappedOp(Operation *op) {
+    if (hasComplexValues(op)) {
+        return false;
     }
+    StringRef dialect = op->getName().getDialectNamespace();
+    return dialect == "linalg" || dialect == "tensor" ||
+           (OpTrait::hasElementwiseMappableTraits(op) &&
+            llvm::any_of(op->getOperandTypes(), llvm::IsaPred<RankedTensorType>));
+}
+
+void keepOpAndRegion(Operation *op, DenseSet<Operation *> &keepTypes) {
+    op->walk([&](Operation *nested) { keepTypes.insert(nested); });
+}
+
+/// The ops at CSS/Host locations of the executor map, sorted by what the conversion does with them.
+struct MappedOps {
+    SmallVector<Operation *> kept;                                // keep their original types
+    llvm::MapVector<StringRef, SmallVector<Operation *>> notKept; // tensor ops that cannot
+    llvm::StringSet<> foundLocations, keptLocations;
 };
 
-void addIntegerCastPatterns(RewritePatternSet &p, TypeConverter &tc, MLIRContext *ctx) {
-    p.insert<ConvertTypeSensitiveArithCastOp<arith::TruncIOp, IntegerType, std::greater<unsigned>>>(
-        tc, ctx
-    );
-    p.insert<ConvertTypeSensitiveArithCastOp<arith::ExtUIOp, IntegerType, std::less<unsigned>>>(
-        tc, ctx
-    );
-    p.insert<ConvertTypeSensitiveArithCastOp<arith::ExtSIOp, IntegerType, std::less<unsigned>>>(
-        tc, ctx
-    );
+/// Records `op` in `mapped` when the executor map assigns its location to CSS or Host. Skips the
+/// regions of the ops it records.
+WalkResult recordMappedOp(Operation *op, const ExecutorMap &executorMap, MappedOps &mapped) {
+    if (op->hasTrait<OpTrait::IsTerminator>()) {
+        return WalkResult::advance();
+    }
+    auto entry = executorMap.find(extractExecutorLocationKey(op->getLoc()));
+    if (entry == executorMap.end() || entry->second == torq_hl::Executor::Slice) {
+        return WalkResult::advance();
+    }
+    StringRef location = entry->first;
+    mapped.foundLocations.insert(location);
+    if (isTensorHelperOp(op)) {
+        // Kept by keepDependencies when a kept op uses it.
+        return WalkResult::advance();
+    }
+    if (canPreserveMappedOp(op)) {
+        mapped.keptLocations.insert(location);
+        mapped.kept.push_back(op);
+        return WalkResult::skip();
+    }
+    if (hasRankedTensorValues(op)) {
+        mapped.notKept[location].push_back(op);
+        return WalkResult::skip();
+    }
+    return WalkResult::advance();
+}
+
+/// Reports the CSS/Host locations whose ops keep their types, the tensor ops at CSS/Host locations
+/// that cannot keep them, and the CSS/Host locations that match no op.
+void reportMappedLocations(
+    ModuleOp module, const ExecutorMap &executorMap, const MappedOps &mapped
+) {
+    SmallVector<StringRef> keptLocations, unmatchedLocations;
+    for (const auto &[location, executor] : executorMap) {
+        if (executor == torq_hl::Executor::Slice) {
+            continue;
+        }
+        if (mapped.keptLocations.contains(location)) {
+            keptLocations.push_back(location);
+        }
+        else if (!mapped.foundLocations.contains(location)) {
+            // Discovery reports also use bare op names when there is no source location.
+            auto [line, column] = StringRef(location).split(':');
+            unsigned number;
+            if (!line.getAsInteger(10, number) && !column.getAsInteger(10, number)) {
+                unmatchedLocations.push_back(location);
+            }
+        }
+    }
+    if (!keptLocations.empty()) {
+        llvm::sort(keptLocations);
+        emitRemark(module.getLoc()) << "preserving original dtypes at CSS/Host locations "
+                                    << llvm::join(keptLocations, ", ");
+    }
+    for (const auto &[location, ops] : mapped.notKept) {
+        llvm::SetVector<StringRef> names;
+        for (Operation *op : ops) {
+            names.insert(op->getName().getStringRef());
+        }
+        emitWarning(ops.front()->getLoc())
+            << "cannot preserve the original dtypes of " << llvm::join(names, ", ")
+            << " at CSS/Host location " << location
+            << ": only linalg, tensor and elementwise ops without complex values keep them";
+    }
+    if (!unmatchedLocations.empty()) {
+        llvm::sort(unmatchedLocations);
+        emitWarning(module.getLoc())
+            << "CSS/Host executor map locations unmatched before dtype conversion: "
+            << llvm::join(unmatchedLocations, ", ");
+    }
+}
+
+/// Finds the ops at CSS/Host locations of the executor map that keep their original types.
+/// Helpers at those locations are left to keepDependencies.
+SmallVector<Operation *> findMappedOps(ModuleOp module, const ExecutorMap &executorMap) {
+    if (executorMap.empty()) {
+        return {};
+    }
+    MappedOps mapped;
+    module.walk<WalkOrder::PreOrder>([&](Operation *op) {
+        return recordMappedOp(op, executorMap, mapped);
+    });
+    reportMappedLocations(module, executorMap, mapped);
+    return std::move(mapped.kept);
+}
+
+/// Collects, users last, the helpers that `op` and its regions use and that are not kept yet.
+/// Stops at other ops, which produce their own converted types, and at helpers that the executor
+/// map assigns to NSS.
+void collectKeptDependencies(
+    Operation *op, const ExecutorMap &executorMap, const DenseSet<Operation *> &keepTypes,
+    DenseSet<Operation *> &visited, SmallVectorImpl<Operation *> &dependencies
+) {
+    op->walk([&](Operation *nested) {
+        for (Value operand : nested->getOperands()) {
+            Operation *def = operand.getDefiningOp();
+            if (!def || keepTypes.contains(def) || !isTensorHelperOp(def) ||
+                !visited.insert(def).second) {
+                continue;
+            }
+            auto entry = executorMap.find(extractExecutorLocationKey(def->getLoc()));
+            if (entry != executorMap.end() && entry->second == torq_hl::Executor::Slice) {
+                continue;
+            }
+            collectKeptDependencies(def, executorMap, keepTypes, visited, dependencies);
+            dependencies.push_back(def);
+        }
+    });
+}
+
+/// Keeps wide the helpers that the kept ops use. A helper that converted ops use too is cloned:
+/// the kept ops use the wide clone, the converted ops the original.
+void keepDependencies(
+    ArrayRef<Operation *> mapped, const ExecutorMap &executorMap, DenseSet<Operation *> &keepTypes
+) {
+    SmallVector<Operation *> dependencies;
+    DenseSet<Operation *> visited;
+    for (Operation *op : mapped) {
+        collectKeptDependencies(op, executorMap, keepTypes, visited, dependencies);
+    }
+    // Visit users first so that narrow users still see the original narrowing path. In
+    // particular, a shared constant must still use nearest-even rounding or saturation.
+    for (Operation *op : llvm::reverse(dependencies)) {
+        if (llvm::any_of(op->getUses(), [&](OpOperand &use) {
+                return !keepTypes.contains(use.getOwner());
+            })) {
+            Operation *wide = OpBuilder(op).clone(*op);
+            for (auto [original, preserved] : llvm::zip(op->getResults(), wide->getResults())) {
+                original.replaceUsesWithIf(preserved, [&](OpOperand &use) {
+                    return keepTypes.contains(use.getOwner());
+                });
+            }
+            op = wide;
+        }
+        keepOpAndRegion(op, keepTypes);
+    }
 }
 
 class TorqConvertAllDTypesPass : public impl::TorqConvertAllDTypesBase<TorqConvertAllDTypesPass> {
@@ -764,29 +944,46 @@ class TorqConvertAllDTypesPass : public impl::TorqConvertAllDTypesBase<TorqConve
 
     void runOnOperation() override {
         ModuleOp module = getOperation();
+        auto executorMap = loadExecutorMap(getExecutorMapPath());
+        if (failed(executorMap)) {
+            return signalPassFailure();
+        }
+        SmallVector<Operation *> mapped = findMappedOps(module, *executorMap);
+        bool mixedPrecision = !mapped.empty();
+        DenseSet<Operation *> keepTypes;
+        for (Operation *op : mapped) {
+            keepOpAndRegion(op, keepTypes);
+        }
         SmallVector<PreservedIOFuncInfo> preservedIO;
         if (!clConvertIODType) {
             collectPreservedIO(module, preservedIO);
+            if (mixedPrecision) {
+                // Keep the public signature during conversion so wide consumers can use
+                // the original arguments and return their results directly. Keep the returns
+                // before the dependencies, so that a helper returned by a function and used by a
+                // kept op is not cloned for the return.
+                for (const auto &ioInfo : preservedIO) {
+                    auto funcOp = module.lookupSymbol<func::FuncOp>(ioInfo.name.getValue());
+                    if (funcOp.isExternal()) {
+                        continue;
+                    }
+                    keepTypes.insert(funcOp);
+                    for (Block &block : funcOp.getBody()) {
+                        keepTypes.insert(block.getTerminator());
+                    }
+                }
+                preservedIO.clear();
+            }
         }
+        keepDependencies(mapped, *executorMap, keepTypes);
 
-        ConvertF16ToBF16Converter f16ToBF16Converter;
-        if (failed(runFloatConversion(module, f16ToBF16Converter, /*preserveIO=*/false))) {
+        // Convert all three types together so a materialized FP16/BF16 cast's FP32
+        // bridge does not get demoted by a later conversion.
+        ConvertDTypesConverter converter(mixedPrecision);
+        if (failed(runTypeConversion(module, converter, keepTypes))) {
             return signalPassFailure();
         }
 
-        DemoteF32ToBF16Converter f32ToBF16Converter;
-        if (failed(runFloatConversion(module, f32ToBF16Converter, /*preserveIO=*/false))) {
-            return signalPassFailure();
-        }
-
-        DemoteI64ToI32Converter i64ToI32Converter;
-        if (failed(runTypeConversion(
-                module, i64ToI32Converter, addIntegerCastPatterns, /*preserveIO=*/false
-            ))) {
-            return signalPassFailure();
-        }
-
-        ConvertDTypesBoundaryConverter boundaryConverter;
         for (const auto &ioInfo : preservedIO) {
             func::FuncOp funcOp = module.lookupSymbol<func::FuncOp>(ioInfo.name.getValue());
             if (!funcOp) {
@@ -794,7 +991,7 @@ class TorqConvertAllDTypesPass : public impl::TorqConvertAllDTypesBase<TorqConve
                     << ioInfo.name;
                 return signalPassFailure();
             }
-            if (failed(addBoundaryCasts(funcOp, ioInfo.originalType, boundaryConverter))) {
+            if (failed(addBoundaryCasts(funcOp, ioInfo.originalType, converter))) {
                 return signalPassFailure();
             }
         }

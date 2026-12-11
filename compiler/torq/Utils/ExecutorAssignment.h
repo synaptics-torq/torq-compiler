@@ -3,8 +3,16 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LogicalResult.h"
 #include "torq/Dialect/TorqHL/TorqHLAttrs.h"
+#include <unordered_map>
 
 namespace mlir::syna::torq {
+
+using ExecutorMap = std::unordered_map<std::string, torq_hl::Executor>;
+inline constexpr llvm::StringLiteral kDtypeBoundaryLocName = "dtype conversion";
+
+StringRef getExecutorMapPath();
+FailureOr<ExecutorMap> loadExecutorMap(StringRef executorMapFile);
+std::string extractExecutorLocationKey(Location loc);
 
 torq_hl::Executor getTargetExecutor(Operation *op);
 torq_hl::Executor getTargetExecutor(Operation *op, torq_hl::Executor defaultExecutor);

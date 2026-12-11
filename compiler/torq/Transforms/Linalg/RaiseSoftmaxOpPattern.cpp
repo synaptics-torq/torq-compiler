@@ -289,6 +289,16 @@ template <class T> SmallVector<Value> findElementwiseOpInputs(Value value) {
     if (!innerOp) {
         return inputs;
     }
+    // Keep executor precision boundaries outside the raised softmax.
+    auto boundary = innerOp.getLoc()->walk([](Location loc) {
+        auto nameLoc = dyn_cast<NameLoc>(loc);
+        return nameLoc && nameLoc.getName().getValue() == kDtypeBoundaryLocName
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+    });
+    if (boundary.wasInterrupted()) {
+        return inputs;
+    }
     if (innerOp->getNumOperands() != op.getNumDpsInputs()) {
         return inputs;
     }

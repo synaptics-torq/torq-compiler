@@ -6,6 +6,7 @@
 
 #include "PassesDetail.h"
 #include "TilingUtils.h"
+#include "torq/Utils/ExecutorAssignment.h"
 
 #include "torq/Codegen/BufferizationUtils.h"
 #include "torq/Codegen/PrefetchPassUtils.h"
@@ -105,11 +106,6 @@ static llvm::cl::opt<bool> clDisableSeg(
 
 llvm::cl::opt<bool> clDisableSlicing(
     "torq-disable-slicing", llvm::cl::desc("disable slicing"), llvm::cl::init(false)
-);
-
-static llvm::cl::opt<std::string> clExecutorMap(
-    "torq-executor-map",
-    llvm::cl::desc("Path to executor assignment JSON from capability profiler"), llvm::cl::init("")
 );
 
 static llvm::cl::opt<bool> clEnableTransposeOptimization(
@@ -536,8 +532,8 @@ void addPassesUpToTileAndFuse(OpPassManager &pm) {
     // After the NHWC->NCHW conversion, which expects unbroadcast elementwise operands.
     funcPm.addPass(createBroadcastElementwiseInputsPass());
 
-    if (!clExecutorMap.empty()) {
-        funcPm.addPass(createExecutorAssignmentPass(clExecutorMap));
+    if (!getExecutorMapPath().empty()) {
+        funcPm.addPass(createExecutorAssignmentPass(getExecutorMapPath()));
         funcPm.addPass(createCanonicalizerPass());
     }
 

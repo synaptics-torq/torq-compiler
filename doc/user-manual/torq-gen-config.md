@@ -670,7 +670,7 @@ To verify executor assignment in the IR:
 
 ## 5. Automatic Dtype Conversion
 
-TORQ NSS accelerator has limited FP32 support and requires BF16 (bfloat16) input for many operations. CSS and Host executors generally support FP32. `--auto-convert-dtypes` asks the compiler for the dtype conversion discovery needs, with a per-constant accuracy report for validation.
+TORQ NSS accelerator has limited FP32 support and requires BF16 (bfloat16) input for many operations. CSS and Host executors generally support FP32. `--auto-convert-dtypes` enables compile-time dtype conversion during discovery.
 
 ### Why Convert to BF16?
 
@@ -701,6 +701,8 @@ BF16 is a 16-bit floating point format with:
 
 `--torq-convert-dtypes` narrows FP32 and FP16 tensors to BF16 and INT64 tensors to INT32 in one pass; `--torq-convert-io-dtype` makes the conversion apply to the public inputs and outputs as well, instead of inserting boundary casts, so discovery evaluates the signature it will actually ship.
 
+With dtype conversion enabled, operations assigned to CSS or Host keep their original types: in the full-model compile, and in the per-layer CSS and Host tests of discovery, whose executor map assigns the layer. Per-layer NSS tests run in BF16, so the per-layer accuracy of NSS and of CSS or Host also reflects the precision difference. To keep a sensitive operation wide in the full model, select CSS or Host in the executor configuration before running it. With `--auto-convert-dtypes`, public I/O still uses the converted types.
+
 Finite constants that overflow during narrowing clamp to the largest finite value of the destination type with the original sign. The compiler warns even when the rounding report is off.
 
 In config files, use `gen_config.auto_convert_dtypes` in place of `gen_config.auto_convert_bf16` or `gen_config.auto_convert_int32`.
@@ -718,7 +720,7 @@ To see what each narrowed constant costs, add `--compiler-option=--torq-dtype-re
 | `max_rel_error` | Largest relative error after narrowing |
 | `non_finite` | Number of NaN and infinity values excluded from the error statistics |
 
-These metrics describe constant rounding only; validate end-to-end model accuracy separately with representative inputs. `--torq-dtype-max-float` (default `1e9`, `0` disables) additionally flags constants whose magnitude looks too large to be an ordinary weight. Walking every element of every weight is not free, so the report is off by default.
+Rounding metrics include clamped finite values and exclude source NaNs and infinities. The compiler warns when it clamps finite values that overflow, even when the rounding report is off; the report also counts source NaNs and infinities, which are kept unchanged. `--torq-dtype-max-float` (default `1e9`, `0` disables) flags large finite source magnitudes when the report is enabled. Validate end-to-end model accuracy with representative inputs.
 
 Discovery runs many compiles (one per layer, plus the full model), so there is no single aggregated report: when `--torq-dtype-report` is among the compiler options, each compile directory keeps the compiler's full output (remarks included) as `compile.log` next to its VMFB, also when the compile fails. Grep the logs, or a specific layer's compile directory, to read the statistics.
 

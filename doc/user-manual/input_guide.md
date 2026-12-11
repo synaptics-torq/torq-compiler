@@ -34,6 +34,10 @@ $ torq-compile model.mlir -o model.vmfb --torq-convert-dtypes
 $ torq-compile model.mlir -o model.vmfb --torq-convert-dtypes --torq-convert-io-dtype
 ```
 
+For mixed precision, combine `--torq-convert-dtypes` with `--torq-executor-map=assignments.json`. The compiler keeps the original types of linalg, tensor and elementwise operations assigned to CSS or Host, and inserts casts where their values cross into converted operations. A value narrowed by such a cast saturates like a narrowed constant: floats to the largest finite BF16 magnitude, 64-bit integers to the 32-bit range. Other operations at those locations, such as a TopK sort, are converted, with a warning. Assign sensitive operations with [torq-gen-config](torq-gen-config.md). Omit `--torq-convert-io-dtype` to keep wide model inputs available to those operations.
+
+The compiler warns when it clamps a finite float constant that overflows the target type. NaN and infinities, including intentional attention-mask values, are preserved without a warning; `--torq-dtype-report` counts them.
+
 For broader model selection and verification guidance, see {ref}`Model Selection and Verification <model-selection-and-verification>`.
 
 ## Preprocessing and Postprocessing Wrappers
