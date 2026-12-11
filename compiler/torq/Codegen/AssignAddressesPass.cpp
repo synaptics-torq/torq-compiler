@@ -431,9 +431,38 @@ static SmallVector<LramBuffer> collectLramBuffers(FunctionOpInterface funcOp) {
     return llvm::to_vector(allocToBuffer.values());
 }
 
+namespace {
+
+// The order of the ops of a block, numbered once while sinkSourceDeallocs moves deallocs:
+// Operation::isBeforeInBlock would number the whole block again after each move. Only
+// deallocs move, each to just after an op that stays, so a moved dealloc gets the odd
+// position after that op's.
+class SinkPositions {
+    llvm::DenseMap<Operation *, int64_t> positions_;
+    llvm::SmallPtrSet<Block *, 2> numbered_;
+
+  public:
+    int64_t of(Operation *op) {
+        if (numbered_.insert(op->getBlock()).second) {
+            for (auto [i, blockOp] : llvm::enumerate(*op->getBlock())) {
+                positions_[&blockOp] = 2 * static_cast<int64_t>(i);
+            }
+        }
+        return positions_.lookup(op);
+    }
+    bool isBefore(Operation *a, Operation *b) { return of(a) < of(b); }
+    void moveAfter(Operation *op, Operation *anchor) {
+        op->moveAfter(anchor);
+        positions_[op] = of(anchor) + 1;
+    }
+};
+
+} // namespace
+
 // Runs after convertVirtualToPhysicalMemRefs cloned the reloads: moving an op before it
 // would shift the op indices the schedule refers to.
 static void sinkSourceDeallocs(ArrayRef<LramBuffer> buffers) {
+    SinkPositions positions;
     for (const LramBuffer &buffer : buffers) {
         if (!buffer.fill) {
             continue;
@@ -454,12 +483,12 @@ static void sinkSourceDeallocs(ArrayRef<LramBuffer> buffers) {
         for (Operation *user : source.getUsers()) {
             Operation *ancestor = block->findAncestorOpInBlock(*user);
             if (isa<torq_hl::LoadOp>(user) && ancestor &&
-                (!lastLoad || lastLoad->isBeforeInBlock(ancestor))) {
+                (!lastLoad || positions.isBefore(lastLoad, ancestor))) {
                 lastLoad = ancestor;
             }
         }
-        if (lastLoad && sourceDealloc->isBeforeInBlock(lastLoad)) {
-            sourceDealloc->moveAfter(lastLoad);
+        if (lastLoad && positions.isBefore(sourceDealloc, lastLoad)) {
+            positions.moveAfter(sourceDealloc, lastLoad);
         }
     }
 }
@@ -1221,16 +1250,23 @@ static bool isLoadedBuffer(Value buffer) {
 }
 
 // Bytes of the computed buffers that `swaps`, scheduled at one op, swap out and load back
-// at a later op.
-static int64_t bytesSpilledComputed(ArrayRef<Swap> swaps) {
+// at a later op. `loaded` remembers isLoadedBuffer per buffer across the calls of one
+// swapTraffic, which does not change the IR.
+static int64_t bytesSpilledComputed(ArrayRef<Swap> swaps, llvm::DenseMap<Value, bool> &loaded) {
     llvm::DenseSet<Value> swappedIn;
     for (const Swap &swap : swaps)
         if (swap.kind == Swap::Kind::In)
             swappedIn.insert(swap.buffer);
+    auto isLoaded = [&](Value buffer) {
+        auto [it, inserted] = loaded.try_emplace(buffer, false);
+        if (inserted)
+            it->second = isLoadedBuffer(buffer);
+        return it->second;
+    };
     int64_t bytes = 0;
     for (const Swap &swap : swaps) {
         if (swap.kind == Swap::Kind::Out && !swappedIn.contains(swap.buffer) &&
-            !isLoadedBuffer(swap.buffer))
+            !isLoaded(swap.buffer))
             bytes += getEncodedTotalSizeBytes(swap.buffer.getType());
     }
     return bytes;
@@ -1262,6 +1298,7 @@ static SwapTraffic swapTraffic(const SwapSchedule &schedule) {
         opIndices.push_back(opIdx);
     }
     llvm::sort(opIndices);
+    llvm::DenseMap<Value, bool> loaded;
     for (OpIdx opIdx : opIndices) {
         const auto &swaps = schedule.find(opIdx)->second;
         llvm::SmallDenseSet<Value> swappedOut;
@@ -1282,7 +1319,7 @@ static SwapTraffic swapTraffic(const SwapSchedule &schedule) {
                 traffic.relocated += bytes;
             }
         }
-        traffic.spilledComputed += bytesSpilledComputed(swaps);
+        traffic.spilledComputed += bytesSpilledComputed(swaps, loaded);
     }
     return traffic;
 }

@@ -264,6 +264,13 @@ int64_t getEncodedTotalSizeElements(ShapedType type) {
                 llvm::report_fatal_error("Dynamic shapes not supported in total size computation");
             }
 
+            // An identity layout is contiguous from offset 0, so the formula below gives the
+            // element count. MLIR builds the strides of an identity layout as affine
+            // expressions, which is slow on this frequent path.
+            if (memrefType.getLayout().isIdentity()) {
+                return type.getNumElements() + encoding.getPadding();
+            }
+
             SmallVector<int64_t> strides;
             int64_t offset;
             auto ret = memrefType.getStridesAndOffset(strides, offset);
