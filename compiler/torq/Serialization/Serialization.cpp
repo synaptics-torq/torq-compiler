@@ -9,6 +9,7 @@
 #include "DescGen.h"
 
 #include "torq/Utils/EncodingUtils.h"
+#include "torq/Utils/HwInfo.h"
 #include "torq/Utils/InvocationUtils.h"
 #include "torq/Utils/MemoryUtils.h"
 #include "torq/Utils/TorqHw.h"
@@ -702,16 +703,14 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
     // ranges are known.
     SmallVector<uint8_t> data(codePtr, codePtr + codeDataRef.size());
 
-    // Only structural LRAM words get an LramDescriptor relocation: the
-    // block-link words (tag LINK_LADDR) and the chain-link stub, which is
-    // emitted after the action-order walk. The DMA XR/XW laddr words stay
-    // baked. Matching those by value is unsound: LRAM ranges are released and
-    // reused, so a data buffer can carry the same address as a descriptor entry
-    // or link target, and the word does not say which one it refers to.
-    // Descriptor regions are not moved yet, so the baked address is exact
-    // today. The stage that moves them -- the loader DMA into the next
-    // program's slot is the case to handle -- must record the allocation each
-    // word refers to instead of inferring it by value.
+    // Every LRAM word that names one of the two NSS descriptor slots gets an
+    // LramDescriptor relocation, so the runtime can move the program to the
+    // other slot at a chain boundary. The two slots are reserved at the bottom
+    // of LRAM (AssignAddressesPass) and the LRAM allocator never places data or
+    // slice code there, so a slot-base value identifies a descriptor reference;
+    // the tags (which the scanner derives from the register layout) say whether
+    // the word is an address at all. The chain-link stub is emitted after the
+    // action-order walk and recorded separately.
     for (Attribute attr : addrWords) {
         auto word = dyn_cast<torq_hl::AddrWordAttr>(attr);
         if (!word) {
@@ -776,17 +775,42 @@ LogicalResult Serializer::serializeDescriptor(torq_hl::DescriptorOp descriptorOp
             continue;
         }
 
-        bool swappable = tag == TORQ_AW_LINK_LADDR;
-        if (swappable) {
-            // addend carries the baked LRAM address; the runtime maps it
-            // to the live slot base in the 24-bit field at patch time
-            _entry->resolved.push_back(iree_hal_torq_Relocation_create(
-                _builder, segmentIndex, offset, kLramAddrMask,
-                iree_hal_torq_RelocTarget_LramDescriptor, 0, value & kLramAddrMask
-            ));
-            uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
-            memcpy(data.data() + offset, &poisoned, 4);
+        // The LRAM words a chained successor may need re-pointed: the block
+        // links, and the load/store destinations that name one of the two NSS
+        // program slots. Only the two slot bases move; a chunk is always loaded
+        // whole at a base, and the chain link and preload destinations carry a
+        // base. Anything else -- a data or slice address, or a register word the
+        // scanner cannot attribute -- stays baked. The slots are reserved at the
+        // bottom of LRAM (AssignAddressesPass, kReservedLramBytes), so no data
+        // buffer carries one of these addresses.
+        bool slotField = tag == TORQ_AW_LINK_LADDR || tag == TORQ_AW_DMA_XR_LADDR ||
+                         tag == TORQ_AW_DMA_XW_LADDR || tag == TORQ_AW_SLC_CFG;
+        uint32_t lramAddress = value & kLramAddrMask;
+        if (!slotField) {
+            continue;
         }
+        const uint32_t slotSize = (uint32_t)HwInfo::nss_max_program_size;
+        if (lramAddress != 0 && lramAddress != slotSize) {
+            // Only a slot base moves at a chain boundary. A field pointing inside a
+            // slot would stay where it is while the program around it moves, and
+            // give a wrong result: fail the compile instead.
+            if (lramAddress < 2 * slotSize) {
+                return descriptorOp.emitError()
+                       << "LRAM field at offset " << offset << " points at 0x"
+                       << llvm::utohexstr(lramAddress)
+                       << ", inside an NSS program slot but not at its base: a chained "
+                          "dispatch moved to the other slot would keep this address";
+            }
+            continue;
+        }
+        // addend carries the baked LRAM address; at load it resolves to
+        // itself, and a cross-dispatch stitch can shift it by one slot
+        _entry->resolved.push_back(iree_hal_torq_Relocation_create(
+            _builder, segmentIndex, offset, kLramAddrMask, iree_hal_torq_RelocTarget_LramDescriptor,
+            0, lramAddress
+        ));
+        uint32_t poisoned = (value & ~kLramAddrMask) | (kRelocPoisonLram | (offset & 0xFF));
+        memcpy(data.data() + offset, &poisoned, 4);
     }
 
     auto dataRef = flatbuffers_uint8_vec_create(_builder, data.data(), data.size());

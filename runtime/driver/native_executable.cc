@@ -297,6 +297,16 @@ bool iree_hal_torq_native_executable_release_npu(
     return get_torq_executable(base_value)->releaseNpu();
 }
 
+iree_status_t iree_hal_torq_native_executable_apply_slot_shift(
+    iree_hal_executable_t* base_value, uint32_t ordinal, int32_t delta) {
+    return get_torq_executable(base_value)->applySlotShift(ordinal, delta);
+}
+
+iree_status_t iree_hal_torq_native_executable_restore_slot_shift(
+    iree_hal_executable_t* base_value, uint32_t ordinal) {
+    return get_torq_executable(base_value)->restoreSlotShift(ordinal);
+}
+
 iree_status_t iree_hal_torq_native_executable_ensure_loaded(
     iree_hal_executable_t* base_value) {
 

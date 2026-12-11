@@ -960,13 +960,36 @@ static bool iree_hal_torq_cb_all_attachable(iree_hal_torq_cb_record_t* rec_b) {
   return true;
 }
 
+// true when another dispatch record in this command buffer runs the same
+// entry point of the same executable: the two share one code image in XRAM.
+static bool iree_hal_torq_cb_shares_image(iree_hal_torq_command_buffer_t* command_buffer,
+                                          iree_host_size_t index) {
+  iree_hal_torq_cb_record_t* record = &command_buffer->records[index];
+  for (iree_host_size_t j = 0; j < command_buffer->record_count; j++) {
+    if (j == index) {
+      continue;
+    }
+    iree_hal_torq_cb_record_t* other = &command_buffer->records[j];
+    if (other->kind != IREE_HAL_TORQ_CB_RECORD_DISPATCH) {
+      continue;
+    }
+    if (other->u.dispatch.executable == record->u.dispatch.executable &&
+        other->u.dispatch.ordinal == record->u.dispatch.ordinal) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Two adjacent dispatch records chain when the predecessor has a pure
-// cross-dispatch tail, the successor a pure NSS head, the slots line up, and
-// every binding of the successor (and every dispatch before it) is
-// zero-copy attachable.
+// cross-dispatch tail, the successor a pure NSS head, the successor can be
+// shifted into the predecessor's free LRAM slot, and every binding of the
+// successor (and every dispatch before it) is zero-copy attachable.
 static bool iree_hal_torq_cb_chainable(iree_hal_torq_cb_record_t* rec_a,
                                        iree_hal_torq_cb_record_t* rec_b,
-                                       bool attach_prefix) {
+                                       bool attach_prefix, bool predecessor_shared,
+                                       bool successor_shared, int32_t* slot_delta) {
+  *slot_delta = 0;
   iree_hal_torq_xdisp_info_t info_a, info_b;
   if (!iree_status_is_ok(iree_hal_torq_native_executable_xdisp_info(
           rec_a->u.dispatch.executable, rec_a->u.dispatch.ordinal, &info_a)) ||
@@ -987,14 +1010,35 @@ static bool iree_hal_torq_cb_chainable(iree_hal_torq_cb_record_t* rec_a,
     iree_hal_torq_cb_chain_debug(rec_a, rec_b, "FAIL no_head");
     return false;
   }
-  // slot parity: the preload must land where the successor starts
-  if (info_a.free_slot != info_b.entry_slot) {
-    if (iree_hal_torq_cb_chain_debug_enabled()) {
-      char verdict[128];
-      snprintf(verdict, sizeof(verdict), "FAIL slot free=0x%x entry=0x%x",
-               info_a.free_slot, info_b.entry_slot);
-      iree_hal_torq_cb_chain_debug(rec_a, rec_b, verdict);
-    }
+  // The successor's baked entry slot need not match the predecessor's free
+  // slot: the runtime shifts the successor's descriptor words by one slot at
+  // stitch time. Normalize the predecessor's effective free slot first (it may
+  // itself have been shifted when it was chained), then the difference is 0 or
+  // exactly one stride.
+  int32_t free_slot = (int32_t)info_a.free_slot;
+  int32_t shift_a = rec_a->u.dispatch.state.slot_delta;
+  if (shift_a != 0) {
+    int32_t window = (shift_a < 0 ? -shift_a : shift_a) * 2;
+    free_slot = ((free_slot + shift_a) % window + window) % window;
+  }
+  *slot_delta = free_slot - (int32_t)info_b.entry_slot;
+  // Chaining works per entry point, and one entry point is one code image in
+  // XRAM. The stitch rewrites the tail of A's image, once, at setup, so an A
+  // that also serves another record would end that other instance in the wrong
+  // successor, with the wrong bindings (YOLO26n: a repeated pool/conv pair hung
+  // the engine until the wait timed out).
+  if (predecessor_shared) {
+    iree_hal_torq_cb_chain_debug(rec_a, rec_b, "FAIL shared_predecessor");
+    *slot_delta = 0;
+    return false;
+  }
+  // A shifted B has its descriptor words rewritten in the loaded image, which
+  // every other record of that image shares (MBV2's first conv pair computed on
+  // the wrong slot before this). An unshifted B is only started, and every
+  // instance of it starts at the same address, so that is safe.
+  if (*slot_delta != 0 && successor_shared) {
+    iree_hal_torq_cb_chain_debug(rec_a, rec_b, "FAIL shared_successor");
+    *slot_delta = 0;
     return false;
   }
   if (info_b.block_bytes > info_a.preload_bytes) {
@@ -1015,6 +1059,14 @@ static bool iree_hal_torq_cb_chainable(iree_hal_torq_cb_record_t* rec_a,
   if (!attach_prefix || !iree_hal_torq_cb_all_attachable(rec_b)) {
     iree_hal_torq_cb_chain_debug(rec_a, rec_b, "FAIL not_attachable");
     return false;
+  }
+  if (*slot_delta != 0 && iree_hal_torq_cb_chain_debug_enabled()) {
+    char verdict[128];
+    snprintf(verdict, sizeof(verdict), "OK slot shift=0x%x free=0x%x entry=0x%x",
+             (unsigned)(*slot_delta < 0 ? -*slot_delta : *slot_delta), free_slot,
+             info_b.entry_slot);
+    iree_hal_torq_cb_chain_debug(rec_a, rec_b, verdict);
+    return true;
   }
   iree_hal_torq_cb_chain_debug(rec_a, rec_b, "OK");
   return true;
@@ -1073,6 +1125,8 @@ iree_status_t iree_hal_torq_command_buffer_execute_deferred(
     record->u.dispatch.state.chain_defer_outputs = 0;
     record->u.dispatch.state.chain_skip_acquire = 0;
     record->u.dispatch.state.chain_skip_release = 0;
+    // a re-executed command buffer must not inherit the previous run's shift
+    record->u.dispatch.state.slot_delta = 0;
   }
 
   // decide chains over adjacent dispatch records; the attach-path prefix
@@ -1100,9 +1154,14 @@ iree_status_t iree_hal_torq_command_buffer_execute_deferred(
       iree_hal_torq_cb_chain_debug(rec_a, rec_b, "SKIP chain segment cap");
       continue;
     }
-    if (iree_hal_torq_cb_chainable(rec_a, rec_b, attach_prefix)) {
+    int32_t slot_delta = 0;
+    if (iree_hal_torq_cb_chainable(
+            rec_a, rec_b, attach_prefix, iree_hal_torq_cb_shares_image(command_buffer, i),
+            iree_hal_torq_cb_shares_image(command_buffer, i + 1), &slot_delta
+        )) {
       rec_a->u.dispatch.chained_to_next = 1;
       rec_b->u.dispatch.chained_from_prev = 1;
+      rec_b->u.dispatch.state.slot_delta = slot_delta;
       chain_run++;
       chained_boundaries++;
     } else {
@@ -1232,6 +1291,16 @@ iree_status_t iree_hal_torq_command_buffer_execute_deferred(
           if (!iree_status_is_ok(status)) {
             goto cb_done;
           }
+          // the successor starts in this dispatch's free LRAM slot: shift its
+          // descriptor words before the engine walks into it
+          if (next->u.dispatch.state.slot_delta != 0) {
+            status = iree_hal_torq_native_executable_apply_slot_shift(
+                next_executable, next->u.dispatch.ordinal,
+                next->u.dispatch.state.slot_delta);
+            if (!iree_status_is_ok(status)) {
+              goto cb_done;
+            }
+          }
         } else {
           // not chained onward: make sure a previous run's stitch is removed
           status = iree_hal_torq_native_executable_stitch(
@@ -1324,6 +1393,11 @@ cb_done:
       continue;
     }
     iree_hal_executable_t* executable = record->u.dispatch.executable;
+    if (record->u.dispatch.state.slot_delta != 0) {
+      // undo the one-slot descriptor shift applied for this chained run
+      iree_status_ignore(iree_hal_torq_native_executable_restore_slot_shift(
+          executable, record->u.dispatch.ordinal));
+    }
     if (record->u.dispatch.chained_to_next) {
       // restore the predecessor's terminator last_cmd; the next execution
       // re-stitches it if it chains again

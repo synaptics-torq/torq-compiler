@@ -1720,6 +1720,92 @@ iree_status_t TorqExecutable::stitchCrossDispatch(size_t ordinal, TorqExecutable
   return iree_ok_status();
 }
 
+// Shift every descriptor word of `ordinal` by `delta` (one NSS slot). The
+// words are the LramDescriptor relocations the compiler recorded for the two
+// reserved slots; they were resolved to their baked address at load, so this
+// replaces the 24-bit field with base + delta, wrapped inside the two-slot
+// window. The non-address bits stay as loaded.
+iree_status_t TorqExecutable::patchSlotWords(size_t ordinal, int32_t delta) {
+  if (!requiresRelocation_ || !torq_ || ordinal >= entryPoints_.size()) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION, "entry point %zu cannot be slot-shifted", ordinal
+    );
+  }
+  uint32_t stride = (uint32_t)(delta < 0 ? -delta : delta);
+  uint32_t window = stride * 2;
+  auto segments = ns(ExecutableDef_code_get(executableDef()));
+  for (size_t sectionIndex = 0; sectionIndex < relocationsBySection_.size(); sectionIndex++) {
+    for (const auto& relocEntry : relocationsBySection_[sectionIndex]) {
+      if (relocEntry.second != ordinal) {
+        continue;
+      }
+      ns(Relocation_table_t) reloc = relocEntry.first;
+      if (ns(Relocation_target_get(reloc)) != iree_hal_torq_RelocTarget_LramDescriptor) {
+        continue;
+      }
+      uint32_t offset = ns(Relocation_byte_offset_get(reloc));
+      uint32_t mask = ns(Relocation_mask_get(reloc));
+      auto segment = ns(Segment_vec_at(segments, sectionIndex));
+      uint32_t addr = rebaseXram(ns(Segment_xram_address_get(segment))) + offset;
+      uint32_t word;
+      if (!torq_->readXram(addr, 4, &word)) {
+        return iree_make_status(IREE_STATUS_INTERNAL, "failed to read slot word");
+      }
+      // relative to the word currently in XRAM, so forward and undo are
+      // exact inverses even inside a chunk (address = slot base + offset)
+      uint32_t current = word & mask;
+      uint32_t shifted = (current + (uint32_t)delta + window) % window;
+      uint32_t newWord = (word & ~mask) | (shifted & mask);
+      if (!torq_->writeXram(addr, 4, &newWord)) {
+        return iree_make_status(IREE_STATUS_INTERNAL, "failed to shift slot word");
+      }
+    }
+  }
+  return iree_ok_status();
+}
+
+uint32_t TorqExecutable::shiftSlotAddress(uint32_t address) const {
+  if (currentEntryPoint_ >= slotShift_.size() || slotShift_[currentEntryPoint_] == 0) {
+    return address;
+  }
+  int32_t delta = slotShift_[currentEntryPoint_];
+  uint32_t stride = (uint32_t)(delta < 0 ? -delta : delta);
+  uint32_t window = stride * 2;
+  // only the two slot bases move; everything else keeps its address
+  if (address != 0 && address != stride) {
+    return address;
+  }
+  return (address + (uint32_t)delta + window) % window;
+}
+
+iree_status_t TorqExecutable::applySlotShift(size_t ordinal, int32_t delta) {
+  if (delta == 0) {
+    return iree_ok_status();
+  }
+  if (ordinal >= slotShift_.size()) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "entry point %zu out of range", ordinal);
+  }
+  if (slotShift_[ordinal] != 0) {
+    // one loaded image cannot serve two slots at once; the chain decision
+    // rejects a shared image before it gets here
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION, "entry point %zu already slot-shifted", ordinal
+    );
+  }
+  IREE_RETURN_IF_ERROR(patchSlotWords(ordinal, delta));
+  slotShift_[ordinal] = delta;
+  return iree_ok_status();
+}
+
+iree_status_t TorqExecutable::restoreSlotShift(size_t ordinal) {
+  if (ordinal >= slotShift_.size() || slotShift_[ordinal] == 0) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(patchSlotWords(ordinal, -slotShift_[ordinal]));
+  slotShift_[ordinal] = 0;
+  return iree_ok_status();
+}
+
 iree_status_t TorqExecutable::finishDeferredOutputs(
     size_t ordinal, iree_hal_executable_dispatch_state_v0_t* state) {
   // A chained successor's writeInputs is skipped and the chain setup attached
@@ -2480,6 +2566,7 @@ iree_status_t TorqExecutable::parseRelocations() {
   xdispTails_.assign(entryPointCount, XdispTail{});
   xdispStitched_.assign(entryPointCount, 0);
   xdispStitchedSrc_.assign(entryPointCount, 0);
+  slotShift_.assign(entryPointCount, 0);
   for (size_t ordinal = 0; ordinal < entryPointCount; ordinal++) {
     for (const ChainBoundary& boundary : entryPoints_[ordinal].chainBoundaries) {
       if (!boundary.crossDispatch) {
@@ -3052,7 +3139,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
 
   iree_status_t TorqExecutable::processStartNSSAction(ns(HostAction_table_t) action, ns(StartNSSParams_table_t) params) {
 
-      uint32_t code_entry = ns(StartNSSParams_start_address(params));
+      uint32_t code_entry = shiftSlotAddress(ns(StartNSSParams_start_address(params)));
 
       LOGD << "action: Starting NPU with entry point at " << code_entry;
 

@@ -750,11 +750,20 @@ static constexpr uint32_t kXrSrcWord =
     (offsetof(torq_nss_regs_t, DMA.DMA_XR.SRC.HEAD) - kDmaXrBlock) / 4;
 static constexpr uint32_t kXwDstWord =
     (offsetof(torq_nss_regs_t, DMA.DMA_XW.DST.HEAD) - kDmaXwBlock) / 4;
-// the CFG sub-block is five words (bus, strd, llen, laddr, xlen/nd): laddr is word 3
+// The laddr word sits two words before the source/destination address word:
+// both channel CFGs end with len, laddr, xlen (or nd) before SRC.HEAD /
+// DST.HEAD. The two channels pad their CFG differently at the front, so derive
+// the offset from the address word instead of a shared word index -- an index
+// that held for XR and pointed at xlen for XW.
 static constexpr uint32_t kXrLaddrWord =
-    (offsetof(torq_nss_regs_t, DMA.DMA_XR.CFG) - kDmaXrBlock) / 4 + 3;
+    (offsetof(torq_nss_regs_t, DMA.DMA_XR.SRC.HEAD) - kDmaXrBlock) / 4 - 2;
 static constexpr uint32_t kXwLaddrWord =
-    (offsetof(torq_nss_regs_t, DMA.DMA_XW.CFG) - kDmaXwBlock) / 4 + 3;
+    (offsetof(torq_nss_regs_t, DMA.DMA_XW.DST.HEAD) - kDmaXwBlock) / 4 - 2;
+// Pin the sites to the register layout the scanner was written against: if a
+// future torq-hw header moves laddr, this fails at compile time instead of
+// silently tagging a length as an address.
+static_assert(kXrLaddrWord == 3, "DMA_XR laddr word moved in the register layout");
+static_assert(kXwLaddrWord == 2, "DMA_XW laddr word moved in the register layout");
 
 // Reason strings name the rule and, where it helps, the word index, so the
 // caller's error points at the stream shape instead of just "malformed".

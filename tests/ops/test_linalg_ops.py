@@ -10,13 +10,23 @@ from torq.testing.iree import list_mlir_files
 # exempted from the NSS-only forcing applied to every other linalg_ops case.
 HOST_CSS_DIR = "linalg_ops_host_css"
 
+# The two-step models also run on the Astra Machina SL board, where the chained
+# dispatches (and the slot move of the mismatch model) meet the real NPU and CPU
+# caches, which the CI emulators don't model.
+BOARD_CASES = ("add-two-steps-1x64-bf16.mlir", "add-two-steps-mismatch-1x64-bf16.mlir")
 
-@pytest.fixture(params=get_test_cases_from_files(
+
+def _mark_board_cases(cases):
+    return [pytest.param(c, marks=pytest.mark.astra_machina_sl_ci) if c.name in BOARD_CASES else c
+            for c in cases]
+
+
+@pytest.fixture(params=_mark_board_cases(get_test_cases_from_files(
     list_mlir_files("linalg_ops") + list_mlir_files(HOST_CSS_DIR)
 ) + [Case("sub-f32-column-8x4-css.mlir", next(
     p for p in list_mlir_files(HOST_CSS_DIR) if p.name == "sub-f32-column-8x4.mlir"
-))])
-def case_config(request, runtime_hw_type):
+))]))
+def case_config(request, runtime_hw_type, chip_config):
 
     no_negative_input = [
         'sqrt',
@@ -57,17 +67,25 @@ def case_config(request, runtime_hw_type):
 
     extra_args["torq_compiler_options"] = []
     # Two adds in a row: keep them as two dispatches so the runtime sees a command
-    # buffer with more than one (fusion would merge them into one). Three operations
-    # per NSS block give each add an even block count, so the first dispatch's free
-    # LRAM slot matches the second dispatch's entry slot and chaining can occur.
+    # buffer with more than one (fusion would merge them into one).
     if "add-two-steps" in request.param.data.name:
+        # Three operations per NSS block give each add an even block count, so the
+        # second dispatch enters the LRAM slot the first one leaves free and the
+        # boundary chains as compiled. With four, it was compiled for the other
+        # slot, so the boundary chains only if the runtime moves it there.
+        block_size = "4" if "mismatch" in request.param.data.name else "3"
         extra_args["torq_compiler_options"].extend([
-            "--torq-disable-dispatch-fusion", "--torq-nss-block-size=3",
+            "--torq-disable-dispatch-fusion", f"--torq-nss-block-size={block_size}",
         ])
-        # On the board the two dispatches must actually chain: the flag makes
-        # the submission fail when no boundary does, so a silent fallback to
-        # separate dispatches cannot pass the numerical comparison.
-        if runtime_hw_type.data == "astra_machina":
+        # The two dispatches must actually chain: the flag makes the submission
+        # fail when no boundary does, so a silent fallback to separate dispatches
+        # cannot pass the numerical comparison. Chaining needs dma-buf bindings,
+        # which the Astra boards have, emulated (sim) or not. Emulated SR200 isn't
+        # checked yet: it waits for SR200 board runs or the Zephyr emulation.
+        chains = runtime_hw_type.data == "astra_machina" or (
+            runtime_hw_type.data == "sim" and chip_config.data["chip_name"] == "sl2610-v1"
+        )
+        if chains:
             extra_args["torq_runtime_options"] = ["--torq_chain_require"]
     if "exp.mlir" in request.param.name:
         extra_args["torq_compiler_options"].append("--torq-enable-general-exp")

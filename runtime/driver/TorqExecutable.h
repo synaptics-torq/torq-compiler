@@ -217,6 +217,17 @@ private:
   std::vector<XdispTail> xdispTails_;   // per entry point
   std::vector<char> xdispStitched_;     // per entry point
   std::vector<uint32_t> xdispStitchedSrc_;
+  // Slot shift applied to this entry point's descriptor words for a chained
+  // run (0 = none); restored at command-buffer done. The words are the
+  // LramDescriptor relocations whose target is one of the two NSS slots.
+  std::vector<int32_t> slotShift_;
+
+  // rewrite this entry point's descriptor words by `delta` (one NSS slot)
+  iree_status_t patchSlotWords(size_t ordinal, int32_t delta);
+
+  // map a baked descriptor-slot address through this dispatch's slot shift;
+  // non-slot addresses are returned unchanged
+  uint32_t shiftSlotAddress(uint32_t address) const;
 
  public:
   struct XdispTailInfo {
@@ -248,6 +259,13 @@ private:
   // words in the loaded XRAM image.
   iree_status_t stitchCrossDispatch(size_t ordinal, TorqExecutable* successor,
                                     size_t successorOrdinal);
+
+  // Shift this entry point's descriptor words by one NSS slot (+/- the slot
+  // stride) so it can run from the predecessor's free slot instead of its
+  // baked entry slot. Undone by restoreSlotShift; both rewrite the loaded
+  // XRAM image and are only valid between stitch and command-buffer done.
+  iree_status_t applySlotShift(size_t ordinal, int32_t delta);
+  iree_status_t restoreSlotShift(size_t ordinal);
 
   bool crossDispatchStitched(size_t ordinal) const { return xdispStitched_[ordinal]; }
 

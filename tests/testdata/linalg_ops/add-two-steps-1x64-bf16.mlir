@@ -3,9 +3,11 @@
 // copies surround them), so the deferred command buffer has a boundary it can
 // try to chain. Fusion would merge them into one dispatch.
 //
-// The intermediate is rounded to bf16 between the two dispatches while the
-// LLVM-CPU reference may keep a wider intermediate, so allow a bf16 ulp.
-// TORQ_FP_MAX_TOL: 0.5
+// The intermediate is rounded to bf16 between the two dispatches, while the
+// LLVM-CPU reference may round once: over every finite bf16 input that differs
+// by at most 0.008 in relative terms (0.004 with round to nearest even), so the
+// default tolerance holds. A skipped second add (x + 1) fails it for |x| below
+// about 24, which covers most of the default input range (-40, 40).
 module {
   func.func @main(%a: tensor<1x64xbf16>) -> tensor<1x64xbf16> {
     %c1 = arith.constant dense<1.0> : tensor<1x64xbf16>

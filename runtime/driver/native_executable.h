@@ -117,6 +117,13 @@ bool iree_hal_torq_native_executable_chain_require(void);
 bool iree_hal_torq_native_executable_release_npu(
     iree_hal_executable_t* executable);
 
+// shift this entry point's descriptor words by one NSS slot so it runs from
+// the predecessor's free slot; restored by the command buffer at done
+iree_status_t iree_hal_torq_native_executable_apply_slot_shift(
+    iree_hal_executable_t* executable, uint32_t ordinal, int32_t delta);
+iree_status_t iree_hal_torq_native_executable_restore_slot_shift(
+    iree_hal_executable_t* executable, uint32_t ordinal);
+
 // run any deferred load path so the loaded image can be stitched (a no-op
 // while loading is eager at executable creation)
 iree_status_t iree_hal_torq_native_executable_ensure_loaded(

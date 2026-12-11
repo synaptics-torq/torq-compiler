@@ -40,6 +40,9 @@ typedef struct iree_hal_torq_dispatch_state_v0_t {
     uint8_t chain_skip_release;
     // the deferred command buffer already holds the device-wide hardware lock
     uint8_t chain_skip_device_lock;
+    // slot shift applied to this dispatch's descriptor words so it starts in
+    // the predecessor's free LRAM slot (0 = runs in its baked slot)
+    int32_t slot_delta;
 } iree_hal_torq_dispatch_state_v0_t;
 
 #define IREE_HAL_TORQ_BINDING_FLAG_ZERO_COPY_ELIGIBLE 0x1u
