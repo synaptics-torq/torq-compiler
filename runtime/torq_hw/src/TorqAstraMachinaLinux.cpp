@@ -397,6 +397,11 @@ std::optional<TorqDeviceBuffer> TorqAstraMachinaLinux::allocateDeviceBuffer(size
     return buffer;
 }
 
+bool TorqAstraMachinaLinux::mapsAttachedBinding(const TorqDeviceBuffer &buffer) const {
+    // attachBinding maps a dmabuf by ioctl whenever a network exists, starting it if needed
+    return buffer.handle != kInvalidFd && _networkId != kInvalidNetworkId;
+}
+
 bool TorqAstraMachinaLinux::attachBinding(
     const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
 ) {
@@ -486,7 +491,7 @@ bool TorqAstraMachinaLinux::attachBinding(
 bool TorqAstraMachinaLinux::detachBinding(
     const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
 ) {
-    if (buffer.handle == kInvalidFd || _networkId == kInvalidNetworkId) {
+    if (!mapsAttachedBinding(buffer)) {
         return TorqHw::detachBinding(buffer, xramAddr, dataOffset, size);
     }
 

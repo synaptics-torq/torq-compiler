@@ -2373,10 +2373,13 @@ iree_status_t TorqExecutable::executeDispatch(uint32_t ordinal, iree_hal_executa
       deferredZeroCopyAttached_[ordinal] = zeroCopyAttached;
     }
 
-    // run all host actions using the hardware if necessary
+    // run all host actions using the hardware if necessary; their host copies
+    // read which bindings are attached from zeroCopyAttached_
+    zeroCopyAttached_ = &zeroCopyAttached;
     TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::DISPATCH_EXECUTE_ACTIONS);
     status = executeActions(eventLog.get(), state);
     TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::DISPATCH_EXECUTE_ACTIONS);
+    zeroCopyAttached_ = nullptr;
 
     if (iree_status_is_ok(status)) {
       TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::DISPATCH_SYNC_BINDINGS_OUT);
@@ -3439,7 +3442,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       // declared in the bindings table (rebased here, like every other
       // bindings-table read, so relocation-enabled executables resolve too).
       auto findBindingHostAddress = [&](uint64_t baseAddress, uint64_t address, uint64_t span,
-                                        uint8_t** hostAddress) -> iree_status_t {
+                                        bool forWrite, uint8_t** hostAddress) -> iree_status_t {
         *hostAddress = nullptr;
         auto bindings = entry().bindings;
         auto* torqState = state ? iree_hal_torq_dispatch_state_const_cast(state) : nullptr;
@@ -3449,6 +3452,23 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           uint64_t bindingEnd = bindingAddress + ns(Binding_size(binding));
           if (baseAddress < bindingAddress || baseAddress >= bindingEnd) {
             continue;
+          }
+          if (forWrite) {
+            // A binding the hardware copies into XRAM is copied back from XRAM
+            // after the actions (readOutputs), so a write to it has to go to
+            // XRAM: one through the host pointer would be overwritten.
+            size_t effectiveOffset = 0;
+            assert(zeroCopyAttached_ && i < zeroCopyAttached_->size() &&
+                   "host copy outside a dispatch");
+            const bool attached = zeroCopyAttached_ && i < zeroCopyAttached_->size() &&
+                                  (*zeroCopyAttached_)[i];
+            auto* deviceBuffer =
+                torqState && attached
+                    ? getZeroCopyDeviceBuffer(torqState, binding, &effectiveOffset)
+                    : nullptr;
+            if (!deviceBuffer || !torq_->mapsAttachedBinding(*deviceBuffer)) {
+              return iree_ok_status();
+            }
           }
           // A binding slice declares only [base, base + static extent), but a
           // copy carrying a dynamic byte offset can legitimately run past it:
@@ -3498,14 +3518,16 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       uint8_t* inputBindingAddress = nullptr;
       if (direction == ns(ByteCopyDirection_PreDispatchRead)) {
         IREE_RETURN_IF_ERROR(findBindingHostAddress(
-            inputAddress - dynamicByteOffset, inputAddress, inputSpan, &inputBindingAddress));
+            inputAddress - dynamicByteOffset, inputAddress, inputSpan, /*forWrite=*/false,
+            &inputBindingAddress));
       }
       auto outputSpan =
           computeStridedXramSpanBytes(outputStridesBytes, shape, rank, elementSize);
       uint8_t* outputBindingAddress = nullptr;
       if (direction == ns(ByteCopyDirection_PostDispatchWrite)) {
         IREE_RETURN_IF_ERROR(findBindingHostAddress(
-            outputAddress - dynamicByteOffset, outputAddress, outputSpan, &outputBindingAddress));
+            outputAddress - dynamicByteOffset, outputAddress, outputSpan, /*forWrite=*/true,
+            &outputBindingAddress));
       }
 
       bool inputXramAccess = inputBindingAddress == nullptr;

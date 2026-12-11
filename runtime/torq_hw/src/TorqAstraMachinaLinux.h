@@ -57,6 +57,7 @@ class TorqAstraMachinaLinux: public TorqHw {
     bool detachBinding(
         const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
     ) override;
+    bool mapsAttachedBinding(const TorqDeviceBuffer &buffer) const override;
 
     std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
     void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) override;

@@ -150,6 +150,7 @@ private:
   iree_hal_torq_native_executable_t* nativeExecutable_;   
   bool pendingHostCopies_{false}; // true if there are host copies pending and therefore bindings are not up to date yet
   bool attachesBindings_{false}; // true when the bindings reach XRAM through TORQ_IOCTL_ATTACH_BINDING instead of a copy
+  const std::vector<uint8_t>* zeroCopyAttached_{nullptr}; // while the actions of a dispatch run: per binding, nonzero while attachBinding holds for it
   int actionIndex_;
   int nextJobId_{0};
   int nextInvocationId_{0};

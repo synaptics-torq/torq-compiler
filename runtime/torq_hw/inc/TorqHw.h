@@ -124,6 +124,9 @@ class TorqHw {
     virtual bool detachBinding(
         const TorqDeviceBuffer &buffer, uint32_t xramAddr, size_t dataOffset, size_t size
     );
+    /// true if attachBinding maps the buffer itself into the XRAM address space, false if it
+    /// copies the buffer into XRAM and detachBinding copies it back
+    virtual bool mapsAttachedBinding(const TorqDeviceBuffer &buffer) const { return false; }
 
     /// allocate a device buffer and map it into the XRAM address space at
     /// xramAddr (permanently, until unmapDeviceBuffer). Used by the shared
