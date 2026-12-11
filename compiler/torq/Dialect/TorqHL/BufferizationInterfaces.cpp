@@ -225,7 +225,10 @@ static LogicalResult bufferizeOp(
         }
     }
 
-    OpT::create(rewriter, op->getLoc(), resultTypes, newOperands, op->getAttrs());
+    OpT::create(
+        rewriter, op->getLoc(), resultTypes, newOperands, cast<OpT>(op).getProperties(),
+        llvm::to_vector(op->getDiscardableAttrs())
+    );
     bufferization::replaceOpWithBufferizedValues(rewriter, op, newValues);
 
     return success();
@@ -398,7 +401,10 @@ static LogicalResult bufferizeCssCall(
         }
     }
 
-    torq_hl::CallProgramOp::create(rewriter, loc, TypeRange{}, operands, callOp->getAttrs());
+    torq_hl::CallProgramOp::create(
+        rewriter, loc, TypeRange{}, operands, callOp.getProperties(),
+        llvm::to_vector(callOp->getDiscardableAttrs())
+    );
 
     for (auto [from, to] : copiesBack) {
         if (failed(copyBuffer(rewriter, loc, from, to, options))) {

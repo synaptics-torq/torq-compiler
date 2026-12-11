@@ -5077,8 +5077,8 @@ computeBias(FusionPlan &fusionPlan, int biasChDim, std::optional<Value> &optiona
             [&](OpBuilder &b, Location nestedLoc, ValueRange args) {
                 Value castResult;
                 if (biasElTy.isFloat())
-                    castResult =
-                        arith::ExtFOp::create(b, nestedLoc, torqBiasTy, args[0]).getResult();
+                    castResult = arith::ExtFOp::create(b, nestedLoc, torqBiasTy, args[0], nullptr)
+                                     .getResult();
                 else if (biasElTy.isInteger(64))
                     // Warning: assumes 64-bit bias values fit in 32 bits
                     castResult =

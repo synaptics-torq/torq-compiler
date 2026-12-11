@@ -378,7 +378,7 @@ class RaiseDynamicQuantize : public OpRewritePattern<linalg::GenericOp> {
             Value s = extractScalar(2); // SCALE slot
             if (elemTy.isF32())
                 s = mapSlot(s, elemTy, [&](OpBuilder &b, Location l, Value v) {
-                    return arith::ExtFOp::create(b, l, b.getF32Type(), v).getResult();
+                    return arith::ExtFOp::create(b, l, b.getF32Type(), v, nullptr).getResult();
                 });
             if (elemTy == cast<RankedTensorType>(s.getType()).getElementType())
                 rewireDominatedUses(graphScale, toRank0(s));

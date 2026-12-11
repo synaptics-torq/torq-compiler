@@ -481,8 +481,9 @@ static FailureOr<torq_hl::StartProgramOp> outlineOperations(
 
     SmallVector<Value> waitOutputs;
 
-    auto waitOp =
-        torq_hl::WaitProgramOp::create(builder, loc, waitOutputTypes, startOp.getInvocation());
+    auto waitOp = torq_hl::WaitProgramOp::create(
+        builder, loc, waitOutputTypes, startOp.getInvocation(), nullptr
+    );
 
     // update the next and current LRAM allocations for the next program
     lramProgramAlloc = waitOp.getOutputs()[0];

@@ -35,6 +35,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
 #include <functional>
+#include <type_traits>
 
 namespace mlir::syna::torq {
 namespace {
@@ -81,7 +82,7 @@ Value convertRankedFloat(OpBuilder &builder, Type type, ValueRange inputs, Locat
     }
 
     if (inputElementType.getIntOrFloatBitWidth() < elementType.getIntOrFloatBitWidth()) {
-        return arith::ExtFOp::create(builder, loc, type, inputs[0]);
+        return arith::ExtFOp::create(builder, loc, type, inputs[0], nullptr);
     }
 
     /// MLIR does not have a direct way to cast f16 <-> bf16 so we use an f32 bridge
@@ -89,7 +90,7 @@ Value convertRankedFloat(OpBuilder &builder, Type type, ValueRange inputs, Locat
         (isa<BFloat16Type>(inputElementType) && isa<Float16Type>(elementType))) {
         Type f32ElementType = Float32Type::get(builder.getContext());
         Type f32Type = cloneTypeWithElementType(type, f32ElementType);
-        Value extended = arith::ExtFOp::create(builder, loc, f32Type, inputs[0]);
+        Value extended = arith::ExtFOp::create(builder, loc, f32Type, inputs[0], nullptr);
         return arith::TruncFOp::create(builder, loc, type, extended);
     }
 
@@ -495,7 +496,10 @@ struct ConvertTypeSensitiveArithCastOp : public OpConversionPattern<OpTy> {
             )) {
             return rewriter.notifyMatchFailure(op, "invalid width combination after conversion");
         }
-        rewriter.replaceOpWithNewOp<OpTy>(op, resultType, adaptor.getOperands()[0]);
+        if constexpr (std::is_same_v<OpTy, arith::ExtFOp>)
+            rewriter.replaceOpWithNewOp<OpTy>(op, resultType, adaptor.getOperands()[0], nullptr);
+        else
+            rewriter.replaceOpWithNewOp<OpTy>(op, resultType, adaptor.getOperands()[0]);
         return success();
     }
 };

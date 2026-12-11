@@ -112,7 +112,7 @@ static void outlineOp(int idx, Operation *op, OpBuilder builder) {
         startOp.setArgAccessesAttr(builder.getArrayAttr(argAccesses));
     }
 
-    torq_hl::WaitProgramOp::create(builder, loc, TypeRange{}, startOp.getInvocation());
+    torq_hl::WaitProgramOp::create(builder, loc, TypeRange{}, startOp.getInvocation(), nullptr);
 
     op->erase();
 }

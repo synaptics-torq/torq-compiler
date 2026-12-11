@@ -291,7 +291,9 @@ static linalg::GenericOp convertRescaleToI16(linalg::GenericOp rescaleOp, IRRewr
 
             // Create apply_scale with i32 result type (we'll truncate to i16 after)
             auto newApplyScale = tosa::ApplyScaleOp::create(
-                rewriter, op.getLoc(), rewriter.getIntegerType(32), newOperands, op.getAttrs()
+                rewriter, op.getLoc(), rewriter.getIntegerType(32), newOperands,
+                cast<tosa::ApplyScaleOp>(&op).getProperties(),
+                llvm::to_vector(op.getDiscardableAttrs())
             );
             // Truncate i32 -> i16. The caller checked with getRescaleChainMaxAbs that the
             // values fit in i16.

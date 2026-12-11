@@ -4826,7 +4826,7 @@ createTileableCast(IRRewriter &rewriter, Location loc, Value src, RankedTensorTy
         rewriter, loc, TypeRange{dstType}, ValueRange{src}, ValueRange{empty},
         ArrayRef<AffineMap>{idMap, idMap}, parIters,
         [&](OpBuilder &b, Location l, ValueRange args) {
-            Value v = extend ? arith::ExtFOp::create(b, l, dstElem, args[0]).getResult()
+            Value v = extend ? arith::ExtFOp::create(b, l, dstElem, args[0], nullptr).getResult()
                              : arith::TruncFOp::create(b, l, dstElem, args[0]).getResult();
             linalg::YieldOp::create(b, l, v);
         }
@@ -4845,7 +4845,7 @@ static linalg::GenericOp createReducedReduction(
     auto buildBody = [&](OpBuilder &b, Location l, ValueRange args) {
         Value in = args[0].getType() == accTy
                        ? args[0]
-                       : arith::ExtFOp::create(b, l, accTy, args[0]).getResult();
+                       : arith::ExtFOp::create(b, l, accTy, args[0], nullptr).getResult();
         IRMapping map;
         map.map(body.getArgument(0), in);
         map.map(body.getArgument(1), args[1]);

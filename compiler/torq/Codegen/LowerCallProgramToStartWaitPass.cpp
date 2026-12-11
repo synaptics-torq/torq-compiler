@@ -208,7 +208,9 @@ lowerCallProgramOp(RewriterBase &rewriter, torq_hl::CallProgramOp callOp, Value 
         startOp.setArgAccessesAttr(rewriter.getArrayAttr(argAccesses));
     }
 
-    torq_hl::WaitProgramOp::create(rewriter, callOp.getLoc(), TypeRange{}, startOp.getInvocation());
+    torq_hl::WaitProgramOp::create(
+        rewriter, callOp.getLoc(), TypeRange{}, startOp.getInvocation(), nullptr
+    );
 
     rewriter.eraseOp(callOp);
     return success();

@@ -418,7 +418,9 @@ class BfloatGenericErfPattern : public OpRewritePattern<linalg::GenericOp> {
             !isa_and_nonnull<math::ErfOp>(getElementwiseUnaryOp(srcOp))) {
             return rewriter.notifyMatchFailure(srcOp, "Expected bf16 erf");
         }
-        rewriter.replaceOp(srcOp, math::ErfOp::create(rewriter, srcOp.getLoc(), srcOp.getInputs()));
+        rewriter.replaceOp(
+            srcOp, math::ErfOp::create(rewriter, srcOp.getLoc(), srcOp.getInputs().front())
+        );
         return success();
     }
 };

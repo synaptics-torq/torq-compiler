@@ -38,7 +38,7 @@ struct NarrowSelectOfExtF : OpRewritePattern<arith::SelectOp> {
         Value narrow = arith::SelectOp::create(
             rewriter, op.getLoc(), op.getCondition(), trueExt.getIn(), falseExt.getIn()
         );
-        rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, op.getType(), narrow);
+        rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, op.getType(), narrow, nullptr);
         return success();
     }
 };
