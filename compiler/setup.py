@@ -360,7 +360,6 @@ setup(
     entry_points={
         "console_scripts": [
             "torq-compile = torq.compiler.tools.binaries:main",
-            "torq-convert-dtype = torq.lab.model_tools.dtype_conversion.onnx:main",
             "torq-convert-static = torq.lab.model_tools.shape_conversion.tflite:main",
             "torq-image-to-tensor = torq.lab.model_tools.input_conversion.image:main",
             "torq-gen-config = torq.gen_config.cli:main",

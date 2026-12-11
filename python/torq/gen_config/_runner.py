@@ -73,7 +73,8 @@ from torq.lab.model_tools.extraction.onnx.layers import (
 )
 from torq.lab.model_tools.extraction.onnx.subgraphs import extract_onnx_subgraph
 from torq.lab.model_tools.importers.onnx import convert_onnx_to_mlir
-from torq.lab import Case
+from torq.lab import Case, LabError
+from torq.lab.pipeline.tools import ToolError, compiler_bool_enabled
 from torq.gen_config._options import DiscoveryConfig
 from torq.gen_config._report import _print_final_report, _save_detailed_report
 from torq.gen_config._state import ExecutorDiscoveryState, _discovery_state
@@ -666,54 +667,6 @@ def _resolve_op_name_to_index(op_name, name_to_index, option_name):
     )
 
 
-def _maybe_apply_bf16_conversion(model, f: Path, auto_convert: bool, save_path: Optional[str]) -> Any:
-    """Apply BF16 conversion to a model if requested.
-
-    Returns the (possibly converted) model.
-    """
-    if not auto_convert:
-        return model
-    from torq.lab.model_tools.dtype_conversion.onnx import convert_onnx_model
-    _discovery_log(f"[BF16] Converting {f.name} to BF16...")
-    converted = convert_onnx_model(
-        model,
-        "bf16",
-        convert_io=True,
-        target_opset=22,
-        remove_unused_node_outputs=False,
-        max_float=float("inf"),
-    )
-    batch_fixed = _fix_batch_dimension_to_one(converted)
-    if batch_fixed:
-        _discovery_log(f"[BF16] Fixed {batch_fixed} tensor shape(s) to have batch=1")
-    if save_path:
-        sp = Path(save_path)
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save(converted, str(sp))
-        _discovery_log(f"[BF16] Saved converted model to: {sp}")
-    return converted
-
-
-def _maybe_apply_int32_conversion(model, f: Path, auto_convert: bool) -> Any:
-    """Apply INT64->INT32 conversion to a model if requested.
-
-    Mirrors _maybe_apply_bf16_conversion. Call it after the BF16 step so the
-    order is bf16 first, then int32, when both conversions are enabled.
-    Returns the (possibly converted) model.
-    """
-    if not auto_convert:
-        return model
-    from torq.lab.model_tools.dtype_conversion.onnx import convert_onnx_model
-    _discovery_log(f"[INT32] Converting INT64 tensors in {f.name} to INT32...")
-    return convert_onnx_model(
-        model,
-        "int32",
-        convert_io=True,
-        target_opset=22,
-        remove_unused_node_outputs=False,
-    )
-
-
 def _maybe_apply_quantization(
     model,
     quantize: bool,
@@ -1012,9 +965,6 @@ def _generate_subgraph_cases_core(
     """Generate test cases in subgraph mode."""
     subgraph_from = config.subgraph_from
     subgraph_to = config.subgraph_to
-    auto_convert_bf16 = config.auto_convert_bf16
-    auto_convert_int32 = config.auto_convert_int32
-    save_bf16_path = config.save_bf16_model
     quantize = config.quantize
     per_channel = config.per_channel
     full_integer = config.full_integer
@@ -1025,11 +975,9 @@ def _generate_subgraph_cases_core(
         raise ValueError(f"Torch models are not supported in this branch: {f}")
 
     full_model = get_full_model(str(f))
-    full_model = _maybe_apply_bf16_conversion(full_model, f, auto_convert_bf16, save_bf16_path)
-    full_model = _maybe_apply_int32_conversion(full_model, f, auto_convert_int32)
 
-    # Build name -> index mapping from the (possibly BF16 but not yet quantized)
-    # full model so indices match the original ONNX node positions.
+    # Build name -> index mapping from the full model so indices match the original
+    # ONNX node positions.
     all_layers = generate_onnx_layers_from_model(full_model, node_groups=None, dedup=False, quantize=quantize)
     name_to_index = {}
     for layer_data in all_layers.values():
@@ -1136,9 +1084,6 @@ def _generate_layer_cases_core(
     f: Path, config, maps: Dict[str, Dict[str, str]], mlir_cache_dir: Path
 ) -> List[Case]:
     """Generate test cases in normal layer-extraction mode."""
-    auto_convert_bf16 = config.auto_convert_bf16
-    auto_convert_int32 = config.auto_convert_int32
-    save_bf16_path = config.save_bf16_model
     quantize = config.quantize
     per_channel = config.per_channel
     full_integer = config.full_integer
@@ -1146,18 +1091,6 @@ def _generate_layer_cases_core(
 
     if _is_torch_model(f):
         raise ValueError(f"Torch models are not supported in this branch: {f}")
-
-    if (auto_convert_bf16 or auto_convert_int32) and not quantize:
-        # Non-quantized conversion path: convert the full model (bf16 first,
-        # then int32), then extract layers.
-        model = get_full_model(str(f))
-        model = _maybe_apply_bf16_conversion(model, f, auto_convert_bf16, save_bf16_path)
-        model = _maybe_apply_int32_conversion(model, f, auto_convert_int32)
-        layers = generate_onnx_layers_from_model(model, node_groups=None, dedup=False, quantize=False)
-        return [
-            Case(f"{f.stem}_{key}", layer)
-            for key, layer in layers.items()
-        ] + [Case(f"{f.stem}_full_model", model)]
 
     if quantize:
         # Quantize path: extract layers from the original full model first, then
@@ -1168,6 +1101,8 @@ def _generate_layer_cases_core(
         source_model_path = str(f)
         model = get_full_model(str(f))
         layers = generate_onnx_layers_from_model(model, node_groups=None, dedup=False, quantize=True)
+
+        _fix_batch_dimension_to_one(model)
 
         # Quantize the full model first so the ONNX->MLIR mapping is built from
         # the final quantized MLIR while the unquantized layer list is still
@@ -1704,6 +1639,9 @@ def _case_onnx_and_mlir(cfg: DiscoveryConfig, cache: Cache, case) -> Tuple[Path,
     """
     model = _get_model_from_wrapper(case.data)
 
+    if case.name.endswith("_full_model"):
+        _fix_batch_dimension_to_one(model)
+
     onnx_vf = get_or_generate_file(
         cache,
         "onnx_model",
@@ -1756,28 +1694,18 @@ def _compute_reference_outputs(
 
     from torq.lab.verification.reference import (
         execute_onnx_model_numpy,
-        has_bf16_einsum,
-        has_bf16_matmul,
         llvmcpu_reference_outputs,
     )
 
     try:
-        onnx_model = onnx.load(str(onnx_path))
+        ort_session = onnxruntime.InferenceSession(str(onnx_path))
+        ort_inputs = {inp.name: inputs[i] for i, inp in enumerate(ort_session.get_inputs())}
+        return ort_session.run(None, ort_inputs)
+    except Exception:
+        pass
 
-        # 1. Try ONNXRuntime first (same quirky guard as the legacy fixture)
-        if not has_bf16_matmul(onnx_model) or not has_bf16_einsum(onnx_model):
-            try:
-                ort_session = onnxruntime.InferenceSession(str(onnx_path))
-                ort_inputs = {inp.name: inputs[i] for i, inp in enumerate(ort_session.get_inputs())}
-                return ort_session.run(None, ort_inputs)
-            except Exception:
-                pass
-
-        # 2. Try numpy fallback
-        try:
-            return execute_onnx_model_numpy(onnx_model, inputs)
-        except Exception:
-            pass
+    try:
+        return execute_onnx_model_numpy(onnx.load(str(onnx_path)), inputs)
     except Exception:
         pass
 
@@ -1799,20 +1727,29 @@ def _reference_outputs(
     mlir_version: str,
     inputs: list,
     ranges: Optional[Dict[str, Tuple[float, float]]],
+    compiler_options: List[str],
 ) -> list:
-    """Reference outputs, cached on disk keyed by MLIR content + input ranges."""
+    """Reference outputs, cached on disk keyed by MLIR content + input ranges.
+
+    When ``compiler_options`` narrow the module's I/O (``--torq-convert-dtypes
+    --torq-convert-io-dtype``), inputs and outputs are round-tripped through the
+    narrowed dtype, so the reference sees the precision the compiled model does.
+    """
+    from torq.lab.pipeline.io import ConvertIODTypesPolicy
+
+    policy = ConvertIODTypesPolicy.from_compiler_options(compiler_options)
     ranges_key = json.dumps(sorted((ranges or {}).items()))
     vd = get_or_compute_data(
         cache,
         "reference_outputs",
-        [mlir_version, ranges_key],
-        compute_fn=lambda: _compute_reference_outputs(
+        [mlir_version, ranges_key, str(bool(policy))],
+        compute_fn=lambda: policy.round_trip_outputs(_compute_reference_outputs(
             cfg,
             onnx_path,
             mlir_path,
-            inputs,
+            policy.round_trip_inputs(inputs),
             cache.mkdir("llvmcpu_ref") / hashlib.sha256(mlir_version.encode()).hexdigest()[:16],
-        ),
+        )),
         recompute=cfg.recompute_cache,
     )
     return vd.data
@@ -1821,6 +1758,8 @@ def _reference_outputs(
 def _extra_compiler_options(cfg: DiscoveryConfig) -> List[str]:
     """User-supplied extra compiler options (``--compiler-option``), after case_config's."""
     cmds: List[str] = []
+    if cfg.auto_convert_dtypes:
+        cmds.extend(["--torq-convert-dtypes", "--torq-convert-io-dtype"])
     cmds.extend(cfg.compiler_options)
     if cfg.trace_buffers:
         cmds.append("--torq-enable-buffer-debug-info")
@@ -1868,10 +1807,14 @@ def _compile_model(
 
     A phases dump is always emitted.  Honors --debug-ir: the IR tree is
     written under ``<dir>/debug/ir``; a string value additionally copies it
-    to the given directory (relative to the CWD).
+    to the given directory (relative to the CWD).  When ``compiler_options``
+    enables ``--torq-dtype-report``, the compiler's captured output (the
+    per-constant rounding remarks) is kept as ``<dir>/compile.log``, also when
+    the compile fails.
     """
     from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig
 
+    keep_compile_log = compiler_bool_enabled(compiler_options, "torq-dtype-report")
     versions = [
         mlir_version,
         tag,
@@ -1894,7 +1837,20 @@ def _compile_model(
                 timeout=cfg.compiler_timeout,
             )
         )
-        pipe.compile()
+        log = ""
+        try:
+            log = pipe.compile().diagnostics
+        except LabError as exc:
+            if isinstance(exc, ToolError):
+                log = exc.output
+            elif isinstance(exc.__cause__, ToolError):
+                log = f"{exc}\n\n{exc.__cause__.output}"
+            else:
+                log = str(exc)
+            raise
+        finally:
+            if keep_compile_log:
+                (work_dir / "compile.log").write_text(log)
 
     vdir = get_or_generate_directory(
         cache, "torq_compiled_model", versions, _generate, recompute=cfg.recompute_cache
@@ -1912,6 +1868,7 @@ def _make_compare_fn(
     cfg: DiscoveryConfig,
     mlir_path: Path,
     compile_dir: Path,
+    compiler_options: List[str],
     ranges: Optional[Dict[str, Tuple[float, float]]],
     reference: list,
     comparison_config: Dict[str, Any],
@@ -1930,6 +1887,9 @@ def _make_compare_fn(
             PipelineConfig(
                 model_path=Path(mlir_path).resolve(),
                 work_dir=compile_dir,
+                # Not compiled again: the options tell run() whether the module's I/O
+                # was narrowed (--torq-convert-io-dtype), so it feeds matching inputs.
+                compiler_options=list(compiler_options),
                 runtime_hw_type=cfg.runtime_hw_type,
                 runtime_options=_runtime_options(cfg),
                 random_inputs=True,
@@ -1959,9 +1919,15 @@ def _make_compare_fn(
     return compare_fn
 
 
-def _comparison_config_dict(tolerance: Dict[str, float]) -> Dict[str, Any]:
-    """The ``comparison_config_for_executor_discovery`` fixture value."""
-    return {
+def _comparison_config_dict(tolerance: Dict[str, float], compiler_options: List[str]) -> Dict[str, Any]:
+    """The ``comparison_config_for_executor_discovery`` fixture value.
+
+    Under ``--torq-convert-dtypes`` the compiled model computes in bf16 against an
+    fp32 reference, so a near-zero output can be off by a bf16 ULP of the tensor's
+    range and still saturate the relative diff. The absolute gate only counts an 
+    element as wrong when it also exceeds 2% of that range.
+    """
+    config = {
         "int_tol": 1,
         "int_thld": 1,
         "fp_avg_tol": tolerance.get("fp_avg_tol", 0.01),
@@ -1970,6 +1936,9 @@ def _comparison_config_dict(tolerance: Dict[str, float]) -> Dict[str, Any]:
         "allow_all_zero": False,
         "skip_nan_check": False,
     }
+    if compiler_bool_enabled(compiler_options, "torq-convert-dtypes"):
+        config.update(use_abs_tol_gate=True, fp_abs_tol_frac=0.02)
+    return config
 
 
 # ---------------------------------------------------------------------------
@@ -2170,10 +2139,10 @@ def _run_one_layer_case(
     try:
         onnx_path, mlir_path, mlir_version = _case_onnx_and_mlir(cfg, cache, case)
         spec, ranges, inputs = _case_inputs(case, mlir_path)
-        reference = _reference_outputs(
-            cfg, cache, onnx_path, mlir_path, mlir_version, inputs, ranges
-        )
         compiler_options = _layer_compiler_options(cfg, cache, layer_id, executor)
+        reference = _reference_outputs(
+            cfg, cache, onnx_path, mlir_path, mlir_version, inputs, ranges, compiler_options
+        )
         compile_dir = _compile_model(
             cfg, cache, mlir_path, mlir_version, executor, chip_arg, compiler_options
         )
@@ -2211,7 +2180,8 @@ def _run_one_layer_case(
     json_data = _load_json(cfg, model_name, subgraph_suffix) if model_name else {}
     tolerance = get_tolerance(layer_id, json_data)
     compare_fn = _make_compare_fn(
-        cfg, mlir_path, compile_dir, ranges, reference, _comparison_config_dict(tolerance)
+        cfg, mlir_path, compile_dir, compiler_options, ranges, reference,
+        _comparison_config_dict(tolerance, compiler_options),
     )
 
     try:
@@ -2298,9 +2268,6 @@ def _run_one_full_case(
     try:
         onnx_path, mlir_path, mlir_version = _case_onnx_and_mlir(cfg, cache, case)
         spec, ranges, inputs = _case_inputs(case, mlir_path)
-        reference = _reference_outputs(
-            cfg, cache, onnx_path, mlir_path, mlir_version, inputs, ranges
-        )
         assignments_path = _resolve_executor_assignments(
             cfg, cache, model_name, subgraph_suffix, mlir_path
         )
@@ -2309,6 +2276,9 @@ def _run_one_full_case(
         compiler_options = _extra_compiler_options(cfg) + [
             f"--torq-executor-map={assignments_path}"
         ]
+        reference = _reference_outputs(
+            cfg, cache, onnx_path, mlir_path, mlir_version, inputs, ranges, compiler_options
+        )
         compile_dir = _compile_model(
             cfg, cache, mlir_path, mlir_version, "discovered", chip_arg, compiler_options
         )
@@ -2322,7 +2292,8 @@ def _run_one_full_case(
     json_data = _load_json(cfg, model_name, subgraph_suffix) if model_name else {}
     tolerance = get_tolerance(None, json_data)
     compare_fn = _make_compare_fn(
-        cfg, mlir_path, compile_dir, ranges, reference, _comparison_config_dict(tolerance)
+        cfg, mlir_path, compile_dir, compiler_options, ranges, reference,
+        _comparison_config_dict(tolerance, compiler_options),
     )
 
     # Full model / full subgraph test: capture the comparison printout and

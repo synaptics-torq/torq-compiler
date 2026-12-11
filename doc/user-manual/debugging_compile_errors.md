@@ -181,11 +181,10 @@ torq-lab debug model.onnx --bisect
 
 The compiler aborted on a C++ assertion. Read the hint: some assertions describe a known unsupported configuration with a workaround; others need a compiler bug report.
 
-For an `f32` convolution that requires `bf16` input and weights, convert the model and recompile:
+For an `f32` convolution that requires `bf16` input and weights, ask the compiler for its dtype conversion:
 
 ```bash
-torq-lab convert_dtype onnx -i model.onnx -o model_bf16.onnx -d bf16 --convert-io
-torq-lab compile model_bf16.onnx
+torq-lab compile model.onnx --compiler-option=--torq-convert-dtypes
 ```
 
 For an unfamiliar assertion, include the assertion's `file:line`, the model, and the reproduction bundle in an issue.

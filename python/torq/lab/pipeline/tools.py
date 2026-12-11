@@ -39,6 +39,15 @@ class ToolError(LabError):
         )
 
 
+def compiler_bool_enabled(options: Sequence[str], flag: str) -> bool:
+    """Read an LLVM boolean flag, honoring the last occurrence."""
+    for option in reversed(options):
+        name, _, value = option.partition("=")
+        if name.startswith("-") and name.lstrip("-") == flag:
+            return value.lower() in ("", "true", "1")
+    return False
+
+
 def _is_executable(path) -> bool:
     return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
 

@@ -33,7 +33,7 @@ Some features need extra packages. Install them with the extras of `torq-compile
 
 | Extra | Needed for |
 |---|---|
-| `onnx` | ONNX models: import, `verify` against the ONNX model, `gen_config`, `quantize`, `analyze`, `convert_dtype` |
+| `onnx` | ONNX models: import, `verify` against the ONNX model, `gen_config`, `quantize`, `analyze` |
 | `tflite` | TFLite models (installs `tosa-converter-for-tflite`) |
 | `tf` | `convert_static` (TFLite dynamic shapes to static) and TensorFlow SavedModel import |
 | `profile` | Annotated profiles and Perfetto traces |

@@ -450,10 +450,7 @@ class ModelPipeline:
     def _convert_io_dtypes_policy(self) -> ConvertIODTypesPolicy:
         if self.config.convert_io_dtypes:
             return ConvertIODTypesPolicy.parse_from_args(self.config.convert_io_dtypes, True)
-        enabled = {"--torq-convert-dtypes", "--torq-convert-io-dtype"}.issubset(
-            self.config.compiler_options
-        )
-        return ConvertIODTypesPolicy.parse_from_args(["all"], enabled)
+        return ConvertIODTypesPolicy.from_compiler_options(self.config.compiler_options)
 
     def _materialize_inputs(
         self, spec, convert_io_dtypes_policy: ConvertIODTypesPolicy, info: artifacts.ArtifactInfo = None

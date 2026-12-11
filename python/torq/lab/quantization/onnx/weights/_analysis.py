@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, numpy_helper
 
 from torq.lab.logging import add_logging_args, configure_logging
 from torq.lab.verification.compare import (
@@ -35,7 +35,7 @@ from torq.lab.verification.compare import (
     kl_divergence,
 )
 from ._config import SensitivityResult, SensitivityResults
-from ._quantization import dequantize_weight, quantize_weight
+from ._quantization import _require_fp32_source, dequantize_weight, quantize_weight
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 def _bf16_roundtrip(weight: np.ndarray) -> np.ndarray:
-    """Truncate fp32 weight to bf16 precision and back to fp32."""
+    """Round FP32 weights through BF16 precision and back to FP32."""
     u32 = weight.view(np.uint32)
     u16 = ((u32 + 0x8000) >> 16).astype(np.uint16)
     fp32 = np.zeros(weight.shape, dtype=np.float32)
@@ -134,7 +134,7 @@ def _detect_model_arch(sess) -> dict:
         for name, inp in inputs.items():
             shape = inp.shape
             dtype_str = inp.type.replace("tensor(", "").replace(")", "")
-            if len(shape) == 3 and dtype_str in ("float", "float16", "bfloat16"):
+            if len(shape) == 3 and dtype_str in ("float", "float16"):
                 if name not in kv_inputs:
                     embedding_input = name
                     break
@@ -194,7 +194,7 @@ class LayerSensitivityAnalyzer:
 
     Parameters
     ----------
-    model_path : path to the fp32/bf16 ONNX model
+    model_path : path to the fp32 ONNX model
     embeddings_path : path to token_embeddings.npy
     tokenizer_path : path to tokenizer.json
     token_lut_path : path to token_id_lut.npy (for reduced-vocab models)
@@ -255,6 +255,8 @@ class LayerSensitivityAnalyzer:
     ) -> SensitivityResults:
         """Run sensitivity analysis."""
         bits_options = bits_options or [4, 8, 16]
+        if any(bits not in (4, 8, 16) for bits in bits_options):
+            raise ValueError("Weight sensitivity analysis accepts 4, 8, or 16 bits")
         import onnxruntime as ort
 
         # Load embeddings
@@ -280,10 +282,9 @@ class LayerSensitivityAnalyzer:
         token_sequences = self._tokenize_prompts()
         logger.info("Tokenized %d prompts", len(token_sequences))
 
-        # Load and convert model to fp32 for CPU inference
-        logger.info("Loading model %s", self.model_path)
-        model_proto = onnx.load(str(self.model_path), load_external_data=True)
-        fp32_model = self._convert_to_fp32(model_proto)
+        logger.info("Loading FP32 model %s", self.model_path)
+        fp32_model = onnx.load(str(self.model_path), load_external_data=True)
+        _require_fp32_source(fp32_model)
 
         # Create baseline session
         logger.info("Creating baseline session...")
@@ -340,7 +341,7 @@ class LayerSensitivityAnalyzer:
             for inp in node.input:
                 if inp in init_map:
                     init = init_map[inp]
-                    if len(init.dims) == 2:
+                    if len(init.dims) == 2 and init.data_type == TensorProto.FLOAT:
                         layers.append((node.name, inp, fp32_init_idx[inp]))
                         break
 
@@ -349,8 +350,8 @@ class LayerSensitivityAnalyzer:
         # Per-layer sensitivity testing
         results = SensitivityResults()
         for layer_idx, (node_name, weight_name, init_idx) in enumerate(layers):
-            original_init = fp32_model.graph.initializer[init_idx]
-            original_data = original_init.raw_data
+            original_init = TensorProto()
+            original_init.CopyFrom(fp32_model.graph.initializer[init_idx])
             fp32_w = numpy_helper.to_array(original_init).astype(np.float32)
 
             layer_kl = {}
@@ -414,15 +415,7 @@ class LayerSensitivityAnalyzer:
                     bits, mean_kl, mean_cos, mean_top1, sev,
                 )
 
-                # Restore original weight
-                original_init_restored = onnx.TensorProto()
-                original_init_restored.name = weight_name
-                original_init_restored.dims[:] = list(fp32_w.shape)
-                original_init_restored.data_type = TensorProto.FLOAT
-                original_init_restored.raw_data = original_data
-                fp32_model.graph.initializer[init_idx].CopyFrom(
-                    original_init_restored
-                )
+                fp32_model.graph.initializer[init_idx].CopyFrom(original_init)
 
             worst_kl = max(layer_kl.values()) if layer_kl else 0.0
             result = SensitivityResult(
@@ -651,97 +644,6 @@ class LayerSensitivityAnalyzer:
 
         return outs[0][0, -1]  # logits for last position
 
-    @staticmethod
-    def _convert_to_fp32(model_proto: onnx.ModelProto) -> onnx.ModelProto:
-        """Convert a bf16 model to fp32 for CPU inference with ORT."""
-        new_inits = []
-        for init in model_proto.graph.initializer:
-            if init.data_type == TensorProto.BFLOAT16:
-                dims = list(init.dims)
-                n = 1
-                for d in dims:
-                    n *= d
-                raw = init.raw_data
-                if len(raw) == n * 2:
-                    u16 = np.frombuffer(raw, dtype=np.uint16).reshape(dims)
-                    fp32 = np.zeros(dims, dtype=np.float32)
-                    fp32.view(np.uint32)[...] = u16.astype(np.uint32) << 16
-                else:
-                    fp32 = np.frombuffer(raw, dtype=np.float32).reshape(dims)
-                new_inits.append(numpy_helper.from_array(fp32, name=init.name))
-            else:
-                new_inits.append(init)
-
-        new_inputs = []
-        for inp in model_proto.graph.input:
-            t = inp.type.tensor_type
-            if t.elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
-                shape = [
-                    d.dim_value if d.HasField("dim_value") else d.dim_param
-                    for d in t.shape.dim
-                ]
-                new_inputs.append(
-                    helper.make_tensor_value_info(
-                        inp.name, TensorProto.FLOAT, shape
-                    )
-                )
-            else:
-                new_inputs.append(inp)
-
-        new_outputs = []
-        for out in model_proto.graph.output:
-            t = out.type.tensor_type
-            if t.elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
-                shape = [
-                    d.dim_value if d.HasField("dim_value") else d.dim_param
-                    for d in t.shape.dim
-                ]
-                new_outputs.append(
-                    helper.make_tensor_value_info(
-                        out.name, TensorProto.FLOAT, shape
-                    )
-                )
-            else:
-                new_outputs.append(out)
-
-        new_nodes = []
-        for node in model_proto.graph.node:
-            if node.op_type == "Cast":
-                new_attrs = []
-                for attr in node.attribute:
-                    if attr.name == "to" and attr.i in (
-                        TensorProto.BFLOAT16,
-                        TensorProto.FLOAT16,
-                    ):
-                        new_attr = onnx.AttributeProto()
-                        new_attr.name = "to"
-                        new_attr.type = onnx.AttributeProto.INT
-                        new_attr.i = TensorProto.FLOAT
-                        new_attrs.append(new_attr)
-                    else:
-                        new_attrs.append(attr)
-                nn = helper.make_node(
-                    node.op_type,
-                    list(node.input),
-                    list(node.output),
-                    name=node.name,
-                )
-                nn.attribute.extend(new_attrs)
-                new_nodes.append(nn)
-            else:
-                new_nodes.append(node)
-
-        fp32_graph = helper.make_graph(
-            new_nodes, model_proto.graph.name, new_inputs, new_outputs, new_inits
-        )
-        fp32_model = helper.make_model(fp32_graph)
-        fp32_model.ir_version = model_proto.ir_version
-        del fp32_model.opset_import[:]
-        for op in model_proto.opset_import:
-            fp32_model.opset_import.append(op)
-
-        return fp32_model
-
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -791,8 +693,9 @@ def add_weights_analyze_args(parser: argparse.ArgumentParser) -> None:
         "--bits",
         type=int,
         nargs="+",
+        choices=[4, 8, 16],
         default=[4, 8, 16],
-        help="Bit-widths to test (default: 4 8 16)",
+        help="Precisions to test. 16 simulates BF16 rounding in an FP32 graph (default: 4 8 16).",
     )
     parser.add_argument(
         "--num-tokens",
@@ -842,13 +745,13 @@ def add_weights_analyze_args(parser: argparse.ArgumentParser) -> None:
         "--bf16-threshold",
         type=float,
         default=0.1,
-        help="KL divergence threshold above which layers stay bf16 (default: %(default)s)",
+        help="Maximum INT8 KL divergence before leaving weights unquantized (default: %(default)s)",
     )
     parser.add_argument(
         "--int8-threshold",
         type=float,
         default=0.01,
-        help="KL divergence threshold above which layers use int8 (default: %(default)s)",
+        help="Maximum INT4 KL divergence before trying INT8 (default: %(default)s)",
     )
     parser.add_argument(
         "--skip-layers",

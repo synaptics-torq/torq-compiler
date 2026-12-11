@@ -9,7 +9,6 @@ import json
 import logging
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +17,15 @@ logger = logging.getLogger(__name__)
 class LayerQuantConfig:
     """Quantization settings for a single layer."""
 
-    bits: int = 8  # 4, 8, or 16 (16 = bf16, no quantization)
+    bits: int = 8
     block_size: int = 32
 
     def __post_init__(self):
-        if self.bits not in (4, 8, 16):
-            raise ValueError(f"bits must be 4, 8, or 16, got {self.bits}")
+        if self.bits not in (4, 8):
+            raise ValueError(
+                f"bits must be 4 or 8, got {self.bits}. "
+                "To skip a layer, set its entry in 'layers' to null."
+            )
         if self.block_size < 1:
             raise ValueError(f"block_size must be >= 1, got {self.block_size}")
 
@@ -33,11 +35,12 @@ class QuantizationConfig:
     """Per-layer quantization configuration.
 
     ``layers`` maps layer names (e.g. ``/model/layers.0/attn/q_proj/MatMul``)
-    to their quantization settings.  Layers not listed use ``default``.
+    to their quantization settings. A ``None`` entry skips the layer.
+    Layers not listed use ``default``.
     """
 
     default: LayerQuantConfig = field(default_factory=lambda: LayerQuantConfig(bits=8))
-    layers: dict[str, LayerQuantConfig] = field(default_factory=dict)
+    layers: dict[str, LayerQuantConfig | None] = field(default_factory=dict)
 
     # --- factories -----------------------------------------------------------
 
@@ -48,8 +51,8 @@ class QuantizationConfig:
 
     # --- per-layer access ----------------------------------------------------
 
-    def get(self, layer_name: str) -> LayerQuantConfig:
-        """Return the config for *layer_name*, falling back to ``default``."""
+    def get(self, layer_name: str) -> LayerQuantConfig | None:
+        """Return the layer override, including an explicit skip, or the default."""
         return self.layers.get(layer_name, self.default)
 
     # --- serialisation -------------------------------------------------------
@@ -58,11 +61,7 @@ class QuantizationConfig:
         """Write config to JSON."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data: dict[str, Any] = {
-            "default": asdict(self.default),
-            "layers": {k: asdict(v) for k, v in self.layers.items()},
-        }
-        path.write_text(json.dumps(data, indent=2))
+        path.write_text(json.dumps(asdict(self), indent=2))
         logger.info("Saved quantization config to %s", path)
 
     @classmethod
@@ -70,7 +69,10 @@ class QuantizationConfig:
         """Load config from JSON."""
         data = json.loads(Path(path).read_text())
         default = LayerQuantConfig(**data.get("default", {}))
-        layers = {k: LayerQuantConfig(**v) for k, v in data.get("layers", {}).items()}
+        layers = {
+            name: None if settings is None else LayerQuantConfig(**settings)
+            for name, settings in data.get("layers", {}).items()
+        }
         return cls(default=default, layers=layers)
 
 
@@ -123,9 +125,9 @@ class SensitivityResults:
 
         For each layer, pick the most aggressive quantization (int4 first,
         then int8) whose KL divergence is below the relevant threshold.
-        If none qualifies, assign bf16.
+        If none qualifies, leave the layer unquantized.
         """
-        layers: dict[str, LayerQuantConfig] = {}
+        layers: dict[str, LayerQuantConfig | None] = {}
         for r in self.layers:
             # Try int4 first (most aggressive)
             kl_4 = r.kl_divergence.get(4, float("inf"))
@@ -138,8 +140,8 @@ class SensitivityResults:
                 # int8 KL is acceptable → use int8
                 layers[r.layer_name] = LayerQuantConfig(bits=8, block_size=block_size)
             else:
-                # Both too sensitive → bf16
-                layers[r.layer_name] = LayerQuantConfig(bits=16, block_size=block_size)
+                # Both too sensitive → leave unquantized
+                layers[r.layer_name] = None
         return QuantizationConfig(
             default=LayerQuantConfig(bits=4, block_size=block_size),
             layers=layers,

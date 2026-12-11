@@ -6,11 +6,18 @@
 
 """Unit tests for the weight-only ONNX quantization module (ModelProto and file I/O)."""
 
+import json
+
 import numpy as np
 import onnx
+import pytest
 from onnx import TensorProto, helper, numpy_helper
 
+from torq.lab.quantization.onnx.fake import onnx_fake_quantize
 from torq.lab.quantization.onnx.weights import (
+    QuantizationConfig,
+    SensitivityResult,
+    SensitivityResults,
     onnx_weights_quantize,
     onnx_weights_quantize_file,
 )
@@ -39,37 +46,105 @@ def _dql_nodes(model: onnx.ModelProto):
 def test_onnx_weights_quantize_in_memory():
     """onnx_weights_quantize takes and returns a ModelProto (no files)."""
     quantized = onnx_weights_quantize(_make_matmul_model(), bits=8)
+    onnx.checker.check_model(quantized, full_check=True)
     assert isinstance(quantized, onnx.ModelProto)
     assert len(_dql_nodes(quantized)) == 1
     inits = {i.name: i for i in quantized.graph.initializer}
     assert inits["weight_quantized"].data_type == TensorProto.INT8
-    assert inits["weight_scales"].data_type == TensorProto.BFLOAT16
+    assert inits["weight_scales"].data_type == TensorProto.FLOAT
     assert inits["weight_zero_points"].data_type == TensorProto.INT8
 
 
 def test_onnx_weights_quantize_int4_in_memory():
     quantized = onnx_weights_quantize(_make_matmul_model(), bits=4)
+    onnx.checker.check_model(quantized, full_check=True)
     inits = {i.name: i for i in quantized.graph.initializer}
     assert inits["weight_quantized"].data_type == TensorProto.INT4
-    assert inits["weight_scales"].data_type == TensorProto.BFLOAT16
+    assert inits["weight_scales"].data_type == TensorProto.FLOAT
     assert inits["weight_zero_points"].data_type == TensorProto.INT4
 
 
-def test_onnx_weights_quantize_dequantize_bf16():
-    """dequantize_weights bakes the error into bf16 weights (no DQL nodes)."""
-    quantized = onnx_weights_quantize(
-        _make_matmul_model(), bits=8, dequantize_weights=True
-    )
+def test_onnx_weights_quantize_dequantize_bakes_in_the_error():
+    """dequantize_weights writes the quantized round trip back over the weights.
+
+    The model keeps its fp32 dtypes: narrowing is a compile-time choice
+    (--torq-convert-dtypes), not something the quantizer rewrites.
+    """
+    model = _make_matmul_model()
+    original = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+
+    quantized = onnx_weights_quantize(model, bits=8, dequantize_weights=True)
+
     assert not _dql_nodes(quantized)
-    assert (
-        quantized.graph.input[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
+    weights = {i.name: numpy_helper.to_array(i) for i in quantized.graph.initializer}
+    assert not np.array_equal(weights["weight"], original["weight"])
+    assert quantized.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
+
+
+def test_fake_quantization_rounds_weights_and_keeps_fp32_onnx():
+    model = _make_matmul_model()
+    weights = np.full((64, 16), 1.00390625, dtype=np.float32)
+    model.graph.initializer[0].CopyFrom(numpy_helper.from_array(weights, "weight"))
+
+    rounded = onnx_fake_quantize(model)
+
+    onnx.checker.check_model(rounded, full_check=True)
+    init = rounded.graph.initializer[0]
+    assert init.data_type == TensorProto.FLOAT
+    np.testing.assert_array_equal(numpy_helper.to_array(init), np.ones_like(weights))
+    assert rounded.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
+    assert rounded.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
+
+
+def test_weight_quantization_rejects_bf16_source():
+    model = _make_matmul_model()
+    model.graph.input[0].type.tensor_type.elem_type = TensorProto.BFLOAT16
+    with pytest.raises(ValueError, match="require FP32 source ONNX"):
+        onnx_weights_quantize(model, bits=8)
+
+
+@pytest.mark.parametrize("dequantize_weights", [False, True])
+def test_sensitivity_config_can_leave_weights_unquantized(tmp_path, dequantize_weights):
+    config = SensitivityResults([
+        SensitivityResult("MatMul_0", kl_divergence={4: 0.2, 8: 0.3})
+    ]).to_config()
+    path = tmp_path / "quantization.json"
+    config.save(path)
+    assert json.loads(path.read_text())["layers"] == {"MatMul_0": None}
+    config = QuantizationConfig.load(path)
+    assert config.get("MatMul_0") is None
+    assert config.get("other_layer").bits == 4
+
+    model = _make_matmul_model()
+    weight_values = np.linspace(-1, 1, 64 * 16, dtype=np.float32).reshape(64, 16)
+    other_weight = numpy_helper.from_array(weight_values, "other_weight")
+    model.graph.initializer.append(other_weight)
+    model.graph.node.append(
+        helper.make_node("MatMul", ["input", "other_weight"], ["other_output"], name="other_layer")
     )
-    assert (
-        quantized.graph.output[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
+    model.graph.output.append(
+        helper.make_tensor_value_info("other_output", TensorProto.FLOAT, [2, 16])
     )
-    assert any(
-        i.data_type == TensorProto.BFLOAT16 for i in quantized.graph.initializer
-    )
+    original_weight = model.graph.initializer[0].SerializeToString()
+
+    quantized = onnx_weights_quantize(model, config=config, dequantize_weights=dequantize_weights)
+
+    onnx.checker.check_model(quantized, full_check=True)
+    assert quantized.graph.initializer[0].SerializeToString() == original_weight
+    if dequantize_weights:
+        assert not _dql_nodes(quantized)
+        assert not np.array_equal(numpy_helper.to_array(quantized.graph.initializer[1]), weight_values)
+    else:
+        dql, = _dql_nodes(quantized)
+        assert dql.name == "other_layer/DequantizeLinear"
+
+
+def test_quantization_config_rejects_legacy_16_bit_skip(tmp_path):
+    path = tmp_path / "quantization.json"
+    path.write_text(json.dumps({"layers": {"MatMul_0": {"bits": 16}}}))
+
+    with pytest.raises(ValueError, match="bits must be 4 or 8, got 16.*'layers' to null"):
+        QuantizationConfig.load(path)
 
 
 def test_onnx_weights_quantize_file(tmp_path):

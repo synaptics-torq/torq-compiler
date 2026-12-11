@@ -277,7 +277,7 @@ def test_known_assert_hint_replaces_report_hint():
     assert diag.cls == "assert"
     assert diag.hint == (
         "Known-unsupported configuration, not a compiler bug: f32 conv requires "
-        "bf16 input/weights (convert the model dtype, e.g. torq-lab convert_dtype, and recompile)"
+        "bf16 input/weights (recompile with --torq-convert-dtypes)"
     )
     assert diag.source_loc == "<<SRC>>/compiler/torq/Utils/Kernel.cpp:3604"
     assert "bf16" in diag.raw_message

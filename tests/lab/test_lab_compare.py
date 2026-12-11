@@ -53,6 +53,15 @@ def test_unmatched_infinity_fails_but_matching_infinity_passes():
     assert compare_outputs([matching], [matching]).passed
 
 
+def test_absolute_gate_handles_empty_and_nonfinite_outputs():
+    cfg = {"use_abs_tol_gate": True}
+    empty = np.array([], np.float32)
+    expected = np.array([np.inf], np.float32)
+    assert compare_outputs([empty], [empty], cfg).passed
+    assert compare_outputs([expected], [expected], cfg).passed
+    assert not compare_outputs([-expected], [expected], cfg).passed
+
+
 def test_allowed_wrong_fraction():
     expected = np.array([1.0, 1.0, 1.0, 1.0], np.float32)
     observed = np.array([1.0, 1.0, 1.0, 2.0], np.float32)

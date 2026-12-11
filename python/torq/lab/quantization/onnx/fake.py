@@ -18,8 +18,8 @@ from torq.lab.pipeline.io import ConvertIODTypesPolicy, cast_round_trip
 def onnx_fake_quantize(model: onnx.ModelProto) -> onnx.ModelProto:
     """Round FP32/INT64/UINT64 initializers through BF16/INT32/UINT32.
 
-    Fake-quantizes weights so the ONNX reference path matches the precision of
-    a model compiled with ``--torq-convert-dtypes --torq-convert-io-dtype``.
+    Store the rounded initializers in their original dtypes. For example, FP32
+    initializers retain their ONNX dtype after rounding through BF16 precision.
     """
     for init in model.graph.initializer:
         if init.data_type not in (TensorProto.FLOAT, TensorProto.INT64, TensorProto.UINT64):

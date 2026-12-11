@@ -54,7 +54,6 @@ for f in \
     torq/lab/profiling/annotate.py \
     torq/lab/profiling/perfetto.py \
     torq/lab/model_tools/extraction/onnx/layers.py \
-    torq/lab/model_tools/dtype_conversion/onnx.py \
     torq/lab/logging.py \
     torq/lab/metrics.py \
     torq/lab/model_tools/extraction/tflite/layers.py \
@@ -208,10 +207,6 @@ PY
 
 echo "=== torq-gen-config --help (console script) ==="
 "${VENV}/bin/torq-gen-config" --help >/dev/null
-
-echo "=== torq-convert-dtype --help (console script) ==="
-"${VENV}/bin/torq-convert-dtype" --help >/dev/null
-"${VENV}/bin/torq-convert-dtype" onnx --help >/dev/null
 
 echo "=== torq-convert-static --help (console script) ==="
 "${VENV}/bin/torq-convert-static" --help >/dev/null

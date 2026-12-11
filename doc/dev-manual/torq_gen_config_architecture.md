@@ -77,11 +77,10 @@ python/torq/gen_config/
                          compile+run+compare loop, incremental JSON, reports.
                          Driven by cli.py.
 
-    (ONNX layer/subgraph extraction, ONNX dtype conversions, ONNX
-     quantization, the TFLite FlatBuffer layer extractor, the Case
-     container and the verbosity flag live in torq.lab: the Case container at
-     the package root, model_tools/extraction/onnx/,
-     model_tools/dtype_conversion/onnx.py, quantization/onnx/,
+    (ONNX layer/subgraph extraction, ONNX quantization, the TFLite FlatBuffer
+     layer extractor, the Case container and the verbosity flag live in
+     torq.lab: the Case container at the package root,
+     model_tools/extraction/onnx/, quantization/onnx/,
      model_tools/extraction/tflite/, logging.py —
      re-exported by torq.testing for the in-tree test framework.)
 ```
@@ -98,7 +97,7 @@ python/torq/gen_config/
 | `_options.py` | `DiscoveryConfig` option container | No |
 | `_cache.py` | Versioned artifact cache | No |
 | `_runner.py` | Standalone discovery/run engine | **Yes** (ONNX) |
-| `torq.lab` (`model_tools.extraction.onnx`, `model_tools.dtype_conversion.onnx`, `quantization.onnx`, `model_tools.extraction.tflite`, `logging`, package-root `Case`) | ONNX extraction/conversion/quantization, TFLite layer extraction, `Case`, verbosity | **Yes** (ONNX) |
+| `torq.lab` (`model_tools.extraction.onnx`, `quantization.onnx`, `model_tools.extraction.tflite`, `logging`, package-root `Case`) | ONNX extraction/quantization, TFLite layer extraction, `Case`, verbosity | **Yes** (ONNX) |
 | `cli.py` | argparse, user-facing commands (in-process) | No |
 | `view.py` | Pretty-print report / compiler JSONs | No |
 
@@ -149,8 +148,9 @@ python/torq/gen_config/
    model-format dependencies. One import from `_utils` is deferred (inside a
    function) to avoid a circular dependency.
 2. `_runner.py` holds the discovery/run engine; the ONNX-specific extraction
-   and conversion live in `torq.lab.model_tools.extraction.onnx` / `torq.lab.model_tools.dtype_conversion.onnx`,
-   quantization in `torq.lab.quantization.onnx.static`.
+   lives in `torq.lab.model_tools.extraction.onnx`, quantization in
+   `torq.lab.quantization.onnx.static`. Dtype narrowing is the compiler's
+   (`--torq-convert-dtypes`), not a gen_config model rewrite.
 3. No module in the package may import the test framework (`torq.testing`)
    — this is enforced by `scripts/verify_torq_wheel.sh`, which checks the
    packaged modules for test-framework imports and asserts that importing
@@ -351,7 +351,7 @@ cli.py:cmd_edit()
 
 ### Step 1: Create `_<format>.py` extraction/conversion helpers
 
-Mirror `torq.lab.model_tools.extraction.onnx` / `torq.lab.model_tools.dtype_conversion.onnx`: model loading,
+Mirror `torq.lab.model_tools.extraction.onnx`: model loading,
 layer/subgraph extraction, and conversion to MLIR:
 
 ```python
@@ -491,9 +491,7 @@ Every discover/run option is a native `torq-gen-config` flag
 | `--debug-ir=DIR` | Dump IR for debugging |
 | `--skip-executors=nss,css` | Skip specific executors |
 | `--skip-ops=MaxPool,Add` | Skip specific ONNX op types |
-| `--auto-convert-bf16` | Convert FP32 to BF16 |
-| `--auto-convert-int32` | Convert INT64 tensors to INT32 |
-| `--save-bf16-model=PATH` | Save converted BF16 model |
+| `--auto-convert-dtypes` | Compile with `--torq-convert-dtypes --torq-convert-io-dtype` |
 | `--subgraph-from=OP` | Subgraph start |
 | `--subgraph-to=OP` | Subgraph end |
 | `--collect-timing` | Collect compile and runtime timing data |

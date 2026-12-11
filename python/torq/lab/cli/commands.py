@@ -492,7 +492,7 @@ def _cmd_burn(args) -> int:
 
 
 def main(argv=None) -> int:
-    # Intercept delegated commands (gen_config, quantize, analyze, convert_dtype, convert_static)
+    # Intercept delegated commands (gen_config, quantize, analyze, convert_static)
     # before building the parser to avoid importing onnxruntime/tensorflow at parse time.
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -513,10 +513,6 @@ def main(argv=None) -> int:
         from torq.lab.quantization.onnx.cli import analyze_main
 
         return analyze_main(argv[1:])
-    elif task == "convert_dtype":
-        from torq.lab.model_tools.dtype_conversion.onnx import main as convert_dtype_main
-
-        return convert_dtype_main(argv[1:])
     elif task == "convert_static":
         from torq.lab.model_tools.shape_conversion.tflite import main as convert_static_main
 

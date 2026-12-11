@@ -26,7 +26,6 @@ import tensorflow as tf
 import torch
 import torch.nn as nn
 
-from torq.lab.model_tools.dtype_conversion.onnx import convert_onnx_model
 from torq.testing.onnx import onnx_model_fixture
 from torq.testing.tensorflow import keras_model_fixture
 from torq.testing.versioned_fixtures import (
@@ -227,12 +226,6 @@ def conv_sweep_params(n=N):
 # ---------------------------------------------------------------------------
 
 
-@versioned_hashable_object_fixture
-def conv_onnx_dtype(case_config):
-    # 'f32' or 'bf16'
-    return case_config.get('onnx_dtype', 'f32')
-
-
 def _build_conv(p):
     Conv = nn.Conv2d if p.rank == 2 else nn.Conv1d
     if p.rank == 2:
@@ -243,7 +236,7 @@ def _build_conv(p):
 
 
 @onnx_model_fixture
-def conv_onnx_model(request, keras_model_params, conv_onnx_dtype):
+def conv_onnx_model(request, keras_model_params):
     # keras_model_params carries the ConvModelParams (shared with the keras path).
     p = keras_model_params
     torch.manual_seed(0)
@@ -256,18 +249,8 @@ def conv_onnx_model(request, keras_model_params, conv_onnx_dtype):
     buf = io.BytesIO()
     torch.onnx.export(net, x, buf, opset_version=17,
                       input_names=["input"], output_names=["output"])
-    model = onnx.load_from_string(buf.getvalue())
-
-    if conv_onnx_dtype == "bf16":
-        model = convert_onnx_model(
-            model,
-            "bf16",
-            convert_io=True,
-            target_opset=22,
-            remove_unused_node_outputs=False,
-        )
-
-    return model
+    # f32: dtype narrowing is a compile-time choice (--torq-convert-dtypes).
+    return onnx.load_from_string(buf.getvalue())
 
 
 # ---------------------------------------------------------------------------

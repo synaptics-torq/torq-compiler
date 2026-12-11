@@ -67,13 +67,6 @@ def test_missing_model_exits_1_on_stderr():
     assert "error: 'model' is required unless --config is given" in result.stderr
 
 
-def test_convert_dtype_invalid_choice_exits_2():
-    result = _run_lab(["convert_dtype", "bogus"])
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert "invalid choice: 'bogus'" in result.stderr
-
-
 def test_convert_static_invalid_choice_exits_2():
     result = _run_lab(["convert_static", "bogus"])
     assert result.returncode == 2

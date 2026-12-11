@@ -341,7 +341,6 @@ These commands write a new model, which you then compile:
 | Quantize without calibration | `torq-lab quantize dynamic -i model.onnx -o model.int8.onnx` |
 | Quantize only the weights (LLMs) | `torq-lab quantize weights -i model.onnx -o model.w8.onnx --bits 8` |
 | Find the layers that lose accuracy when quantized | `torq-lab analyze dynamic -i model.onnx -o report.json` |
-| Convert an ONNX model to bf16 | `torq-lab convert_dtype onnx -i model.onnx -o model_bf16.onnx -d bf16 --convert-io` |
 | Give a TFLite model static shapes | `torq-lab convert_static tflite -i model.tflite -o model_static.tflite` |
 
 Their options are in [Model preparation commands](torq_lab_reference.md#model-preparation-commands).

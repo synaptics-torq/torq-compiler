@@ -108,14 +108,148 @@ def test_compare_fn_points_at_the_compiled_vmfb(tmp_path, monkeypatch):
         cfg,
         mlir,
         compile_dir,
+        ["--torq-convert-dtypes", "--torq-convert-io-dtype"],
         None,
         [np.zeros(2, np.float32)],
-        _runner._comparison_config_dict({"fp_avg_tol": 0.01, "fp_max_tol": 0.01}),
+        _runner._comparison_config_dict({"fp_avg_tol": 0.01, "fp_max_tol": 0.01}, []),
     )
     compare_fn()
 
     assert len(captured) == 1
     assert captured[0].vmfb_path == compile_dir / "onnx_mlir.abc123.vmfb"
+    # run() derives its I/O dtype policy from the compile options.
+    assert captured[0].compiler_options == ["--torq-convert-dtypes", "--torq-convert-io-dtype"]
+
+
+def test_narrowed_io_rounds_reference_and_gates_near_zero_diffs(tmp_path, monkeypatch):
+    """Under --torq-convert-dtypes --torq-convert-io-dtype the reference sees bf16 I/O,
+    and a bf16-ULP diff on a near-zero output is not counted as wrong."""
+    import ml_dtypes
+
+    from torq.gen_config import _runner
+    from torq.lab.verification.compare import compare_outputs
+
+    seen = []
+
+    def fake_reference(cfg, onnx_path, mlir_path, inputs, work_dir):
+        seen.append(inputs[0])
+        return [inputs[0] * 1.0]
+
+    monkeypatch.setattr(_runner, "_compute_reference_outputs", fake_reference)
+    cfg = SimpleNamespace(recompute_cache=True)
+    cache = _runner.Cache(str(tmp_path / "cache"))
+    x = np.array([1.00390625, 0.5], np.float32)  # rounds to 1.0 in bf16
+    narrowed = ["--torq-convert-dtypes=1", "--torq-convert-io-dtype=true"]
+
+    ref = _runner._reference_outputs(cfg, cache, None, None, "v1", [x], None, narrowed)
+    assert seen[-1][0] == 1.0 and ref[0][0] == 1.0
+    ref = _runner._reference_outputs(cfg, cache, None, None, "v1", [x], None, [])
+    assert seen[-1][0] == x[0]
+
+    expected = [np.array([40.0, 0.01], np.float32)]
+    observed = [np.array([40.0, 0.25], ml_dtypes.bfloat16).astype(np.float32)]
+    tol = {"fp_avg_tol": 0.01, "fp_max_tol": 0.01}
+    assert not compare_outputs(observed, expected, _runner._comparison_config_dict(tol, [])).passed
+    assert compare_outputs(observed, expected, _runner._comparison_config_dict(tol, narrowed)).passed
+
+
+def test_compile_model_keeps_compile_log_for_dtype_report(tmp_path, monkeypatch):
+    import torq.lab.pipeline.workflow as workflow
+    from torq.gen_config import _runner
+
+    captured = []
+
+    class FakePipe:
+        def __init__(self, config):
+            self.config = config
+            captured.append(config)
+
+        def compile(self):
+            return workflow.CompileResult(
+                vmfb_path=self.config.work_dir / "m.vmfb", command=[], elapsed=0.0,
+                diagnostics="remark: constant bf16: values=4\n",
+            )
+
+    monkeypatch.setattr(workflow, "ModelPipeline", FakePipe)
+    cfg = SimpleNamespace(
+        runtime_hw_type="sim", debug_ir=False, compiler_timeout=60, recompute_cache=False
+    )
+    cache = _runner.Cache(str(tmp_path / "cache"))
+    mlir = tmp_path / "m.mlir"
+    mlir.write_text("")
+
+    out = _runner._compile_model(
+        cfg, cache, mlir, "v1", "nss", "--torq_chip=SL2610",
+        ["--torq-dtype-report", "--torq-convert-dtypes"],
+    )
+    assert (out / "compile.log").read_text() == "remark: constant bf16: values=4\n"
+
+    for options in (["--torq-convert-dtypes"], ["--torq-dtype-report", "--torq-dtype-report=false"]):
+        out = _runner._compile_model(cfg, cache, mlir, "v1", "nss", "--torq_chip=SL2610", options)
+        assert not (out / "compile.log").exists(), options
+
+    from torq.lab.pipeline.tools import ToolError
+
+    def fail(self):
+        raise ToolError(["torq-compile"], 1, "error: boom\n")
+
+    monkeypatch.setattr(FakePipe, "compile", fail)
+    with pytest.raises(ToolError):
+        _runner._compile_model(
+            cfg, cache, mlir, "v2", "nss", "--torq_chip=SL2610", ["--torq-dtype-report=true"]
+        )
+    logs = [p.read_text() for p in (tmp_path / "cache").rglob("compile.log")]
+    assert "error: boom\n" in logs
+
+
+    from torq.lab import LabError
+
+    def fail_with_cause(self):
+        try:
+            fail(self)
+        except ToolError as exc:
+            raise LabError("Cannot compile dynamic dimensions") from exc
+
+    monkeypatch.setattr(FakePipe, "compile", fail_with_cause)
+    with pytest.raises(LabError, match="Cannot compile dynamic dimensions"):
+        _runner._compile_model(
+            cfg, cache, mlir, "v3", "nss", "--torq_chip=SL2610", ["--torq-dtype-report=1"]
+        )
+    logs = [p.read_text() for p in (tmp_path / "cache").rglob("compile.log")]
+    assert "Cannot compile dynamic dimensions\n\nerror: boom\n" in logs
+
+
+@pytest.mark.parametrize("old_key", ["auto_convert_bf16", "auto_convert_int32"])
+def test_discover_rejects_removed_dtype_config_keys(tmp_path, old_key, capsys):
+    from torq.gen_config.cli import main
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"gen_config": {old_key: True}}))
+    assert main(["discover", "--config", str(config)]) == 1
+    assert f"gen_config.{old_key} was removed. Use gen_config.auto_convert_dtypes." in capsys.readouterr().err
+
+
+def test_full_case_pins_dynamic_batch_before_import(tmp_path, monkeypatch):
+    from torq.gen_config import _runner
+
+    shape = ["batch", 3]
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["input"], ["output"])], "dynamic_batch",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+    )
+    model = helper.make_model(graph)
+    cfg = SimpleNamespace(recompute_cache=False, compiler_timeout=60)
+    cache = _runner.Cache(str(tmp_path / "cache"))
+
+    def import_onnx(source, target, timeout):
+        graph = onnx.load(source).graph
+        for info in (graph.input[0], graph.output[0]):
+            assert [d.dim_value for d in info.type.tensor_type.shape.dim] == [1, 3]
+        Path(target).touch()
+
+    monkeypatch.setattr(_runner, "convert_onnx_to_mlir", import_onnx)
+    _runner._case_onnx_and_mlir(cfg, cache, _runner.Case("dynamic_batch_full_model", model))
 
 
 @needs_tools
@@ -139,10 +273,10 @@ class TestStandaloneCliWorkflows:
             output_dir=str(work_dir / "out"),
             skip_executors="nss,css",
             skip_mode=True,
-            # BF16 like the legacy tests: an FP32 full-model compile trips a
-            # known torq-compile assertion (Kernel.cpp iWidth requires bf16)
-            # on the compiler-JSON-only run path.
-            auto_convert_bf16=True,
+            # An FP32 full-model compile trips a known torq-compile assertion
+            # (Kernel.cpp iWidth requires bf16) on the compiler-JSON-only run
+            # path, so ask for the compiler's dtype conversion.
+            auto_convert_dtypes=True,
             collect_timing=True,
             timing_runs=2,
             recompute_cache=True,
@@ -212,7 +346,7 @@ class TestStandaloneCliWorkflows:
             "run",
             f"--model={TEST_MODEL}",
             f"--output-dir={output_dir}",
-            "--auto-convert-bf16",
+            "--auto-convert-dtypes",
         )
         assert run_result.returncode == 0, (
             f"run with compiler JSON only failed: {run_result.returncode}\n"
@@ -262,7 +396,7 @@ class TestStandaloneCliWorkflows:
             "run",
             f"--model={TEST_MODEL}",
             f"--output-dir={output_dir}",
-            "--auto-convert-bf16",
+            "--auto-convert-dtypes",
         )
         assert run_result.returncode == 0, (
             f"run after edit failed: {run_result.returncode}\n"
@@ -562,52 +696,6 @@ def test_onnx_static_quantize_full_integer():
     assert quantized.graph.output[0].type.tensor_type.elem_type == TensorProto.INT8
 
 
-def test_auto_bf16_accepts_full_bf16_constant_range():
-    from torq.gen_config._runner import _maybe_apply_bf16_conversion
-
-    constant = numpy_helper.from_array(np.array([1e10], dtype=np.float32), "constant")
-    graph = helper.make_graph(
-        [helper.make_node("Add", ["input", "constant"], ["output"])],
-        "large-bf16-constant",
-        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1])],
-        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])],
-        [constant],
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
-
-    converted = _maybe_apply_bf16_conversion(model, Path("model.onnx"), True, None)
-
-    converted_constant = next(
-        initializer
-        for initializer in converted.graph.initializer
-        if initializer.name == "constant_bf16"
-    )
-    assert converted_constant.data_type == TensorProto.BFLOAT16
-
-
-def test_auto_bf16_fixes_dynamic_batch_in_returned_and_saved_model(tmp_path):
-    from torq.gen_config._runner import _maybe_apply_bf16_conversion
-
-    graph = helper.make_graph(
-        [helper.make_node("Identity", ["input"], ["output"])],
-        "dynamic-batch",
-        [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["batch", 2])],
-        [helper.make_tensor_value_info("output", TensorProto.FLOAT, ["batch", 2])],
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
-    saved_path = tmp_path / "model-bf16.onnx"
-
-    converted = _maybe_apply_bf16_conversion(
-        model, Path("model.onnx"), True, str(saved_path)
-    )
-
-    for converted_model in (converted, onnx.load(saved_path)):
-        input_batch = converted_model.graph.input[0].type.tensor_type.shape.dim[0]
-        output_batch = converted_model.graph.output[0].type.tensor_type.shape.dim[0]
-        assert input_batch.dim_value == 1
-        assert output_batch.dim_value == 1
-
-
 def test_convert_qdq_to_full_integer():
     """Full-integer rewrite removes I/O Q/DQ nodes and changes graph I/O to int8."""
     qdq_model = onnx_static_quantize(_load_example_model())
@@ -725,14 +813,12 @@ def test_discovery_config_from_config_and_args(tmp_path):
         torq_hw_type=None,
         compiler_option=[],
         runtime_option=[],
-        auto_convert_bf16=False,
-        auto_convert_int32=False,
+        auto_convert_dtypes=False,
         log_file=None,
         verbose=False,
         skip_mode=False,
         skip_executors=None,
         skip_ops=None,
-        save_bf16_model=None,
         subgraph_from=None,
         subgraph_to=None,
         collect_timing=False,
@@ -791,14 +877,12 @@ def test_discovery_config_cli_overrides_config_file(tmp_path):
         torq_hw_type=None,
         compiler_option=[],
         runtime_option=[],
-        auto_convert_bf16=False,
-        auto_convert_int32=False,
+        auto_convert_dtypes=False,
         log_file=None,
         verbose=False,
         skip_mode=False,
         skip_executors=None,
         skip_ops=None,
-        save_bf16_model=None,
         subgraph_from=None,
         subgraph_to=None,
         collect_timing=False,
@@ -855,14 +939,12 @@ def test_discovery_config_remote_mapping(tmp_path):
         torq_hw_type=None,
         compiler_option=[],
         runtime_option=[],
-        auto_convert_bf16=False,
-        auto_convert_int32=False,
+        auto_convert_dtypes=False,
         log_file=None,
         verbose=False,
         skip_mode=False,
         skip_executors=None,
         skip_ops=None,
-        save_bf16_model=None,
         subgraph_from=None,
         subgraph_to=None,
         collect_timing=False,

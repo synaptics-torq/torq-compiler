@@ -13,12 +13,13 @@ see the same precision.
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import ml_dtypes  # support for the bfloat16 dtype
 import numpy as np
 
 from torq.lab import LabError
+from torq.lab.pipeline.tools import compiler_bool_enabled
 
 @dataclass
 class TensorType:
@@ -480,6 +481,13 @@ class ConvertIODTypesPolicy:
         if self.mode == "exclude":
             return idx not in indices
         raise ValueError(f"Unknown mode: {self.mode}, expected one of [None, 'all', 'include', 'exclude']")
+
+    @classmethod
+    def from_compiler_options(cls, options: Sequence[str]) -> "ConvertIODTypesPolicy":
+        enabled = all(compiler_bool_enabled(options, flag) for flag in (
+            "torq-convert-dtypes", "torq-convert-io-dtype",
+        ))
+        return cls.parse_from_args(["all"], enabled)
 
     @classmethod
     def parse_from_args(cls, args: list[str], torq_convert_dtypes: bool) -> "ConvertIODTypesPolicy":

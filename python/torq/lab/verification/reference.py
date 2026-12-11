@@ -8,7 +8,7 @@
 
 The numpy/ONNX helpers accept plain arrays / ONNX models and return arrays, so
 they are reusable outside the test suite. ``llvmcpu_reference_outputs`` covers
-the graphs those helpers cannot execute (e.g. bf16 elementwise/conv graphs):
+graphs those helpers cannot execute:
 it compiles an MLIR model for IREE's ``llvm-cpu`` backend and runs it with
 ``iree-run-module``, serving as the golden reference for such models.
 
@@ -44,42 +44,6 @@ def torch_tanh_gelu_numpy(x, output_dtype=None):
     if output_dtype is not None:
         y = y.astype(output_dtype, copy=False)
     return y
-
-
-def has_bf16_matmul(model):
-    """Check if model contains MatMul with bf16."""
-    graph = model.graph
-    value_info = {vi.name: vi.type.tensor_type.elem_type
-                  for vi in list(graph.value_info) + list(graph.input) + list(graph.output)
-                  if hasattr(vi.type, 'tensor_type')}
-    for node in graph.node:
-        if node.op_type == 'MatMul':
-            node_inputs = list(node.input)
-            node_outputs = list(node.output)
-            if any(value_info.get(name) == TensorProto.BFLOAT16 for name in node_inputs + node_outputs):
-                return True
-            if any(init.data_type == TensorProto.BFLOAT16 for init in graph.initializer
-                   if init.name in node_inputs):
-                return True
-    return False
-
-
-def has_bf16_einsum(model):
-    """Check if model contains Einsum with bf16."""
-    graph = model.graph
-    value_info = {vi.name: vi.type.tensor_type.elem_type
-                  for vi in list(graph.value_info) + list(graph.input) + list(graph.output)
-                  if hasattr(vi.type, 'tensor_type')}
-    for node in graph.node:
-        if node.op_type == 'Einsum':
-            node_inputs = list(node.input)
-            node_outputs = list(node.output)
-            if any(value_info.get(name) == TensorProto.BFLOAT16 for name in node_inputs + node_outputs):
-                return True
-            if any(init.data_type == TensorProto.BFLOAT16 for init in graph.initializer
-                   if init.name in node_inputs):
-                return True
-    return False
 
 
 def has_gelu(model):
@@ -142,12 +106,7 @@ def numpy_global_average_pool(x):
 
 
 def execute_onnx_model_numpy(model, input_data):
-    """
-    Execute ONNX model using numpy, with special handling for bf16 MatMul operations.
-    NumPy's matmul accepts bf16 arrays directly and handles promotion to float32 internally,
-    then we convert the result back to bf16 if needed. Uses manual execution with numpy
-    for MatMul and onnxruntime for other operations.
-    """
+    """Execute supported ONNX ops with NumPy and delegate other ops to ONNX Runtime."""
     graph = model.graph
 
     # Build value info map
@@ -173,11 +132,10 @@ def execute_onnx_model_numpy(model, input_data):
 
         if node.op_type == 'MatMul' and len(inputs) >= 2:
             result = np.matmul(inputs[0], inputs[1])
-            # Convert to bf16 if output type requires it
-            if node.output and node.output[0] in value_info_map:
-                vi = value_info_map[node.output[0]]
-                if hasattr(vi.type, 'tensor_type') and vi.type.tensor_type.elem_type == TensorProto.BFLOAT16:
-                    result = result.astype('bfloat16')
+            output = value_info_map.get(node.output[0])
+            if output is not None and output.type.tensor_type.elem_type:
+                dtype = helper.tensor_dtype_to_np_dtype(output.type.tensor_type.elem_type)
+                result = result.astype(dtype, copy=False)
             tensor_values[node.output[0]] = result
 
         elif node.op_type == "Einsum":
@@ -291,12 +249,9 @@ def _one_line(exc: Exception, limit: int = 300) -> str:
 def onnx_reference_outputs(onnx_path, inputs: List[np.ndarray]) -> List[np.ndarray]:
     """Compute reference outputs for an ONNX model on ``inputs`` (graph order).
 
-    ``inputs`` is the list of input arrays the VMFB was run on (same values,
-    same order). Tier 1: native ``onnxruntime.InferenceSession`` (handles bf16
-    where the host supports it). Tier 2, on ORT failure: the fp32-fake numpy
-    hybrid ``execute_onnx_model_numpy`` (bf16 MatMul promoted to fp32 then cast
-    back). If tier 2 also fails, raise ``LabError`` naming the op it could not
-    execute and telling the user to supply explicit goldens.
+    Inputs follow the VMFB's input order. Try ONNX Runtime first, then the
+    NumPy executor. If both fail, raise ``LabError`` with the failing op and
+    instructions for supplying explicit goldens.
     """
     onnx_path = Path(onnx_path)
     try:
@@ -311,17 +266,12 @@ def onnx_reference_outputs(onnx_path, inputs: List[np.ndarray]) -> List[np.ndarr
             op = _extract_op_type(numpy_exc)
             from torq.lab.cli.commands import _hint
 
-            # Surface both tiers' underlying errors: for an fp32 model that ORT
-            # loaded but failed to *run* (e.g. an out-of-range control input),
-            # the onnxruntime error is the actionable one, not a bf16 story.
             raise LabError(
                 f"Could not compute an ONNX reference for {onnx_path}: neither this "
                 "host's onnxruntime nor the numpy reference could execute it.\n"
                 f"  onnxruntime: {_one_line(ort_exc)}\n"
                 f"  numpy fallback: {_one_line(numpy_exc)}\n"
-                f"(could not execute op '{op}'; bf16 ops without native ORT kernels are "
-                "one common cause, but check the errors above -- an invalid input value or "
-                "shape is another.)\n\n"
+                f"(could not execute op '{op}').\n\n"
                 "Supply goldens explicitly instead:\n"
                 f"  {_hint(f'verify {onnx_path} --golden out_0.npy [out_1.npy ...]')}"
             ) from numpy_exc

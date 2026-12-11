@@ -136,7 +136,7 @@ def _compare_one(idx, observed, expected, cfg) -> TensorComparison:
                 # large relative difference.  Opt-in via use_abs_tol_gate so existing callers
                 # keep the pure relative gate unchanged.
                 expected_fp = expected_val.astype(np.float32)
-                abs_tol = cfg["fp_abs_tol_frac"] * np.max(np.abs(expected_fp[np.isfinite(expected_fp)]))
+                abs_tol = cfg["fp_abs_tol_frac"] * np.max(np.abs(expected_fp[np.isfinite(expected_fp)]), initial=0.0)
                 wrong = int(np.sum((rel_diff > cfg["fp_max_tol"]) & (abs_diff > abs_tol)))
             else:
                 wrong = int(np.sum(rel_diff > cfg["fp_max_tol"]))

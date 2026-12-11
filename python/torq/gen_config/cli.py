@@ -44,10 +44,8 @@ def _validate_model_and_flags(args: argparse.Namespace) -> Optional[str]:
         return f"Model not found: {model_path}"
     if str(model_path).lower().endswith(".tflite"):
         return "standalone discovery/run supports ONNX models only; TFLite discovery was removed"
-    if args.auto_convert_bf16 and args.quantize:
-        return "--auto-convert-bf16 and --quantize are mutually exclusive."
-    if getattr(args, "auto_convert_int32", False) and args.quantize:
-        return "--auto-convert-int32 and --quantize are mutually exclusive."
+    if args.auto_convert_dtypes and args.quantize:
+        return "--auto-convert-dtypes and --quantize are mutually exclusive."
     return None
 
 
@@ -55,8 +53,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
     """Run executor discovery on an ONNX model (in-process)."""
     from torq.gen_config._options import DiscoveryConfig
 
-    # Build config from args + config files
-    cfg = DiscoveryConfig.from_config_and_args(args)
+    try:
+        cfg = DiscoveryConfig.from_config_and_args(args)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     error = _validate_model_and_flags(args) if args.model else (
         "--model is required (or provide it via --config)" if not cfg.model_path else None
     )
@@ -73,8 +74,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     """Run the full model test with discovered executor assignments."""
     from torq.gen_config._options import DiscoveryConfig
 
-    # Build config from args + config files
-    cfg = DiscoveryConfig.from_config_and_args(args)
+    try:
+        cfg = DiscoveryConfig.from_config_and_args(args)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     error = _validate_model_and_flags(args) if args.model else (
         "--model is required (or provide it via --config)" if not cfg.model_path else None
     )
@@ -457,15 +461,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             help="Extra option for torq-run-module; repeatable",
         )
         p.add_argument(
-            "--auto-convert-bf16",
+            "--auto-convert-dtypes",
             action="store_true",
-            help="Automatically convert FP32 models to BF16",
-        )
-        p.add_argument(
-            "--auto-convert-int32",
-            action="store_true",
-            help="Automatically convert INT64 ONNX tensors to INT32 "
-            "(applied after --auto-convert-bf16 when both are enabled)",
+            help="Narrow model dtypes at compile time (--torq-convert-dtypes "
+            "--torq-convert-io-dtype): FP32/FP16 to BF16, INT64 to INT32",
         )
         p.add_argument("--log-file", help="Redirect output to log file")
         p.add_argument(
@@ -494,9 +493,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--skip-ops",
         help="Comma-separated list of ONNX op types to skip (e.g., MaxPool,Add). "
         "Skipped layers get recommended_executor=null in the JSON.",
-    )
-    discover_parser.add_argument(
-        "--save-bf16-model", help="Save converted BF16 model to path"
     )
     discover_parser.add_argument("--subgraph-from", help="Start op name for subgraph")
     discover_parser.add_argument("--subgraph-to", help="End op name for subgraph")

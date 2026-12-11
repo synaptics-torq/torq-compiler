@@ -4,8 +4,7 @@
 """Weight-only quantization for ONNX models.
 
 Supports int8 (asymmetric, ORT-matching) and int4 (signed) block quantization
-of MatMul weight initializers.  Optionally dequantizes back to a single bf16
-model suitable for IREE compilation.
+of MatMul weight initializers.  Optionally dequantizes the weights back into the model as fp32.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ import onnx
 from onnx import TensorProto, numpy_helper
 
 from torq.lab.logging import add_logging_args, configure_logging
-from ._config import LayerQuantConfig, QuantizationConfig
+from ._config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -217,13 +216,6 @@ def _fp32_to_bf16_precision(arr: np.ndarray) -> np.ndarray:
     return truncated.copy()
 
 
-def _fp32_to_bf16_raw(arr: np.ndarray) -> bytes:
-    """Convert fp32 array to raw bf16 bytes (truncation)."""
-    u32 = arr.astype(np.float32).view(np.uint32)
-    u16 = (u32 >> 16).astype(np.uint16)
-    return u16.tobytes()
-
-
 def _pack_int4(values: np.ndarray) -> bytes:
     """Pack int4 values (range [-8, 7]) into bytes, 2 values per byte.
 
@@ -255,6 +247,15 @@ def _make_int4_initializer(
 # ---------------------------------------------------------------------------
 # WeightQuantizer — operates on an ONNX model
 # ---------------------------------------------------------------------------
+
+
+def _require_fp32_source(model: onnx.ModelProto) -> None:
+    graph = model.graph
+    if any(init.data_type == TensorProto.BFLOAT16 for init in graph.initializer) or any(
+        value.type.tensor_type.elem_type == TensorProto.BFLOAT16
+        for value in (*graph.input, *graph.output, *graph.value_info)
+    ):
+        raise ValueError("Weight quantization and analysis require FP32 source ONNX")
 
 
 class WeightQuantizer:
@@ -290,9 +291,9 @@ class WeightQuantizer:
 
         Parameters
         ----------
-        bits : 4, 8, or 16 (16 → bf16 conversion only, no quantization)
+        bits : 4 or 8
         block_size : block size for int4/int8 quantization
-        dequantize_weights : if True, dequantize back and output a bf16 model
+        dequantize_weights : if True, dequantize back into the model
         """
         config = QuantizationConfig.uniform(bits, block_size)
         return self.quantize(config, dequantize_weights=dequantize_weights)
@@ -308,7 +309,7 @@ class WeightQuantizer:
         ----------
         config : quantization configuration
         dequantize_weights : if True, dequantize all weights and produce a
-            single bf16 model ready for compilation
+            single model ready for compilation
         """
         model = self._load_model()
         self.quantize_model(model, config, dequantize_weights=dequantize_weights)
@@ -331,18 +332,16 @@ class WeightQuantizer:
         model : the fp32 ONNX model to quantize
         config : quantization configuration
         dequantize_weights : if True, dequantize all weights and produce a
-            single bf16 model ready for compilation
+            single model ready for compilation
         """
+        _require_fp32_source(model)
         matmul_info = self._find_matmul_weights(model)
         logger.info("Found %d MatMul weight layers", len(matmul_info))
 
-        # Check if this is a bf16-only conversion (all layers bits=16)
-        all_bf16 = all(
-            config.get(node.name).bits == 16 for node, _, _ in matmul_info
-        )
-
-        if dequantize_weights or all_bf16:
-            self._quantize_dequantize_bf16(model, matmul_info, config)
+        if all(config.get(node.name) is None for node, _, _ in matmul_info):
+            logger.warning("No MatMul weights selected for quantization.")
+        elif dequantize_weights:
+            self._quantize_dequantize(model, matmul_info, config)
         else:
             self._quantize_to_dql(model, matmul_info, config)
         return model
@@ -391,8 +390,7 @@ class WeightQuantizer:
     ) -> None:
         """Replace MatMul weights with DequantizeLinear + MatMul.
 
-        Produces int8/int4 weights with bf16 scales.
-        bf16 (bits=16) layers are left as-is.
+        Produces int8/int4 weights with fp32 scales.
 
         ``precomputed`` maps MatMul node names to weights that are already
         quantized, for example by GPTQ (see :mod:`._gptq`). These weights are
@@ -404,12 +402,12 @@ class WeightQuantizer:
         init_map = {i.name: i for i in model.graph.initializer}
         nodes_to_add = []
 
-        counts = {"int4": 0, "int8": 0, "bf16": 0}
+        counts = {"int4": 0, "int8": 0, "unquantized": 0}
 
         for node, weight_name, init in matmul_info:
             layer_cfg = config.get(node.name)
-            if layer_cfg.bits == 16:
-                counts["bf16"] += 1
+            if layer_cfg is None:
+                counts["unquantized"] += 1
                 continue
 
             if node.name in precomputed:
@@ -431,12 +429,8 @@ class WeightQuantizer:
             else:
                 q_init = numpy_helper.from_array(qw.quantized, name=q_name)
 
-            # Scales as bf16
-            s_init = TensorProto()
-            s_init.name = s_name
-            s_init.dims[:] = list(qw.scales.shape)
-            s_init.data_type = TensorProto.BFLOAT16
-            s_init.raw_data = _fp32_to_bf16_raw(qw.scales)
+            # DequantizeLinear returns the scale dtype, matching the fp32 MatMul input.
+            s_init = numpy_helper.from_array(qw.scales.astype(np.float32, copy=False), name=s_name)
 
             # Zero points
             if qw.bits == 4:
@@ -477,32 +471,30 @@ class WeightQuantizer:
             model.graph.node.insert(0, dql)
 
         logger.info(
-            "Quantized layers: %d int4, %d int8, %d bf16 (skipped)",
+            "Quantized layers: %d int4, %d int8, %d unquantized",
             counts["int4"],
             counts["int8"],
-            counts["bf16"],
+            counts["unquantized"],
         )
 
-        # Convert remaining fp32 initializers and I/O to bf16, int64 to int32
-        self._convert_non_weight_to_bf16(model)
-
-    def _quantize_dequantize_bf16(
+    def _quantize_dequantize(
         self,
         model: onnx.ModelProto,
         matmul_info: list[tuple[onnx.NodeProto, str, onnx.TensorProto]],
         config: QuantizationConfig,
     ) -> None:
-        """Quantize → dequantize → replace weights inline, then convert to bf16.
+        """Quantize → dequantize → replace weights inline.
 
-        The result is a single bf16 model with no DQL nodes — weights have the
-        quantization error baked in but are stored as bf16 constants.
+        The result is a single model with no DQL nodes: weights have the quantization
+        error baked in. Their dtype is left alone — narrowing to bf16 is the compiler's
+        --torq-convert-dtypes, not this quantizer's.
         """
-        counts = {"int4": 0, "int8": 0, "bf16": 0}
+        counts = {"int4": 0, "int8": 0, "unquantized": 0}
 
         for node, weight_name, init in matmul_info:
             layer_cfg = config.get(node.name)
-            if layer_cfg.bits == 16:
-                counts["bf16"] += 1
+            if layer_cfg is None:
+                counts["unquantized"] += 1
                 continue
 
             fp32_w = numpy_helper.to_array(init).astype(np.float32)
@@ -519,141 +511,11 @@ class WeightQuantizer:
                     break
 
         logger.info(
-            "Dequantized layers: %d int4, %d int8, %d bf16 (unchanged)",
+            "Dequantized layers: %d int4, %d int8, %d unquantized",
             counts["int4"],
             counts["int8"],
-            counts["bf16"],
+            counts["unquantized"],
         )
-
-        # Convert entire model fp32 → bf16 and int64 → int32
-        self._convert_to_bf16(model)
-
-    @staticmethod
-    def _fix_slice_int64max(model: onnx.ModelProto) -> int:
-        """Replace INT64_MAX in Slice 'ends' with actual dimension sizes.
-
-        ONNX allows ``ends=[INT64_MAX]`` to mean "to the end of the axis",
-        but IREE's ONNX importer cannot handle unbounded slice bounds.
-        This pass resolves them to concrete values via shape inference.
-
-        Must be called **before** int64→int32 conversion (INT64_MAX truncated
-        to int32 produces garbage values).
-
-        Returns the number of Slice nodes fixed.
-        """
-        from onnx import shape_inference
-
-        INT64_MAX = 9223372036854775807
-
-        model_inferred = shape_inference.infer_shapes(model)
-
-        # Build shape map from inferred model
-        shapes: dict[str, list[int]] = {}
-        for v in (
-            list(model_inferred.graph.value_info)
-            + list(model_inferred.graph.input)
-            + list(model_inferred.graph.output)
-        ):
-            if v.type.tensor_type.shape.dim:
-                shapes[v.name] = [
-                    d.dim_value for d in v.type.tensor_type.shape.dim
-                ]
-
-        init_map = {i.name: idx for idx, i in enumerate(model.graph.initializer)}
-
-        fixed = 0
-        for node in model.graph.node:
-            if node.op_type != "Slice":
-                continue
-            inputs = list(node.input)
-            if len(inputs) < 4:
-                continue
-
-            ends_name = inputs[2]
-            axes_name = inputs[3]
-            data_name = inputs[0]
-
-            if ends_name not in init_map or axes_name not in init_map:
-                continue
-
-            ends_arr = numpy_helper.to_array(
-                model.graph.initializer[init_map[ends_name]]
-            )
-            axes_arr = numpy_helper.to_array(
-                model.graph.initializer[init_map[axes_name]]
-            )
-
-            new_ends = ends_arr.copy()
-            needs_fix = False
-            for i, (end_val, axis_val) in enumerate(zip(ends_arr, axes_arr)):
-                if end_val == INT64_MAX:
-                    shape = shapes.get(data_name)
-                    if shape and len(shape) > axis_val and shape[axis_val] > 0:
-                        new_ends[i] = shape[axis_val]
-                        needs_fix = True
-
-            if needs_fix:
-                new_tensor = numpy_helper.from_array(new_ends, name=ends_name)
-                model.graph.initializer[init_map[ends_name]].CopyFrom(new_tensor)
-                fixed += 1
-
-        if fixed:
-            logger.info(
-                "Fixed %d Slice node(s): replaced INT64_MAX ends with actual dims",
-                fixed,
-            )
-        return fixed
-
-    def _convert_to_bf16(self, model: onnx.ModelProto) -> None:
-        """Convert fp32 model to bf16 inline using the proper dtype converter.
-
-        Delegates to :mod:`torq.lab.model_tools.dtype_conversion.onnx` which
-        uses onnx-graphsurgeon with shape inference and proper handling of
-        Slice/Reshape/etc. inputs (kept as int64 per ONNX spec).
-        """
-        from torq.lab.model_tools.dtype_conversion.onnx import (
-            FP32Converter,
-            Int64Converter,
-        )
-
-        # Fix INT64_MAX in Slice ends before int64→int32 conversion
-        self._fix_slice_int64max(model)
-
-        fp32_conv = FP32Converter("bf16", convert_io=True)
-        converted = fp32_conv.convert_model(model)
-
-        int64_conv = Int64Converter("int32", convert_io=True)
-        converted = int64_conv.convert_model(converted)
-
-        model.CopyFrom(converted)
-        logger.info("Converted model to bf16 + int32")
-
-    def _convert_non_weight_to_bf16(self, model: onnx.ModelProto) -> None:
-        """Convert non-quantized parts of the model to bf16/int32.
-
-        Delegates to :mod:`torq.lab.model_tools.dtype_conversion.onnx` which
-        uses onnx-graphsurgeon with shape inference and proper handling of
-        Slice/Reshape/etc. inputs (kept as int64 per ONNX spec).
-        Initializers that are already int8/uint8/int4/bf16 (quantized weights,
-        scales, zero points) are preserved by the converter since they don't
-        match the fp32 source dtype.
-        """
-        from torq.lab.model_tools.dtype_conversion.onnx import (
-            FP32Converter,
-            Int64Converter,
-        )
-
-        # Fix INT64_MAX in Slice ends before int64→int32 conversion
-        self._fix_slice_int64max(model)
-
-        fp32_conv = FP32Converter("bf16", convert_io=True)
-        converted = fp32_conv.convert_model(model)
-
-        int64_conv = Int64Converter("int32", convert_io=True)
-        converted = int64_conv.convert_model(converted)
-
-        model.CopyFrom(converted)
-        logger.info("Converted non-weight tensors and I/O to bf16 + int32")
 
 
 # ---------------------------------------------------------------------------
@@ -688,21 +550,18 @@ def onnx_weights_quantize(
     """Weight-only quantize an in-memory ONNX model.
 
     Quantizes MatMul weight initializers to int8 (asymmetric) or int4
-    (signed) with per-block bf16 scales, emitted as ``DequantizeLinear``
-    nodes; the remaining fp32 tensors and I/O are converted to bf16 and
-    int64 to int32.  With ``dequantize_weights`` (or an all-bf16 config)
-    the quantization error is baked into bf16 weights instead and no DQL
-    nodes are added.
+    (signed) with per-block fp32 scales, emitted as ``DequantizeLinear``
+    nodes. With ``dequantize_weights``, the quantization error is baked into
+    fp32 weights and no DQL nodes are added.
 
     Args:
         model: The fp32 ONNX model to quantize.
-        bits: Uniform bit-width (4, 8, or 16 → bf16 only) when *config* is
+        bits: Uniform bit-width (4 or 8) when *config* is
             omitted.
         block_size: Block size for int4/int8 block quantization.
         config: Per-layer quantization configuration; overrides *bits* and
             *block_size*.
-        dequantize_weights: Dequantize weights back and emit a single bf16
-            model ready for compilation (no DQL nodes).
+        dequantize_weights: Dequantize weights back and keep them as fp32 (no DQL nodes).
         skip_layers: Layer name substrings to skip.
 
     Returns:
@@ -732,13 +591,12 @@ def onnx_weights_quantize_file(
     Args:
         model_input: Path to the fp32 ONNX model.
         model_output: Path where the quantized ONNX model will be written.
-        bits: Uniform bit-width (4, 8, or 16 → bf16 only) when *config* is
+        bits: Uniform bit-width (4 or 8) when *config* is
             omitted.
         block_size: Block size for int4/int8 block quantization.
         config: Per-layer quantization configuration; overrides *bits* and
             *block_size*.
-        dequantize_weights: Dequantize weights back and emit a single bf16
-            model ready for compilation (no DQL nodes).
+        dequantize_weights: Dequantize weights back and keep them as fp32 (no DQL nodes).
         skip_layers: Layer name substrings to skip.
 
     Returns:
@@ -784,10 +642,9 @@ def add_weights_quantize_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--bits",
         type=int,
-        choices=[4, 8, 16],
+        choices=[4, 8],
         default=None,
-        help="Uniform quantization bit-width (4=int4, 8=int8, 16=bf16). "
-        "Ignored when --config is provided.",
+        help="Uniform quantization bit-width (4=int4, 8=int8). Ignored when --config is provided.",
     )
     parser.add_argument(
         "--block-size",
@@ -800,12 +657,12 @@ def add_weights_quantize_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help="Path to quantization config JSON (from sensitivity analysis). "
-        "Overrides --bits for per-layer mixed quantization.",
+        "Overrides --bits. Set a layer entry to null to skip quantizing it.",
     )
     parser.add_argument(
         "--dequantize-weights",
         action="store_true",
-        help="Dequantize weights and output a single bf16 model "
+        help="Dequantize weights and output a single model "
         "ready for IREE compilation (no DQL nodes).",
     )
     parser.add_argument(

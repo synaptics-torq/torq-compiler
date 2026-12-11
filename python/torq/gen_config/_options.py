@@ -38,9 +38,7 @@ class DiscoveryConfig:
     skip_mode: bool = False
     skip_executors: Optional[str] = None
     skip_ops: Optional[str] = None
-    auto_convert_bf16: bool = False
-    save_bf16_model: Optional[str] = None
-    auto_convert_int32: bool = False
+    auto_convert_dtypes: bool = False
     subgraph_from: Optional[str] = None
     subgraph_to: Optional[str] = None
     collect_timing: bool = False
@@ -146,9 +144,7 @@ class DiscoveryConfig:
             skip_mode=bool(first("skip_mode", default=False)),
             skip_executors=first("skip_executors"),
             skip_ops=first("skip_ops"),
-            auto_convert_bf16=bool(first("auto_convert_bf16", default=False)),
-            save_bf16_model=first("save_bf16_model"),
-            auto_convert_int32=bool(first("auto_convert_int32", default=False)),
+            auto_convert_dtypes=bool(first("auto_convert_dtypes", default=False)),
             subgraph_from=first("subgraph_from"),
             subgraph_to=first("subgraph_to"),
             collect_timing=bool(first("collect_timing", default=False)),
@@ -235,6 +231,9 @@ class DiscoveryConfig:
 
         if "gen_config" in merged_dict:
             gen_config = merged_dict["gen_config"]
+            for old_key in ("auto_convert_bf16", "auto_convert_int32"):
+                if old_key in gen_config:
+                    raise ValueError(f"gen_config.{old_key} was removed. Use gen_config.auto_convert_dtypes.")
             # Copy all gen_config fields that exist on DiscoveryConfig
             for key, value in gen_config.items():
                 if hasattr(cls, key) or key in {f.name for f in cls.__dataclass_fields__.values()}:

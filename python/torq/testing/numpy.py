@@ -14,8 +14,6 @@ from .versioned_fixtures import versioned_unhashable_object_fixture
 # torq.testing.onnx (and its test consumers) keep importing them from this module.
 from torq.lab.verification.reference import (  # noqa: F401
     torch_tanh_gelu_numpy,
-    has_bf16_matmul,
-    has_bf16_einsum,
     has_gelu,
     numpy_maxpool,
     numpy_global_average_pool,
@@ -206,6 +204,42 @@ def numpy_reducemean_reference_results(input_data, mlir_io_spec, mlir_model_file
     assert len(candidates) == 1, f"cannot infer reduced axis from {in_shape} -> {out_shape}"
 
     return [numpy_reduce_mean(data[0], candidates[0], keepdims, output_dtype)]
+
+
+def has_bf16_matmul(model):
+    """Check if model contains MatMul with bf16."""
+    graph = model.graph
+    value_info = {vi.name: vi.type.tensor_type.elem_type
+                  for vi in list(graph.value_info) + list(graph.input) + list(graph.output)
+                  if hasattr(vi.type, 'tensor_type')}
+    for node in graph.node:
+        if node.op_type == 'MatMul':
+            node_inputs = list(node.input)
+            node_outputs = list(node.output)
+            if any(value_info.get(name) == TensorProto.BFLOAT16 for name in node_inputs + node_outputs):
+                return True
+            if any(init.data_type == TensorProto.BFLOAT16 for init in graph.initializer
+                   if init.name in node_inputs):
+                return True
+    return False
+
+
+def has_bf16_einsum(model):
+    """Check if model contains Einsum with bf16."""
+    graph = model.graph
+    value_info = {vi.name: vi.type.tensor_type.elem_type
+                  for vi in list(graph.value_info) + list(graph.input) + list(graph.output)
+                  if hasattr(vi.type, 'tensor_type')}
+    for node in graph.node:
+        if node.op_type == 'Einsum':
+            node_inputs = list(node.input)
+            node_outputs = list(node.output)
+            if any(value_info.get(name) == TensorProto.BFLOAT16 for name in node_inputs + node_outputs):
+                return True
+            if any(init.data_type == TensorProto.BFLOAT16 for init in graph.initializer
+                   if init.name in node_inputs):
+                return True
+    return False
 
 
 @versioned_unhashable_object_fixture

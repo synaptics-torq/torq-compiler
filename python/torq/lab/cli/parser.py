@@ -219,9 +219,8 @@ def _build_parser() -> argparse.ArgumentParser:
     epilog = f"""
 Delegated command groups (see `{PROG} <group> --help`):
   gen_config    Per-layer NSS/CSS/Host executor discovery (discover/run/view/edit)
-  quantize      ONNX quantization: static (int8), dynamic (int8), or weights (int4/int8/bf16)
+  quantize      ONNX quantization: static (int8), dynamic (int8), or weights (int4/int8)
   analyze       ONNX quantization sensitivity analysis (per-node / per-layer reports)
-  convert_dtype Convert model to Torq compatible dtypes
   convert_static Convert a dynamic TFLite model to static (default) shapes
   boards        Manage and interact with board benches
   emulator      Install QEMU, pull images, and manage emulated boards

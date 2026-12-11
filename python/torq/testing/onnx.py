@@ -11,8 +11,6 @@ import onnxruntime
 from onnx import helper as onnx_helper, numpy_helper
 import pytest
 
-from torq.lab.model_tools.dtype_conversion.onnx import convert_model
-
 from torq.testing.cases import Case
 from torq.testing.hf import get_hf_file_etag, get_hf_model_file
 
@@ -234,79 +232,6 @@ def onnx_source_model_file(request, onnx_model):
 
 
 @versioned_hashable_object_fixture
-def onnx_bf16_config(request):
-    """Return BF16 conversion config for version hashing.
-
-    This ensures cache invalidation when --auto-convert-bf16 flag changes.
-    """
-    return {
-        "auto_convert_bf16": request.config.getoption("--auto-convert-bf16", default=False)
-    }
-
-
-@versioned_generated_file_fixture("onnx_bf16")
-def onnx_bf16_model_file(request, versioned_file, onnx_model_file, onnx_bf16_config):
-    """Convert FP32 ONNX to BF16 if --auto-convert-bf16 is enabled.
-
-    Always saves to versioned_file location (the decorator always returns versioned_file).
-
-    Note: onnx_model_file is a Path (versioned_generated_file_fixture unwraps VersionedFile).
-    """
-    import shutil
-    use_bf16 = request.config.getoption("--auto-convert-bf16", default=False)
-
-    if not use_bf16:
-        # No conversion - copy original model to versioned location
-        print(f"[BF16] Conversion disabled, copying original model to {versioned_file}")
-        shutil.copy(str(onnx_model_file), str(versioned_file))
-        return versioned_file
-
-    print(f"[BF16] Converting {onnx_model_file.name} to BF16...")
-    convert_model(onnx_model_file, versioned_file, "bf16", convert_io=True)
-    print(f"[BF16] Saved to: {versioned_file}")
-
-    return versioned_file
-
-
-@versioned_hashable_object_fixture
-def onnx_int32_config(request):
-    """Return INT32 conversion config for version hashing.
-
-    This ensures cache invalidation when --auto-convert-int32 flag changes.
-    """
-    return {
-        "auto_convert_int32": request.config.getoption("--auto-convert-int32", default=False)
-    }
-
-
-@versioned_generated_file_fixture("onnx_int32")
-def onnx_int32_model_file(request, versioned_file, onnx_bf16_model_file, onnx_int32_config):
-    """Convert INT64 tensors in an ONNX model to INT32 if --auto-convert-int32 is enabled.
-
-    Chained after the BF16 step so that when both conversions are enabled the
-    order is bf16 first, then int32. Always saves to versioned_file location
-    (the decorator always returns versioned_file).
-
-    Note: onnx_bf16_model_file is a Path (versioned_generated_file_fixture
-    unwraps VersionedFile).
-    """
-    import shutil
-    use_int32 = onnx_int32_config["auto_convert_int32"]
-
-    if not use_int32:
-        # No conversion - pass the (possibly BF16-converted) model through
-        print(f"[INT32] Conversion disabled, copying model to {versioned_file}")
-        shutil.copy(str(onnx_bf16_model_file), str(versioned_file))
-        return versioned_file
-
-    print(f"[INT32] Converting INT64 tensors in {onnx_bf16_model_file.name} to INT32...")
-    convert_model(onnx_bf16_model_file, versioned_file, "int32", convert_io=True)
-    print(f"[INT32] Saved to: {versioned_file}")
-
-    return versioned_file
-
-
-@versioned_hashable_object_fixture
 def onnx_quant_config(request):
     """Return quantization config for version hashing.
 
@@ -378,37 +303,21 @@ def onnx_quantized_model_file(
 
 
 @versioned_generated_file_fixture("mlir")
-def onnx_mlir_model_file(request, versioned_file, onnx_model_file, onnx_bf16_model_file, onnx_bf16_config, onnx_int32_model_file, onnx_int32_config, onnx_quantized_model_file, onnx_quant_config):
+def onnx_mlir_model_file(request, versioned_file, onnx_model_file, onnx_quantized_model_file, onnx_quant_config):
     """Convert ONNX model to MLIR with enhanced error diagnostics.
 
-    Uses quantized model if enabled by ``onnx_quant_config``, otherwise the
-    INT32 model if --auto-convert-int32 is enabled (it chains the BF16 step,
-    so bf16 conversion is applied first when both flags are set), otherwise
-    the BF16 model if --auto-convert-bf16 is enabled, otherwise the original
-    model. This ensures the compiler receives the correctly converted model
-    based on user options.
+    Uses the quantized model when ``onnx_quant_config`` enables quantization, otherwise the
+    original model. Dtype narrowing is a compile-time choice (``--torq-convert-dtypes``), not a
+    property of the model file.
 
-    Note: onnx_model_file, onnx_bf16_model_file, onnx_int32_model_file, and
-    onnx_quantized_model_file are Path objects (versioned_generated_file_fixture
-    unwraps VersionedFile to Path).
+    Note: onnx_model_file and onnx_quantized_model_file are Path objects
+    (versioned_generated_file_fixture unwraps VersionedFile to Path).
     """
-    use_quantize = onnx_quant_config["quantize"]
-    use_bf16 = request.config.getoption("--auto-convert-bf16", default=False)
-    use_int32 = onnx_int32_config["auto_convert_int32"]
-
-    if use_quantize:
-        model_path = onnx_quantized_model_file
-        print(f"[Quantize] Using quantized model for MLIR conversion: {model_path}")
-    elif use_int32:
-        model_path = onnx_int32_model_file
-        print(f"[INT32] Using INT32 model for MLIR conversion: {model_path}")
-    elif use_bf16:
-        model_path = onnx_bf16_model_file
-        print(f"[BF16] Using BF16 model for MLIR conversion: {model_path}")
+    if onnx_quant_config["quantize"]:
+        print(f"[Quantize] Using quantized model for MLIR conversion: {onnx_quantized_model_file}")
+        convert_onnx_to_mlir(onnx_quantized_model_file, versioned_file)
     else:
-        model_path = onnx_model_file
-
-    convert_onnx_to_mlir(model_path, versioned_file)
+        convert_onnx_to_mlir(onnx_model_file, versioned_file)
 
 @versioned_hashable_object_fixture
 def onnx_ref_data_cache_key():

@@ -4,7 +4,7 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""ONNX quantization modes: static (int8), dynamic (int8), weight-only (int4/int8/bf16), and fake dtype quantization.
+"""ONNX quantization modes: static (int8), dynamic (int8), weight-only (int4/int8), and dtype-preserving fake quantization.
 
 :func:`quantize_onnx_model` is the file-based entry point shared by the
 ``torq-lab quantize`` / ``torq-quantize-model`` CLI and ``torq-gen-config
@@ -32,7 +32,7 @@ def quantize_onnx_model(
         model_output: Path where the quantized ONNX model will be written.
         method: Quantization mode: ``"static"`` (int8 with calibration),
             ``"dynamic"`` (int8 via onnxruntime, no calibration), or
-            ``"weights"`` (weight-only int4/int8/bf16 MatMul quantization).
+            ``"weights"`` (weight-only int4/int8 MatMul quantization).
         **method_kwargs: Forwarded to the mode's
             ``onnx_<method>_quantize_file`` function. static: ``num_calib``,
             ``calibration_data_reader``, ``dataset``, ``per_channel``,

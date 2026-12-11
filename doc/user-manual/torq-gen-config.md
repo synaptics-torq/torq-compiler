@@ -18,7 +18,7 @@ Also available as `torq-lab gen_config <discover|run|view|edit|quantize>` — se
    - [Changing the Recommended Executor](#changing-the-recommended-executor)
    - [Timing-Based Executor Recommendation](#timing-based-executor-recommendation)
 4. [Handling Issues](#4-handling-issues)
-5. [Auto-Converting FP32 Models to BF16](#5-auto-converting-fp32-models-to-bf16)
+5. [Automatic Dtype Conversion](#5-automatic-dtype-conversion)
 6. [ONNX to MLIR Mapping Mechanism](#6-onnx-to-mlir-mapping-mechanism)
 7. [TFLite Model Support](#7-tflite-model-support)
 8. [Command Reference](#8-command-reference)
@@ -668,9 +668,9 @@ To verify executor assignment in the IR:
 
 ---
 
-## 5. Auto-Converting FP32 Models to BF16
+## 5. Automatic Dtype Conversion
 
-TORQ NSS accelerator has limited FP32 support and requires BF16 (bfloat16) input for many operations. CSS and Host executors generally support FP32. The torq-gen-config framework provides automatic FP32 to BF16 conversion with accuracy validation.
+TORQ NSS accelerator has limited FP32 support and requires BF16 (bfloat16) input for many operations. CSS and Host executors generally support FP32. `--auto-convert-dtypes` asks the compiler for the dtype conversion discovery needs, with a per-constant accuracy report for validation.
 
 ### Why Convert to BF16?
 
@@ -690,22 +690,24 @@ BF16 is a 16-bit floating point format with:
 - 7 mantissa bits (vs 23 for FP32)
 
 **Key characteristics:**
-- Same dynamic range as FP32 (no overflow issues)
+- Same exponent width as FP32, with a slightly smaller maximum finite value
 - ~50% memory bandwidth reduction
-- Truncation conversion is fast (just drop lower 16 bits)
+- FP32 constants round to BF16 with round-to-nearest-even
 - Required for NSS accelerator on TORQ hardware
 
 ### The Conversion Process
 
-When `--auto-convert-bf16` is enabled:
+`--auto-convert-dtypes` asks the compiler for its dtype conversion pass: every per-layer and full-model compile in the discovery run gets `--torq-convert-dtypes --torq-convert-io-dtype`. The reference path keeps the exported ONNX dtypes. For full-model cases, discovery and run pin dynamic batch dimensions to one in the working copy, regardless of the dtype flags.
 
-1. **Graph conversion**: FP32 tensors are converted with ONNX schema-aware handling for operators that require specific input or output dtypes.
-2. **Public I/O conversion**: Model inputs and outputs are converted to BF16 so discovery evaluates the target signature.
-3. **Model validation**: The converted ONNX graph is shape-inferred and checked before discovery continues.
+`--torq-convert-dtypes` narrows FP32 and FP16 tensors to BF16 and INT64 tensors to INT32 in one pass; `--torq-convert-io-dtype` makes the conversion apply to the public inputs and outputs as well, instead of inserting boundary casts, so discovery evaluates the signature it will actually ship.
 
-### Conversion Metrics
+Finite constants that overflow during narrowing clamp to the largest finite value of the destination type with the original sign. The compiler warns even when the rounding report is off.
 
-For each FP32 constant narrowed to BF16, the converter reports:
+In config files, use `gen_config.auto_convert_dtypes` in place of `gen_config.auto_convert_bf16` or `gen_config.auto_convert_int32`.
+
+### Measuring the Rounding Error
+
+To see what each narrowed constant costs, add `--compiler-option=--torq-dtype-report` to the discovery run. The compiler then reports, per constant:
 
 | Metric | Description |
 |--------|-------------|
@@ -714,40 +716,13 @@ For each FP32 constant narrowed to BF16, the converter reports:
 | `mean_abs_error` | Mean absolute error after narrowing |
 | `rmse` | Root mean square error after narrowing |
 | `max_rel_error` | Largest relative error after narrowing |
+| `non_finite` | Number of NaN and infinity values excluded from the error statistics |
 
-These metrics describe constant rounding only; validate end-to-end model accuracy separately with representative inputs. When converting INT64 to INT32, the converter also reports any `INT64_MIN/MAX` values clamped to the corresponding INT32 extrema. Other out-of-range integer values remain conversion errors.
+These metrics describe constant rounding only; validate end-to-end model accuracy separately with representative inputs. `--torq-dtype-max-float` (default `1e9`, `0` disables) additionally flags constants whose magnitude looks too large to be an ordinary weight. Walking every element of every weight is not free, so the report is off by default.
 
-For a standalone converted ONNX artifact, use the same converter directly:
+Discovery runs many compiles (one per layer, plus the full model), so there is no single aggregated report: when `--torq-dtype-report` is among the compiler options, each compile directory keeps the compiler's full output (remarks included) as `compile.log` next to its VMFB, also when the compile fails. Grep the logs, or a specific layer's compile directory, to read the statistics.
 
-```bash
-torq-convert-dtype onnx -i model.onnx -o model_bf16.onnx -d bf16 --convert-io
-```
-
-### Using BF16 with torq-gen-config
-
-**Basic usage:**
-```bash
-torq-gen-config discover --model model.onnx --auto-convert-bf16 --skip-mode
-```
-
-**Key points:**
-- The conversion happens automatically before layer extraction
-- Cache is invalidated when `--auto-convert-bf16` changes (the cache keys on input content and options)
-- No manual pre-conversion needed - the framework handles everything
-
-### Batch Dimension Handling
-
-Automatic BF16 conversion fixes dynamic batch dimensions in the converted model:
-- Converts symbolic dimensions (e.g., "batch", "N", "?") to fixed size 1
-- Required for accurate inference comparison
-- Reports how many tensor shapes were normalized
-
-### Saving Converted Models
-
-To save the BF16 model for external use:
-```bash
-torq-gen-config discover --model model.onnx --auto-convert-bf16 --save-bf16-model=/path/to/output.onnx
-```
+Constants are identified by source location, element type, and value count. Map a location back to an ONNX node with the line-number mapping the discovery JSON already carries.
 
 ### When to Use BF16 Conversion
 
@@ -761,7 +736,9 @@ torq-gen-config discover --model model.onnx --auto-convert-bf16 --save-bf16-mode
 - Model has operations sensitive to numerical precision
 - Accuracy requirements are strict (< 0.01% error tolerance)
 
-**Note:** If NSS fails with "FP32 not supported" or "data type not supported" errors, use `--auto-convert-bf16`. CSS and Host executors typically handle FP32 without conversion.
+**Note:** If NSS fails with "FP32 not supported" or "data type not supported" errors, use `--auto-convert-dtypes`. CSS and Host executors typically handle FP32 without conversion.
+
+For a compile outside discovery, pass the same flags directly: `torq-compile model.mlir -o model.vmfb --torq-convert-dtypes --torq-convert-io-dtype`.
 
 ---
 
@@ -901,8 +878,7 @@ has been removed); see
 | `--runtime-option` | Extra option passed through to `torq-run-module` (repeatable) |
 | `--skip-mode` | Stop after first success per layer |
 | `--skip-executors` | Comma-separated list to skip (e.g., `nss,css`) |
-| `--auto-convert-bf16` | Convert FP32 model to BF16 |
-| `--save-bf16-model` | Save converted BF16 model to path |
+| `--auto-convert-dtypes` | Compile with `--torq-convert-dtypes --torq-convert-io-dtype` |
 | `--subgraph-from` | Start op name for subgraph |
 | `--subgraph-to` | End op name for subgraph |
 | `--collect-timing` | Collect runtime timing data |
@@ -922,7 +898,7 @@ has been removed); see
 torq-gen-config discover --model model.onnx
 
 # With skip mode and BF16 conversion
-torq-gen-config discover --model model.onnx --skip-mode --auto-convert-bf16
+torq-gen-config discover --model model.onnx --skip-mode --auto-convert-dtypes
 
 # Quantized discovery (QDQ)
 torq-gen-config discover --model model.onnx --skip-mode --quantize
@@ -949,7 +925,7 @@ torq-gen-config discover --model model.onnx --collect-timing --timing-runs=5 --r
 | `--torq-hw-type` | Runtime hardware type passed to `torq-run-module --torq_hw_type` (default: `sim`) |
 | `--compiler-option` | Extra option passed through to `torq-compile` (repeatable) |
 | `--runtime-option` | Extra option passed through to `torq-run-module` (repeatable) |
-| `--auto-convert-bf16` | Convert FP32 model to BF16 |
+| `--auto-convert-dtypes` | Compile with `--torq-convert-dtypes --torq-convert-io-dtype` |
 | `--quantize` | Quantize the full model to int8 before compiling |
 | `--per-channel` | Use per-channel weight quantization with `--quantize` |
 | `--full-integer` | Rewrite quantized I/O to int8 (remove input Q/output DQ) |

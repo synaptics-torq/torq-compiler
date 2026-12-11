@@ -10,7 +10,7 @@
 | `pipeline/` | `workflow.py` (`PipelineConfig`, `ModelPipeline`, result types, config-file layering), `io.py` (MLIR I/O-spec parsing, input/output materialization, the converted-dtype policy), `artifacts.py` (`describe`, `manifest.json`), `remote.py` (`RemoteTarget`, SSH/ADB transports, remote staging/execution, and the Linux-bridge SR execution), `tools.py` (discovery of the `torq-compile` / `torq-run-module` binaries). |
 | `verification/` | `compare.py` (numeric output comparison) and `reference.py` (ONNX/numpy golden-reference generation). |
 | `quantization/onnx/` | The `static` / `dynamic` / `weights` quantization and sensitivity-analysis implementations; `cli.py` is the `torq-quantize-model` entry point that `torq-lab quantize` and `torq-lab analyze` delegate to. |
-| `model_tools/` | `importers/` (ONNX, TFLite), `dtype_conversion/` (`torq-convert-dtype`), `shape_conversion/` (`torq-convert-static`), `extraction/` (layer/subgraph extraction). |
+| `model_tools/` | `importers/` (ONNX, TFLite), `shape_conversion/` (`torq-convert-static`), `extraction/` (layer/subgraph extraction). |
 | `profiling/` | Host-profile annotation and Perfetto trace rendering (the `[profile]` extra; the module must import cleanly without it). |
 | `utils/`, `logging.py`, `metrics.py`, `reporting.py` | Shared helpers. |
 
@@ -76,14 +76,14 @@ The delegated mains have the same signature: `lab_cli.main(["quantize", "static"
 `torq.lab` ships in the `torq-compiler` wheel:
 
 - Optional dependencies are declared as extras in `compiler/setup.py` (`onnx`, `tflite`, `tf`, `profile`, and `all`), and the features that need them must import them lazily so the base wheel stays lean. A missing extra surfaces as a clear error naming the package.
-- Console scripts (`torq-lab`, `torq-gen-config`, `torq-quantize-model`, `torq-convert-dtype`, `torq-convert-static`) are registered in `compiler/setup.py`.
+- Console scripts (`torq-lab`, `torq-gen-config`, `torq-quantize-model`, `torq-convert-static`) are registered in `compiler/setup.py`.
 
 ## Adding a command
 
 `torq-lab` commands come in two shapes (see `cli/commands.py`):
 
 1. **Native pipeline subcommands** (`compile` / `run` / `verify` / `profile` / `tune` / `inspect`): add the subparser in `cli/parser.py` (`_build_parser`) and a `_cmd_*` handler in `cli/commands.py`. Options flow through `PipelineConfig` (and `RemoteTarget`), which gives you config-file layering (`--config`), `--print-plan`, and `--json`. Subparsers keep `allow_abbrev=False`. `tune` is not in the interactive session menu: it is a batch of builds, not one step of a session.
-2. **Delegated standalone tools** (`gen_config` / `quantize` / `analyze` / `convert_dtype` / `convert_static`): the tool implements its own `main()` under `python/torq/...` and registers a console script in `compiler/setup.py`; `commands.main()` intercepts the task name *before* the parser is built so the tool's heavy dependencies (onnxruntime, tensorflow) are not imported at parse time. The delegated groups are listed in the parser epilog, which is how `torq-lab --help` advertises them.
+2. **Delegated standalone tools** (`gen_config` / `quantize` / `analyze` / `convert_static`): the tool implements its own `main()` under `python/torq/...` and registers a console script in `compiler/setup.py`; `commands.main()` intercepts the task name *before* the parser is built so the tool's heavy dependencies (onnxruntime, tensorflow) are not imported at parse time. The delegated groups are listed in the parser epilog, which is how `torq-lab --help` advertises them.
 
 ## SR / Zephyr bridge
 

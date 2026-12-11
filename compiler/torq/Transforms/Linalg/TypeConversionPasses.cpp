@@ -34,6 +34,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <type_traits>
 
@@ -49,6 +51,18 @@ static llvm::cl::opt<bool> clConvertIODType(
     "torq-convert-io-dtype",
     llvm::cl::desc("Convert model I/O dtypes instead of inserting boundary casts"),
     llvm::cl::init(false)
+);
+
+static llvm::cl::opt<bool> clReportDtypeConversion(
+    "torq-dtype-report",
+    llvm::cl::desc("Report the rounding error each narrowed float constant contributes"),
+    llvm::cl::init(false)
+);
+
+static llvm::cl::opt<double> clDtypeReportMaxFloat(
+    "torq-dtype-max-float",
+    llvm::cl::desc("Flag narrowed float constants above this magnitude with --torq-dtype-report"),
+    llvm::cl::init(1e9)
 );
 
 /// Rebuilds shaped types with a new element type while preserving their shape and encoding.
@@ -317,40 +331,108 @@ struct PrimitiveTypeConverter : public TypeConverter {
     virtual Type getTargetType(SourceType type) = 0;
 };
 
-/// Warns when narrowing an integer constant drops information.
+/// Reports rounding error for finite values of a float constant.
+template <typename ValueRange, typename Narrow>
+void reportFloatNarrowing(Location loc, ValueRange values, Type newElemTy, Narrow narrow) {
+    double maxAbsError = 0, sumAbsError = 0, sumSquaredError = 0, maxRelError = 0;
+    double maxMagnitude = 0;
+    size_t count = 0, nonFinite = 0;
+    for (const APFloat &src : values) {
+        ++count;
+        if (!src.isFinite()) {
+            ++nonFinite;
+            continue;
+        }
+        double original = src.convertToDouble();
+        double error = std::abs(original - narrow(src).convertToDouble());
+        maxMagnitude = std::max(maxMagnitude, std::abs(original));
+        maxAbsError = std::max(maxAbsError, error);
+        sumAbsError += error;
+        sumSquaredError += error * error;
+        if (original != 0) {
+            maxRelError = std::max(maxRelError, error / std::abs(original));
+        }
+    }
+    size_t finite = count - nonFinite;
+    emitRemark(loc) << "constant " << newElemTy << ": values=" << count
+                    << " max_abs_error=" << maxAbsError
+                    << " mean_abs_error=" << (finite ? sumAbsError / finite : 0)
+                    << " rmse=" << (finite ? std::sqrt(sumSquaredError / finite) : 0)
+                    << " max_rel_error=" << maxRelError << " non_finite=" << nonFinite;
+    if (clDtypeReportMaxFloat.getValue() > 0 && maxMagnitude > clDtypeReportMaxFloat.getValue()) {
+        emitWarning(loc) << "constant magnitude " << maxMagnitude << " exceeds "
+                         << "--torq-dtype-max-float=" << clDtypeReportMaxFloat.getValue();
+    }
+}
+
+/// True for the source width's INT_MIN, INT_MAX and -INT_MAX, which exported graphs use to mean
+/// "the most" in either direction.
+bool isIntegerSentinel(const APInt &v) {
+    APInt max = APInt::getSignedMaxValue(v.getBitWidth());
+    return v == max || v == -max || v.isMinSignedValue();
+}
+
+/// Returns true when some value does not fit the signed range of `newIntTy`. Then emits a remark
+/// when only sentinels overflow, and a warning when other values overflow, since saturating those
+/// loses information.
+template <typename ValueRange>
+bool diagnoseIntegerOverflow(Location loc, ValueRange values, IntegerType newIntTy) {
+    unsigned width = newIntTy.getWidth();
+    auto fits = [&](const APInt &v) { return v.isSignedIntN(width); };
+    auto overflow = llvm::find_if_not(values, fits);
+    if (overflow == values.end()) {
+        return false;
+    }
+    bool onlySentinels =
+        llvm::all_of(llvm::make_range(overflow, values.end()), [&](const APInt &v) {
+            return fits(v) || isIntegerSentinel(v);
+        });
+    if (onlySentinels) {
+        emitRemark(loc) << "saturated integer sentinels to " << newIntTy;
+    }
+    else {
+        emitWarning(loc) << "narrowing integer constant to " << newIntTy
+                         << " saturates out-of-range values";
+    }
+    return true;
+}
+
+/// Saturates integer constants that do not fit the target width, returning null when every value
+/// fits the signed range and IREE's truncation should apply.
 ///
-/// IREE's convertAttribute narrows integers with a silent modular truncation; we keep that
-/// behavior (the conversion itself is still delegated to IREE) but surface a diagnostic so
-/// out-of-range shape/index values are not silently corrupted. A value is representable iff it
-/// fits the target width as either signed or unsigned.
-void warnOnIntegerNarrowing(Location loc, TypedAttr attr, Type newType) {
+/// IREE's convertAttribute narrows integers with a modular truncation, which turns an out-of-range
+/// value into garbage of either sign. Exported graphs routinely carry such values as sentinels:
+/// ONNX ``Slice`` uses INT64_MAX in ``ends`` to mean "to the end of the axis", and -INT64_MAX for
+/// negative-step slices, which truncate to -1 and 1 and silently reshape the graph. Saturating
+/// keeps them meaning "the most" in either direction. Signed saturation: the Torq conversions
+/// narrow signless and signed integers only.
+Attribute saturateIntegerConstant(Location loc, TypedAttr attr, Type newType) {
     auto newShaped = dyn_cast<ShapedType>(newType);
-    Type newElem = newShaped ? newShaped.getElementType() : newType;
-    auto newIntTy = dyn_cast<IntegerType>(newElem);
+    auto newIntTy = dyn_cast<IntegerType>(newShaped ? newShaped.getElementType() : newType);
     if (!newIntTy) {
-        return;
+        return nullptr;
     }
     unsigned width = newIntTy.getWidth();
-    auto fits = [&](const APInt &v) {
-        return v.getSignificantBits() <= width || v.getActiveBits() <= width;
-    };
 
     if (auto intAttr = dyn_cast<IntegerAttr>(attr)) {
-        if (!fits(intAttr.getValue())) {
-            emitWarning(loc) << "narrowing integer constant to " << newIntTy
-                             << " loses information";
-        }
-        return;
-    }
-    if (auto denseAttr = dyn_cast<DenseIntElementsAttr>(attr)) {
-        for (const APInt &v : denseAttr.getValues<APInt>()) {
-            if (!fits(v)) {
-                emitWarning(loc) << "narrowing integer constant to " << newIntTy
-                                 << " loses information";
-                break;
-            }
+        APInt value = intAttr.getValue();
+        if (diagnoseIntegerOverflow(loc, ArrayRef(value), newIntTy)) {
+            return IntegerAttr::get(newType, value.truncSSat(width));
         }
     }
+    else if (auto denseAttr = dyn_cast<DenseIntElementsAttr>(attr)) {
+        auto values = denseAttr.getValues<APInt>();
+        // A splat holds one value: check it once, not once per element.
+        auto checked = llvm::make_range(
+            values.begin(), denseAttr.isSplat() ? std::next(values.begin()) : values.end()
+        );
+        if (diagnoseIntegerOverflow(loc, checked, newIntTy)) {
+            return denseAttr.mapValues(newIntTy, [&](const APInt &v) {
+                return v.truncSSat(width);
+            });
+        }
+    }
+    return nullptr;
 }
 
 /// Torq-local replacement for iree_compiler::convertAttribute.
@@ -359,33 +441,57 @@ void warnOnIntegerNarrowing(Location loc, TypedAttr attr, Type newType) {
 /// iree_compiler::convertAttribute unchanged:
 ///   1. Floating-point literals round to the target type with round-to-nearest-even, matching
 ///      arith.truncf and runtime behavior. IREE rounds toward zero, which biases converted
-///      weights and diverges from the value a runtime truncf would produce.
-///   2. Lossy integer narrowing emits a warning (the narrowing itself stays with IREE, so its
-///      modular-truncation semantics are unchanged).
+///      weights and diverges from the value a runtime truncf would produce. Clamp finite
+///      values that overflow so attention masks do not acquire infinities.
+///   2. Integer constants that do not fit the target width saturate instead of wrapping, so a
+///      sentinel such as INT64_MAX keeps meaning "the most" instead of becoming -1.
 Attribute convertConstantAttribute(Location loc, Attribute oldAttr, const TypeConverter &tc) {
     if (auto typedAttr = dyn_cast<TypedAttr>(oldAttr)) {
         Type newType = tc.convertType(typedAttr.getType());
         if (newType && newType != typedAttr.getType()) {
-            warnOnIntegerNarrowing(loc, typedAttr, newType);
-
-            if (auto floatAttr = dyn_cast<FloatAttr>(typedAttr)) {
-                auto newFloatTy = cast<FloatType>(newType);
-                APFloat value = floatAttr.getValue();
-                bool losesInfo = false;
-                value.convert(
-                    newFloatTy.getFloatSemantics(), APFloat::rmNearestTiesToEven, &losesInfo
-                );
-                return FloatAttr::get(newFloatTy, value);
+            if (auto saturated = saturateIntegerConstant(loc, typedAttr, newType)) {
+                return saturated;
             }
-            if (auto denseAttr = dyn_cast<DenseFPElementsAttr>(typedAttr)) {
-                auto newElemTy = cast<FloatType>(cast<ShapedType>(newType).getElementType());
+
+            if (isa<FloatAttr, DenseFPElementsAttr>(typedAttr)) {
+                auto newElemTy = cast<FloatType>(getElementTypeOrSelf(newType));
                 const auto &sem = newElemTy.getFloatSemantics();
-                return denseAttr.mapValues(newElemTy, [&](const APFloat &src) {
-                    APFloat v = src;
+                bool overflow = false;
+                auto narrow = [&](const APFloat &src) {
+                    APFloat value = src;
                     bool losesInfo = false;
-                    v.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
-                    return v.bitcastToAPInt();
-                });
+                    if (value.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo) &
+                        APFloat::opOverflow) {
+                        overflow = true;
+                        return APFloat::getLargest(sem, src.isNegative());
+                    }
+                    return value;
+                };
+
+                Attribute result;
+                if (auto floatAttr = dyn_cast<FloatAttr>(typedAttr)) {
+                    APFloat src = floatAttr.getValue();
+                    result = FloatAttr::get(newElemTy, narrow(src));
+                    if (clReportDtypeConversion) {
+                        reportFloatNarrowing(loc, ArrayRef(src), newElemTy, narrow);
+                    }
+                }
+                else {
+                    auto denseAttr = cast<DenseFPElementsAttr>(typedAttr);
+                    result = denseAttr.mapValues(newElemTy, [&](const APFloat &src) {
+                        return narrow(src).bitcastToAPInt();
+                    });
+                    if (clReportDtypeConversion) {
+                        reportFloatNarrowing(
+                            loc, denseAttr.getValues<APFloat>(), newElemTy, narrow
+                        );
+                    }
+                }
+                if (overflow) {
+                    emitWarning(loc) << "narrowing floating-point constant to " << newElemTy
+                                     << " clamps overflow to the largest finite magnitude";
+                }
+                return result;
             }
         }
     }

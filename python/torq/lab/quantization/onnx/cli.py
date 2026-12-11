@@ -112,7 +112,7 @@ def build_parser(prog: str = "torq-quantize-model") -> argparse.ArgumentParser:
 
     weights_parser = command.add_parser(
         "weights",
-        help="Weight-only int4/int8/bf16 quantization of MatMul weights",
+        help="Weight-only int4/int8 quantization of MatMul weights",
     )
     add_weights_quantize_args(weights_parser)
     weights_parser.set_defaults(func=_cmd_quantize_weights)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
 
-"""ONNX weight-only (int4/int8/bf16) quantization of MatMul weights."""
+"""ONNX weight-only (int4/int8) quantization of MatMul weights."""
 
 from ._analysis import (
     LayerSensitivityAnalyzer,

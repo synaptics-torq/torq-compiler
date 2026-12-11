@@ -25,7 +25,7 @@ $ torq-lab                                           # interactive mode
 | `inspect` | Describe a `.vmfb`, `.mlir`, `.onnx` or work directory, and print the next commands |
 | `debug` | Diagnose a compile failure (see [Debugging compile errors](debugging_compile_errors.md)) |
 | `gen_config` | Per-layer executor discovery; the same as `torq-gen-config` (see [torq-gen-config](torq-gen-config.md)) |
-| `quantize`, `analyze`, `convert_dtype`, `convert_static` | Write a prepared model (see [Model preparation commands](#model-preparation-commands)) |
+| `quantize`, `analyze`, `convert_static` | Write a prepared model (see [Model preparation commands](#model-preparation-commands)) |
 | `emulator` | Install and run the Astra SL emulator (see [emulator](#emulator)) |
 | `boards` | Manage ADB boards and install the runtime on them (see [boards](#boards)) |
 
@@ -218,7 +218,7 @@ If none names the function, it is `main` (shown as a guess).
 ## Model preparation commands
 
 Source: `torq-lab <command> --help`. Each command is also installed as its own tool, with the same
-options: `torq-quantize-model`, `torq-convert-dtype`, `torq-convert-static`.
+options: `torq-quantize-model`, `torq-convert-static`.
 
 **`quantize static -i IN -o OUT`**: int8 with calibration (`-o` defaults to `<in-stem>.int8.onnx`).
 
@@ -236,15 +236,15 @@ options: `torq-quantize-model`, `torq-convert-dtype`, `torq-convert-static`.
 `--quantize-only-ops`, `--quantize-only-nodes`, `--exclude-nodes`, `--skip-preprocess`,
 `--uint8-weights`, `--per-tensor`.
 
-**`quantize weights -i IN -o OUT`**: weight-only int4, int8 or bf16 quantization of `MatMul`
+**`quantize weights -i IN -o OUT`**: weight-only int4 or int8 quantization of `MatMul`
 weights, for LLMs. Needs `--bits` or `--config`.
 
 | Option | Description |
 |---|---|
-| `--bits {4,8,16}` | Bit width of all layers (16 is bf16) |
+| `--bits {4,8}` | Bit width for uniform weight quantization |
 | `--block-size N` | Block size (default 32) |
-| `--config PATH` | Per-layer bit widths, written by `analyze weights` |
-| `--dequantize-weights` | Write a bf16 model with the dequantized weights |
+| `--config PATH` | Per-layer bit widths, written by `analyze weights`. Set an entry in `layers` to `null` to skip that layer. Omitted layers use `default`. |
+| `--dequantize-weights` | Write dequantized weights back as FP32 (no DQ nodes) |
 | `--skip-layers SUBSTR ...` | Leave these layers alone (for example `lm_head`) |
 
 **`analyze {static,dynamic,weights} -i IN -o REPORT`**: how much accuracy each node (or layer)
@@ -255,19 +255,15 @@ loses when quantized. `static` and `dynamic` take `--exclude-output PATH` and `-
 `--config-output PATH`; see `torq-lab analyze weights --help` for its prompt and threshold
 options.
 
-**`convert_dtype onnx -i IN -o OUT -d DTYPE`**: convert an ONNX model to `bf16`, `fp16`, `int32`,
-`int16` or `int8`.
+:::{important}
+Since **Torq v3.0.0** `quantize weights` accepts only 4 or 8 bits. Replace a legacy layer entry such as `"lm_head": {"bits": 16}` with `"lm_head": null`. For BF16 without weight quantization, compile the original model with `--torq-convert-dtypes`.
+:::
 
-| Option | Description |
-|---|---|
-| `--convert-io` | Also convert the model inputs and outputs |
-| `--opset N` | ONNX opset (default 22; bf16 needs a recent one) |
-| `--max-float X` | Refuse constants larger than this (default 1e9) |
-| `--bf16-rounding {nearest,truncate}` | Rounding of fp32 constants to bf16 (default `nearest`) |
-| `--enforce-io-casts` | Keep the int64 operands that ONNX requires (Reshape shape, Slice parameters) in int64 |
-| `--strip-unused-outputs` | Remove unused node outputs (may break nodes such as TopK) |
-| `--torq-onnx-finalize` | Torq post-processing of the ONNX model (shape inference, IR version) |
-| `--modelopt` | Convert with TensorRT modelopt |
+Use the original FP32 ONNX model for weight quantization and sensitivity analysis. `analyze weights --bits 16` simulates BF16 rounding in an FP32 graph. Pytest's `--fake-quantize` option still rounds initializer values while preserving their original ONNX dtypes.
+
+:::{important}
+**Torq v3.0.0** removes ONNX dtype conversion commands. Pass `--torq-convert-dtypes` at compile time, and add `--torq-convert-io-dtype` to narrow the public inputs and outputs. See [Model conversion](model_conversion.md).
+:::
 
 **`convert_static tflite -i IN -o OUT`**: give a TFLite model its default static shapes. Needs the
 `tf` extra.

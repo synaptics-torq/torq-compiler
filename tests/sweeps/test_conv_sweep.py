@@ -26,8 +26,7 @@ from torq.testing.cases import Case
 from torq.testing.comparison import compare_test_results
 
 from .conv_sweep import (                                     # noqa: F401 (fixtures)
-    conv_sweep_params, conv_model, keras_model_params,
-    conv_onnx_model, conv_onnx_dtype,
+    conv_sweep_params, conv_model, keras_model_params, conv_onnx_model,
     conv_sweep_tflite_model_file, conv_sweep_flavor,
 )
 
@@ -40,16 +39,14 @@ DTYPE_CONVERT = ["--torq-convert-dtypes", "--torq-convert-io-dtype"]
 # needs --torq-convert-io-dtype (which rewrites the vmfb I/O to bf16) -- the
 # harness feeds an f32 oracle/input, so numeric comparison hits
 # hal.buffer_view.assert (tensor element type mismatch). Numerically runnable:
-# native-int8 w8i8 (int8 I/O matches the TFLite oracle) and ONNX bf16 (already a
-# bf16 model -> native bf16 I/O, no io-dtype convert; oracle via the bf16 numpy/
-# torch path in composite_reference_results). The f32/w8if32 flavors still need
-# the convert flags and stay compile-only until the io-dtype harness work lands.
+# native-int8 w8i8 (int8 I/O matches the TFLite oracle). Every bf16 flavor needs
+# the convert flags now that dtype narrowing is a compile-time choice, so they
+# stay compile-only until the io-dtype harness work lands.
 _VARIANTS = [
     ("tflite", "w8i8",   False),  # numeric: int8 I/O matches oracle
     ("tflite", "w8if32", True),   # io-dtype convert -> compile-only
     ("tflite", "f32",    True),   # io-dtype convert -> compile-only
     ("onnx",   "f32",    True),   # io-dtype convert -> compile-only
-    ("onnx",   "bf16",   False),  # numeric: native bf16 I/O, no convert needed
 ]
 
 
@@ -58,9 +55,9 @@ def get_conv_sweep_cases():
     for p in conv_sweep_params():
         for backend, flavor, compile_only in _VARIANTS:
             opts = list(NSS_ONLY)
-            # f32-activation flavors need the bf16 lowering flags; bf16 (already a
-            # bf16 model) and native-int8 w8i8 compile as-is. Matches the original
-            # compile-coverage study's flavor handling.
+            # f32-activation flavors need the bf16 lowering flags; native-int8
+            # w8i8 compiles as-is. Matches the original compile-coverage study's
+            # flavor handling.
             if flavor in ("f32", "w8if32"):
                 opts += DTYPE_CONVERT
             data = {
@@ -82,7 +79,6 @@ def get_conv_sweep_cases():
             else:  # onnx
                 data.update({
                     "onnx_model": "conv_onnx_model",
-                    "onnx_dtype": flavor,
                     "mlir_model_file": "onnx_mlir_model_file",
                     "input_data": "tweaked_random_input_data",
                 })

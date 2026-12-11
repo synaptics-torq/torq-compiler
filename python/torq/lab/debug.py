@@ -300,7 +300,7 @@ def _diagnosis_from(rule: Rule, text: str) -> Diagnosis:
 # assert, only the hint changes.
 KNOWN_ASSERTS = (
     (re.compile(r"iType == DType::bf16 && wType == DType::bf16"),
-     "f32 conv requires bf16 input/weights (convert the model dtype, e.g. torq-lab convert_dtype, and recompile)"),
+     "f32 conv requires bf16 input/weights (recompile with --torq-convert-dtypes)"),
 )
 
 
