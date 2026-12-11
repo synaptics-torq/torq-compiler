@@ -37,7 +37,6 @@ set(torq_hdrs
 set(torq_srcs
     native_executable.cc
     nop_executable_cache.cc
-    TestVectorWriter.cc
     torq_command_buffer.c
     torq_allocator.c
     torq_device.c
@@ -47,29 +46,42 @@ set(torq_srcs
     TorqMemoryMap.cc
     TorqExecutable.cc
     TorqIO.cc
-    TorqDump.cc
 )
+
+if(TORQ_OS_LINUX)
+  list(APPEND torq_srcs TestVectorWriter.cc TorqDump.cc)
+endif()
+
+if(TORQ_OS_RTOS)
+  list(APPEND torq_hdrs TorqExecutableRTOS.h)
+  list(APPEND torq_hdrs torq_semaphore_rtos.h)
+  list(APPEND torq_srcs TorqExecutableRTOS.cc torq_semaphore_rtos.c)
+endif()
+
 set(torq_deps
     iree::base
     iree::base::internal
     iree::base::internal::arena
     iree::base::internal::cpu
-    iree::base::internal::flatcc::parsing
     iree::async
-    iree::async::util::proactor_pool
     iree::hal
-    iree::hal::drivers::local_task::task_driver
     iree::hal::local
-    iree::hal::local::executable_environment
     iree::hal::utils::deferred_command_buffer
     iree::hal::utils::executable_header
     iree::hal::utils::file_transfer
     iree::hal::utils::queue_emulation
-    iree::tooling::numpy_io
-    iree::io::stream
     schemas::torq_executable_def_c_fbs
     torq_hw::TorqHw
 )
+if(TORQ_OS_LINUX)
+  list(APPEND torq_deps
+    iree::base::internal::flatcc::parsing
+    iree::async::util::proactor_pool
+    iree::hal::drivers::local_task::task_driver
+    iree::hal::local::executable_environment
+    iree::tooling::numpy_io
+    iree::io::stream)
+endif()
 
 set(torq_defs
     TORQ_OS_LINUX=$<BOOL:${TORQ_OS_LINUX}>
@@ -84,12 +96,17 @@ if(DEFINED IREE_FILE_IO_ENABLE)
   endif()
 endif()
 
+if(DEFINED TORQ_ENABLE_DEBUG_LOG)
+  list(APPEND torq_defs TORQ_ENABLE_DEBUG_LOG=$<BOOL:${TORQ_ENABLE_DEBUG_LOG}>)
+endif()
+
 iree_cc_library(
   NAME
     torq
   HDRS
     ${torq_hdrs}
   INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${TORQ_HW_DIR}
     ${TORQ_SIMULATOR_INC_DIR}
     ${AWS_FPGA_INC_DIR}

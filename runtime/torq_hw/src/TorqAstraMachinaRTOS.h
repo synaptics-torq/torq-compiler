@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <map>
+
 #include "TorqHw.h"
 
 namespace synaptics {
@@ -35,9 +37,24 @@ class TorqAstraMachinaRTOS: public TorqHw {
 
     bool isHwCompatible(int32_t hwId) const override;
 
+    std::optional<TorqDeviceBuffer> allocateDeviceBuffer(size_t size) override;
+    void freeDeviceBuffer(TorqDeviceBuffer &buffer) override;
+    std::optional<TorqDeviceBuffer> mapDeviceBufferAt(uint32_t xramAddr, size_t size) override;
+    void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) override;
+    std::optional<uint32_t> reserveWindow(size_t size) override;
+    void releaseWindow(uint32_t xramAddr) override;
+
   private:
     const uint32_t _xramStartAddr;
     const size_t _xramSize;
+    // Windows keyed by their XRAM address; mappings are views into them.
+    std::map<uint32_t, TorqDeviceBuffer> _windows;
+    // Window of the direct write access in flight; flushed when it ends.
+    TorqDeviceBuffer _writeWindow{};
+    bool _writeWindowActive = false;
+
+    // Finds the window holding xramAddr; false if no window covers it.
+    bool findWindow(uint32_t xramAddr, TorqDeviceBuffer &window) const;
 
     bool wfi() override;
     bool cli() override;

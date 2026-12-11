@@ -20,12 +20,12 @@ target_compile_definitions(torq_engine PUBLIC
     TORQ_OS_LINUX=$<BOOL:${TORQ_OS_LINUX}>
 )
 if(TORQ_OS_RTOS)
-    if(NOT TARGET torq_runtime_lib OR NOT DEFINED TORQ_COMPILER_SRC_DIR)
+    if(NOT TARGET torq::runtime OR NOT DEFINED TORQ_COMPILER_SRC_DIR)
         message(FATAL_ERROR "Initialize the RTOS TORQ runtime before adding torq_engine.")
     endif()
     target_sources(torq_engine PRIVATE src/allocator_rtos.cpp src/predictor_torq_rtos.cpp)
     zephyr_sources(src/torq_iree_shim_rtos.cpp)
-    target_link_libraries(torq_engine PRIVATE zephyr_interface torq_runtime_lib)
+    target_link_libraries(torq_engine PRIVATE zephyr_interface torq::runtime)
     add_dependencies(torq_engine zephyr_generated_headers)
     # target_compile_definitions(torq_engine PRIVATE
     #     IREE_PLATFORM_GENERIC

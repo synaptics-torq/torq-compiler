@@ -16,17 +16,24 @@
 
 #include "iree/async/frontier_tracker.h"
 #include "iree/async/semaphore.h"
-#include "iree/async/util/proactor_pool.h"
 #include "iree/base/internal/arena.h"
 #include "iree/base/internal/cpu.h"
+#if TORQ_OS_LINUX
+#include "iree/async/util/proactor_pool.h"
 #include "iree/hal/drivers/local_task/task_semaphore.h"
+#endif
 #include "torq_event.h"
 #include "iree/hal/local/executable_environment.h"
 #include "iree/hal/local/inline_command_buffer.h"
 #include "iree/hal/utils/deferred_command_buffer.h"
 #include "iree/hal/utils/file_transfer.h"
+#if TORQ_OS_LINUX
 #include "iree/hal/utils/memory_file.h"
+#endif
 #include "iree/hal/utils/queue_emulation.h"
+#if TORQ_OS_RTOS
+#include "torq_semaphore_rtos.h"
+#endif
 
 typedef struct iree_hal_torq_device_t {
   iree_hal_resource_t resource;
@@ -47,10 +54,12 @@ typedef struct iree_hal_torq_device_t {
   // buffers can contain inlined data uploads).
   iree_arena_block_pool_t large_block_pool;
 
+#if TORQ_OS_LINUX
   // Proactor pool (single inline proactor) backing task semaphores; the pool
   // must outlive all semaphores created from it.
   iree_async_proactor_pool_t* proactor_pool;
   iree_async_proactor_t* proactor;
+#endif
 
   // Topology info assigned by the device group (3.12). Standalone torq devices
   // only ever see the trivial single-device topology.
@@ -128,6 +137,7 @@ iree_status_t iree_hal_torq_device_create(
     iree_hal_allocator_retain(device_allocator);
     iree_arena_block_pool_initialize(params->arena_block_size, host_allocator,
                                      &device->large_block_pool);
+#if TORQ_OS_LINUX
     status = iree_async_proactor_pool_create(
         /*node_count=*/1, /*node_ids=*/NULL,
         iree_async_proactor_pool_options_default(), host_allocator,
@@ -136,6 +146,7 @@ iree_status_t iree_hal_torq_device_create(
       status = iree_async_proactor_pool_get(device->proactor_pool,
                                             /*index=*/0, &device->proactor);
     }
+#endif
 
     if (iree_status_is_ok(status)) {
       device->loader_count = loader_count;
@@ -177,9 +188,11 @@ static void iree_hal_torq_device_destroy(iree_hal_device_t* base_device) {
   // The pool owns the proactor and must be released only after every resource
   // that could reference it (semaphores) is gone.
   iree_hal_torq_device_clear_topology_info(device);
+#if TORQ_OS_LINUX
   if (device->proactor_pool) {
     iree_async_proactor_pool_release(device->proactor_pool);
   }
+#endif
 
   iree_allocator_free(host_allocator, device);
 
@@ -361,6 +374,7 @@ static iree_status_t iree_hal_torq_device_import_file(
     iree_hal_device_t* base_device, iree_hal_queue_affinity_t queue_affinity,
     iree_hal_memory_access_t access, iree_io_file_handle_t* handle,
     iree_hal_external_file_flags_t flags, iree_hal_file_t** out_file) {
+#if TORQ_OS_LINUX
   if (iree_io_file_handle_type(handle) !=
       IREE_IO_FILE_HANDLE_TYPE_HOST_ALLOCATION) {
     return iree_make_status(
@@ -370,6 +384,10 @@ static iree_status_t iree_hal_torq_device_import_file(
   return iree_hal_memory_file_wrap(
       iree_hal_device_allocator(base_device), queue_affinity, access, handle, 
       iree_hal_device_host_allocator(base_device), out_file);
+#else
+  return iree_make_status(IREE_STATUS_UNAVAILABLE,
+                          "file import is not supported on this platform");
+#endif
 }
 
 static iree_status_t iree_hal_torq_device_create_semaphore(
@@ -377,16 +395,23 @@ static iree_status_t iree_hal_torq_device_create_semaphore(
     uint64_t initial_value, iree_hal_semaphore_flags_t flags,
     iree_hal_semaphore_t** out_semaphore) {
   iree_hal_torq_device_t* device = iree_hal_torq_device_cast(base_device);
+#if TORQ_OS_LINUX
   return iree_hal_task_semaphore_create(device->proactor, initial_value,
                                         device->host_allocator, out_semaphore);
+#else
+  return iree_hal_torq_rtos_semaphore_create(
+      initial_value, device->host_allocator, out_semaphore);
+#endif
 }
 
 static iree_hal_semaphore_compatibility_t
 iree_hal_torq_device_query_semaphore_compatibility(
     iree_hal_device_t* base_device, iree_hal_semaphore_t* semaphore) {
+#if TORQ_OS_LINUX
   if (iree_hal_task_semaphore_isa(semaphore)) {
     return IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL;
   }
+#endif
   // The synchronous submission queue handles all semaphores as if host-side.
   return IREE_HAL_SEMAPHORE_COMPATIBILITY_HOST_ONLY;
 }

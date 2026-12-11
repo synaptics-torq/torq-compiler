@@ -26,6 +26,15 @@ public:
     /// @param metadata: tensor description populated on successful loading
     /// @return true if success
     virtual bool load_model(const void *model, size_t size, NetworkMetadata *metadata) = 0;
+    /// Allocate a model buffer that the caller fills before load_prepared_model().
+    /// @param size: buffer size in bytes
+    /// @return buffer pointer, or nullptr if unsupported or on failure
+    virtual void *prepare_model_buffer(size_t) { return nullptr; }
+    /// Load a model previously written into the buffer returned by prepare_model_buffer().
+    /// @param size: model size in bytes (must be <= prepared size)
+    /// @param metadata: tensor description populated on successful loading
+    /// @return true if success
+    virtual bool load_prepared_model(size_t, NetworkMetadata *) { return false; }
     /// Run synchronous inference using the current input/output tensor buffers.
     /// @param inputs: prepared input tensors
     /// @param outputs: output tensors receiving the inference results

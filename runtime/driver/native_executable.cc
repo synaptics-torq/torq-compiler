@@ -7,6 +7,9 @@
 
 #include "native_executable.h"
 #include "TorqExecutable.h"
+#if TORQ_OS_RTOS
+#include "TorqExecutableRTOS.h"
+#endif
 
 #include "TorqHw.h"
 #include "TorqUtils.h"
@@ -91,7 +94,11 @@ iree_status_t iree_hal_torq_native_executable_create(
     
     executable->device = device;
   
+#if TORQ_OS_LINUX
     torq_executable = new synaptics::TorqExecutable(executable);
+#else
+    torq_executable = new synaptics::TorqExecutableRTOS(executable);
+#endif
 
     executable->torq_executable = torq_executable;
 
@@ -270,11 +277,19 @@ bool iree_hal_torq_native_executable_needs_npu_network(
 }
 
 int32_t iree_hal_torq_native_executable_chain_max_dispatches(void) {
+#if TORQ_OS_LINUX
     return synaptics::io::FLAG_torq_chain_max_dispatches;
+#else
+    return 0;
+#endif
 }
 
 bool iree_hal_torq_native_executable_chain_require(void) {
+#if TORQ_OS_LINUX
     return synaptics::io::FLAG_torq_chain_require;
+#else
+    return false;
+#endif
 }
 
 bool iree_hal_torq_native_executable_release_npu(

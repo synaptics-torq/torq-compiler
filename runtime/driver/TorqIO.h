@@ -52,6 +52,7 @@ private:
   Impl* impl_;
 };
 
+#if TORQ_OS_LINUX
 extern const char* FLAG_torq_hw_type;
 extern bool        FLAG_torq_step_by_step;
 extern const char* FLAG_torq_fill_memory;
@@ -61,6 +62,17 @@ extern bool        FLAG_torq_skip_hardware_compatibility_check;
 extern int         FLAG_torq_rebase;
 extern int         FLAG_torq_chain_max_dispatches;
 extern bool        FLAG_torq_chain_require;
+#elif TORQ_OS_RTOS
+inline constexpr const char* FLAG_torq_hw_type = "astra_machina";
+inline constexpr bool        FLAG_torq_step_by_step = false;
+inline constexpr const char* FLAG_torq_fill_memory = "";
+inline constexpr bool        FLAG_torq_explicit_dmabuf_sync = false;
+inline constexpr bool        FLAG_torq_enable_css_logs = false;
+inline constexpr bool        FLAG_torq_skip_hardware_compatibility_check = false;
+inline constexpr int         FLAG_torq_rebase = 0;
+inline constexpr int         FLAG_torq_chain_max_dispatches = 0;
+inline constexpr bool        FLAG_torq_chain_require = false;
+#endif
 
 }  // namespace io
 }  // namespace synaptics

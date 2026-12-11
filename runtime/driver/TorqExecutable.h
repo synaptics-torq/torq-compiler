@@ -1,3 +1,5 @@
+#pragma once
+
 #include "native_executable.h"
 #include "torq_command_buffer.h"
 #include "TorqHw.h"
@@ -127,7 +129,14 @@ public:
   // would leave every later dispatch skipping the acquire it needs.
   bool needsNpuNetwork() const { return needsNpuNetwork_ && hasHardware(); }
 
-  ~TorqExecutable();
+  virtual ~TorqExecutable();
+
+protected:
+  virtual iree_status_t loadHostCode();
+
+  bool hasEntryPointHostCode() const;
+
+  virtual iree_status_t resolveHostFunction(const char* functionName, void** hostFunction);
 
 private:
 
@@ -351,7 +360,6 @@ private:
                             std::vector<uint8_t>& zeroCopyAttached, size_t ordinal);
 
   iree_status_t loadNpuCode();
-  iree_status_t loadHostCode();
 
   // Shared address-space path: map this executable's section buffers into the
   // device address space and patch every relocated word, at load time.
@@ -384,17 +392,17 @@ private:
   // runs all the host actions in the executable, one after the other
   iree_status_t executeActions(TorqDispatchEventLog* eventLog, const iree_hal_executable_dispatch_state_v0_t* state);
 
+  iree_status_t syncBinding(int binding_id, iree_hal_torq_Binding_table_t binding, iree_hal_executable_dispatch_state_v0_t *state, bool from_host);
+
+#if TORQ_OS_LINUX
   iree_status_t setupDumpDirectories();
 
   // creates the test vector writer of every entry point, if enabled
   void createTestVectorWriters();
 
-  iree_status_t resolveHostFunction(const char* functionName, void** hostFunction);
-
-  iree_status_t syncBinding(int binding_id, iree_hal_torq_Binding_table_t binding, iree_hal_executable_dispatch_state_v0_t *state, bool from_host);
-
   // writes out the initial XRAM and LRAM state to the test vector dump
   void writeInitialStateToTestVector();
+#endif
 
   void clearPersistentInputCopies();
 
@@ -407,7 +415,8 @@ private:
   void invalidatePersistentInputCopy(size_t copyIndex);
 
   void invalidatePersistentInputCopiesForXramRange(uint32_t xramAddress, uint64_t size);
-  
+
 };
 
 }
+

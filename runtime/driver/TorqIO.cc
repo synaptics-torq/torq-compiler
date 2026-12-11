@@ -7,6 +7,10 @@
 #include "TorqIO.h"
 #include "torq_hw/inc/TorqHw.h"
 
+#if TORQ_OS_RTOS
+#include <zephyr/kernel.h>
+#endif
+
 #if IREE_FILE_IO_ENABLE
 #include "iree/base/tooling/flags.h"
 
@@ -98,6 +102,7 @@ IREE_STATIC_INITIALIZER(iree_flag_register_torq_chain_require) {
 
 #else  // !IREE_FILE_IO_ENABLE
 
+#if TORQ_OS_LINUX
 const char* FLAG_torq_hw_type      = DEF_HW_TYPE;
 bool        FLAG_torq_step_by_step = false;
 const char* FLAG_torq_fill_memory  = "";
@@ -107,10 +112,18 @@ bool        FLAG_torq_skip_hardware_compatibility_check = false;
 int         FLAG_torq_rebase       = 0;
 int         FLAG_torq_chain_max_dispatches = 0;
 bool        FLAG_torq_chain_require = false;
+#endif
 
 #endif  // IREE_FILE_IO_ENABLE
 
-#if IREE_FILE_IO_ENABLE
+#if TORQ_OS_RTOS
+// A native Zephyr mutex: it is recursive and needs no CMSIS-RTOS v2 pool slot.
+struct TorqMutex::Impl { struct k_mutex mutex; };
+TorqMutex::TorqMutex() : impl_(new Impl{}) { k_mutex_init(&impl_->mutex); }
+TorqMutex::~TorqMutex() { delete impl_; }
+void TorqMutex::lock() { k_mutex_lock(&impl_->mutex, K_FOREVER); }
+void TorqMutex::unlock() { k_mutex_unlock(&impl_->mutex); }
+#elif IREE_FILE_IO_ENABLE
 struct TorqMutex::Impl { std::mutex m; };
 TorqMutex::TorqMutex()  : impl_(new Impl{}) {}
 TorqMutex::~TorqMutex() { delete impl_; }

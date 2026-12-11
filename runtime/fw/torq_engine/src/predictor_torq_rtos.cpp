@@ -22,6 +22,7 @@
 
 #include "allocator_private.hpp"
 #include "vmfb_metadata.hpp"
+#include "iree/async/frontier_tracker.h"
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/modules/hal/module.h"
@@ -111,14 +112,39 @@ public:
             LOG_ERR("Invalid model data, size, or predictor state");
             return false;
         }
-        auto &inputs = metadata->inputs;
-        auto &outputs = metadata->outputs;
         if (!model_.assign(model, size)) {
             LOG_ERR("Unable to allocate %zu-byte model copy in cached APSRAM", size);
             return false;
         }
+        return init_model(model_.size(), metadata);
+    }
+
+    void *prepare_model_buffer(size_t size) override {
+        if (!size || size > UINT32_MAX || instance_) {
+            LOG_ERR("Invalid model size or predictor state");
+            return nullptr;
+        }
+        if (!model_.resize(size)) {
+            LOG_ERR("Unable to preallocate %zu-byte model buffer in cached APSRAM", size);
+            return nullptr;
+        }
+        return model_.data();
+    }
+
+    bool load_prepared_model(size_t size, NetworkMetadata *metadata) override {
+        if (!metadata || size < vmfb_signature_size || size > model_.size() || !model_.data() || instance_) {
+            LOG_ERR("Invalid prepared model size, state, or metadata");
+            return false;
+        }
+        return init_model(size, metadata);
+    }
+
+private:
+    bool init_model(size_t size, NetworkMetadata *metadata) {
+        auto &inputs = metadata->inputs;
+        auto &outputs = metadata->outputs;
         if (!register_driver()) return false;
-        if (cache_clean_addr(model_.data(), static_cast<uint32_t>(model_.size())) != 0) {
+        if (cache_clean_addr(model_.data(), static_cast<uint32_t>(size)) != 0) {
             LOG_ERR("Model cache clean failed");
             return false;
         }
@@ -130,18 +156,30 @@ public:
         iree_hal_driver_t *driver = nullptr;
         if (!succeeded(iree_hal_driver_registry_try_create(iree_hal_driver_registry_default(),
             iree_make_cstring_view("torq"), host_allocator_, &driver), "TORQ driver creation")) return false;
-        bool created = succeeded(iree_hal_driver_create_default_device(driver, host_allocator_, &device_),
-            "TORQ device creation");
+        iree_hal_device_create_params_t create_params = iree_hal_device_create_params_default();
+        bool created = succeeded(iree_hal_driver_create_default_device(driver, &create_params,
+            host_allocator_, &device_), "TORQ device creation");
         iree_hal_driver_release(driver);
         if (!created) return false;
 
+        iree_async_frontier_tracker_t *frontier_tracker = nullptr;
+        if (!succeeded(iree_async_frontier_tracker_create(iree_async_frontier_tracker_options_default(),
+            host_allocator_, &frontier_tracker), "frontier tracker creation")) return false;
+        iree_hal_device_group_t *device_group = nullptr;
+        created = succeeded(iree_hal_device_group_create_from_device(device_, frontier_tracker,
+            host_allocator_, &device_group), "device group creation");
+        iree_async_frontier_tracker_release(frontier_tracker);
+        if (!created) return false;
+
         iree_vm_module_t *hal_module = nullptr;
-        if (!succeeded(iree_hal_module_create(instance_, iree_hal_module_device_policy_default(),
-            1, &device_, IREE_HAL_MODULE_FLAG_SYNCHRONOUS, iree_hal_module_debug_sink_null(),
-            host_allocator_, &hal_module), "HAL module creation")) return false;
+        created = succeeded(iree_hal_module_create(instance_, iree_hal_module_device_policy_default(),
+            device_group, IREE_HAL_MODULE_FLAG_SYNCHRONOUS, iree_hal_module_debug_sink_null(),
+            host_allocator_, &hal_module), "HAL module creation");
+        iree_hal_device_group_release(device_group);
+        if (!created) return false;
         iree_vm_module_t *bytecode_module = nullptr;
         created = succeeded(iree_vm_bytecode_module_create(instance_, IREE_VM_BYTECODE_MODULE_FLAG_NONE,
-            iree_make_const_byte_span(model_.data(), model_.size()), iree_allocator_null(),
+            iree_make_const_byte_span(model_.data(), size), iree_allocator_null(),
             host_allocator_, &bytecode_module),
             "VMFB bytecode loading");
         if (created) {
@@ -174,6 +212,7 @@ public:
         return metadata->valid;
     }
 
+public:
     bool predict(Tensors &inputs, Tensors &outputs) override {
         if (!context_ || inputs.size() != bindings_.size() || outputs.size() != output_count_ ||
             !succeeded(iree_vm_list_resize(inputs_, 0)) ||
@@ -215,9 +254,14 @@ private:
             if (!succeeded(iree_hal_buffer_map_range(iree_hal_buffer_view_buffer(view),
                     IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ,
                     0, iree_hal_buffer_view_byte_length(view), &mapping))) return false;
-            bool copied = cache_invalidate_addr(CACHE_TYPE_DATA, mapping.contents.data,
-                static_cast<uint32_t>(mapping.contents.data_length)) == 0 &&
-                outputs[index].assign(mapping.contents.data, mapping.contents.data_length);
+
+            bool copied = outputs[index].assign(mapping.contents.data, mapping.contents.data_length);
+            // Clean so that non-CPU readers (USB-CDC/JTAG) see the data.
+            if (copied && cache_clean_addr(outputs[index].data(),
+                    static_cast<uint32_t>(mapping.contents.data_length)) != 0) {
+                LOG_ERR("Output cache clean failed");
+                copied = false;
+            }
             bool unmapped = succeeded(iree_hal_buffer_unmap_range(&mapping));
             if (!copied || !unmapped) return false;
         }

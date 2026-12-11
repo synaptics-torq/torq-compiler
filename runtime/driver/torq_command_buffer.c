@@ -303,6 +303,7 @@ static void iree_hal_torq_command_buffer_update_processor_id(
 static bool iree_hal_torq_command_buffer_is_zero_copy_binding(
     iree_hal_executable_t* executable, uint32_t ordinal, iree_host_size_t binding_id,
     iree_hal_buffer_t* binding_buffer, iree_device_size_t effective_offset) {
+#if TORQ_OS_LINUX
   const torq_hw_device_buffer_t* device_buffer =
       iree_hal_torq_buffer_device_buffer(iree_hal_buffer_allocated_buffer(binding_buffer));
   if (!device_buffer || !torq_hw_device_buffer_is_dmabuf(device_buffer)) {
@@ -311,6 +312,9 @@ static bool iree_hal_torq_command_buffer_is_zero_copy_binding(
 
   return iree_hal_torq_native_executable_is_zero_copy_binding(
       executable, ordinal, binding_id, effective_offset);
+#else
+  return false;
+#endif
 }
 
 static iree_status_t iree_hal_torq_command_buffer_begin(

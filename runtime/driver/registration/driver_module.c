@@ -6,22 +6,28 @@
 
 #include "driver_module.h"
 
+#if TORQ_OS_LINUX
 #include "driver/torq_allocator.h"
+#include "iree/base/tooling/flags.h"
+#include <unistd.h>
+#endif
 #include "driver/torq_driver.h"
 
 #include "iree/base/api.h"
-#include "iree/base/tooling/flags.h"
+#if TORQ_OS_LINUX
 #include "iree/hal/local/loaders/registration/init.h"
 #include "iree/hal/local/plugins/registration/init.h"
+#endif
 #include "iree/hal/utils/caching_allocator.h"
 
 #include <stddef.h>
-#include <unistd.h>
 
+#if TORQ_OS_LINUX
 IREE_FLAG(
     string, torq_device_allocator, "auto",
     "Allocator backing Torq device buffers: ['auto', 'cpu', 'dmabuf']"
 );
+#endif
 
 /// default caching parameters, can be fine-tuned for better performance
 static const iree_device_size_t kTorqCachingMaxAllocationSize =
@@ -30,6 +36,7 @@ static const iree_device_size_t kTorqCachingMaxPoolCapacity =
     128ull * 1024ull * 1024ull;  // 128 MiB
 static const iree_host_size_t kTorqCachingMaxFreeAllocationCount = 32;
 
+#if TORQ_OS_LINUX
 static iree_status_t iree_hal_torq_create_allocator_from_flags(
     iree_string_view_t allocator_name, iree_allocator_t host_allocator,
     iree_hal_allocator_t** out_allocator) {
@@ -52,6 +59,7 @@ static iree_status_t iree_hal_torq_create_allocator_from_flags(
       "or 'dmabuf'",
       (int)allocator_name.size, allocator_name.data);
 }
+#endif
 
 static iree_status_t iree_hal_torq_wrap_allocator_with_cache(
     iree_hal_allocator_t* base_allocator, iree_allocator_t host_allocator,
@@ -104,6 +112,7 @@ static iree_status_t iree_hal_torq_driver_factory_try_create(
   iree_hal_torq_device_params_t default_params;
   iree_hal_torq_device_params_initialize(&default_params);
 
+#if TORQ_OS_LINUX
   iree_string_view_t allocator_name =
       iree_make_cstring_view(FLAG_torq_device_allocator);
   if (iree_string_view_equal(allocator_name, IREE_SV("auto"))) {
@@ -119,23 +128,36 @@ static iree_status_t iree_hal_torq_driver_factory_try_create(
   } else if (iree_string_view_equal(allocator_name, IREE_SV("dmabuf"))) {
     default_params.is_dmabuf_mode = true;
   }
+#else
+  default_params.is_dmabuf_mode = false;
+#endif
 
+  iree_status_t status = iree_ok_status();
+#if TORQ_OS_LINUX
   iree_hal_executable_plugin_manager_t* plugin_manager = NULL;
-  iree_status_t status = iree_hal_executable_plugin_manager_create_from_flags(
+  status = iree_hal_executable_plugin_manager_create_from_flags(
       host_allocator, &plugin_manager);
+#endif
 
   iree_hal_executable_loader_t* loaders[8] = {NULL};
   iree_host_size_t loader_count = 0;
+#if TORQ_OS_LINUX
   if (iree_status_is_ok(status)) {
     status = iree_hal_create_all_available_executable_loaders(
         plugin_manager, IREE_ARRAYSIZE(loaders), &loader_count, loaders,
         host_allocator);
   }
+#endif
 
   iree_hal_allocator_t* device_allocator = NULL;
   if (iree_status_is_ok(status)) {
+#if TORQ_OS_LINUX
     status = iree_hal_torq_create_allocator_from_flags(
         allocator_name, host_allocator, &device_allocator);
+#else
+    status = iree_hal_allocator_create_heap(iree_make_cstring_view("local"),
+        host_allocator, host_allocator, &device_allocator);
+#endif
   }
   if (iree_status_is_ok(status)) {
     iree_hal_allocator_t* caching_allocator = NULL;
@@ -159,7 +181,9 @@ static iree_status_t iree_hal_torq_driver_factory_try_create(
   for (iree_host_size_t i = 0; i < loader_count; ++i) {
     iree_hal_executable_loader_release(loaders[i]);
   }
+#if TORQ_OS_LINUX
   iree_hal_executable_plugin_manager_release(plugin_manager);
+#endif
   return status;
 }
 

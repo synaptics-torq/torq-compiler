@@ -31,12 +31,19 @@ using namespace std;
 
 namespace synaptics {
 
-std::unique_ptr<TorqHw> getAstraMachina(uint32_t xramStartAddr, size_t xramSize) {
+std::unique_ptr<TorqHw> getAstraMachina(uint32_t xramStartAddr, size_t xramSize, TorqHwXramMode xramMode) {
+    if (xramMode != TorqHwXramMode::Contiguous) {
+        LOGE << "TorqAstraMachinaRTOS: MappedRegions XRAM mode is not supported on RTOS";
+        return nullptr;
+    }
     return std::make_unique<TorqAstraMachinaRTOS>(xramStartAddr, xramSize);
 }
 
 TorqAstraMachinaRTOS::~TorqAstraMachinaRTOS() {
-    close();
+    for (auto &window : _windows) {
+        freeDeviceBuffer(window.second);
+    }
+    _windows.clear();
 }
 
 TorqAstraMachinaRTOS::TorqAstraMachinaRTOS(uint32_t xramStartAddr, size_t xramSize)
@@ -133,7 +140,45 @@ bool TorqAstraMachinaRTOS::readLram(uint32_t addr, size_t size, void *dataOut) c
     return true;
 }
 
+// Direct XRAM access hands the caller a raw pointer and no size, so the cache
+// is maintained over the whole executable window that holds the address (the
+// window is the executable's footprint). Flushing before invalidating writes
+// back CPU-dirty lines first, so the invalidate never discards data. Writes
+// are flushed again when the access ends so the NPU sees them. Addresses
+// outside any window are returned unchanged, as before. The Zephyr driver's
+// torq_read_xram()/torq_write_xram() do their own cache maintenance; this path
+// bypasses them, so it is done here.
+static void syncWindowCache(TorqDeviceBuffer window, bool invalidate) {
+    const size_t length = window.requestedSize;
+    iree_status_t status = torq_hw_device_buffer_flush_range(&window, 0, length);
+    if (iree_status_is_ok(status) && invalidate) {
+        status = torq_hw_device_buffer_invalidate_range(&window, 0, length);
+    }
+    if (!iree_status_is_ok(status)) {
+        LOGE << "TorqAstraMachinaRTOS: XRAM window cache maintenance failed: "
+             << iree_status_code_string(iree_status_code(status));
+        iree_status_ignore(status);
+    }
+}
+
+bool TorqAstraMachinaRTOS::findWindow(uint32_t xramAddr, TorqDeviceBuffer &window) const {
+    auto it = _windows.upper_bound(xramAddr);
+    if (it == _windows.begin()) {
+        return false;
+    }
+    --it;
+    if (static_cast<uint64_t>(xramAddr) >= static_cast<uint64_t>(it->first) + it->second.requestedSize) {
+        return false;
+    }
+    window = it->second;
+    return true;
+}
+
 const void * TorqAstraMachinaRTOS::startXramReadAccess(uint32_t xramAddr) const {
+    TorqDeviceBuffer window{};
+    if (findWindow(xramAddr, window)) {
+        syncWindowCache(window, /*invalidate=*/true);
+    }
     return (const void *)(uintptr_t)xramAddr;
 }
 
@@ -142,10 +187,20 @@ bool TorqAstraMachinaRTOS::endXramReadAccess() {
 }
 
 void * TorqAstraMachinaRTOS::startXramWriteAccess(uint32_t xramAddr) {
+    TorqDeviceBuffer window{};
+    if (findWindow(xramAddr, window)) {
+        syncWindowCache(window, /*invalidate=*/true);
+        _writeWindow = window;
+        _writeWindowActive = true;
+    }
     return (void *)(uintptr_t)xramAddr;
 }
 
 bool TorqAstraMachinaRTOS::endXramWriteAccess() {
+    if (_writeWindowActive) {
+        syncWindowCache(_writeWindow, /*invalidate=*/false);
+        _writeWindowActive = false;
+    }
     return true;
 }
 
@@ -170,6 +225,72 @@ bool TorqAstraMachinaRTOS::isHwCompatible(int32_t hwId) const {
              << ", but current hardware has hw_id=" << currentHwId;
     }
     return isCompatible;
+}
+
+std::optional<TorqDeviceBuffer> TorqAstraMachinaRTOS::allocateDeviceBuffer(size_t size) {
+    TorqDeviceBuffer buffer{};
+    iree_status_t status =
+        torq_hw_device_buffer_allocate(TORQ_HW_DEVICE_BUFFER_MODE_RTOS_CACHED, size, &buffer);
+    if (!iree_status_is_ok(status)) {
+        LOGE << "Failed to allocate device buffer: "
+             << iree_status_code_string(iree_status_code(status));
+        iree_status_ignore(status);
+        return std::nullopt;
+    }
+    return buffer;
+}
+
+void TorqAstraMachinaRTOS::freeDeviceBuffer(TorqDeviceBuffer &buffer) {
+    iree_status_t status = torq_hw_device_buffer_free(&buffer);
+    if (!iree_status_is_ok(status)) {
+        LOGE << "Failed to free device buffer: "
+             << iree_status_code_string(iree_status_code(status));
+        iree_status_ignore(status);
+    }
+}
+
+std::optional<TorqDeviceBuffer> TorqAstraMachinaRTOS::mapDeviceBufferAt(uint32_t xramAddr, size_t size) {
+    auto it = _windows.upper_bound(xramAddr);
+    if (it == _windows.begin()) {
+        LOGE << "TorqAstraMachinaRTOS: no reserved window covers XRAM address 0x" << std::hex << xramAddr << std::dec;
+        return std::nullopt;
+    }
+    --it;
+    const uint64_t windowEnd = static_cast<uint64_t>(it->first) + it->second.requestedSize;
+    if (static_cast<uint64_t>(xramAddr) + size > windowEnd) {
+        LOGE << "TorqAstraMachinaRTOS: range at 0x" << std::hex << xramAddr << std::dec
+             << " size " << size << " is outside the reserved window";
+        return std::nullopt;
+    }
+    TorqDeviceBuffer view = it->second;
+    view.dataOffset += xramAddr - it->first;
+    view.requestedSize = size;
+    return view;
+}
+
+void TorqAstraMachinaRTOS::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
+}
+
+// Windows are cached APSRAM. Cache maintenance for the driver's torq_write_xram()/
+// torq_read_xram() is done in the driver; direct window access is maintained in
+// startXram*Access()/endXramWriteAccess() (see syncWindowCache()).
+std::optional<uint32_t> TorqAstraMachinaRTOS::reserveWindow(size_t size) {
+    auto buffer = allocateDeviceBuffer(size);
+    if (!buffer) {
+        return std::nullopt;
+    }
+    const uint32_t placed = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(torq_hw_device_buffer_data(&*buffer)));
+    _windows.emplace(placed, *buffer);
+    return placed;
+}
+
+void TorqAstraMachinaRTOS::releaseWindow(uint32_t xramAddr) {
+    auto it = _windows.find(xramAddr);
+    if (it == _windows.end()) {
+        return;
+    }
+    freeDeviceBuffer(it->second);
+    _windows.erase(it);
 }
 
 } // namespace synaptics

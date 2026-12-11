@@ -24,6 +24,7 @@ static constexpr uint64_t kAddressSpaceTop = 0x100000000ull;
 
 static uint64_t alignUp4k(uint64_t v) { return (v + 0xFFF) & ~uint64_t(0xFFF); }
 
+#if TORQ_OS_LINUX
 iree_status_t TorqMemoryMap::reserve(uint32_t base, size_t size, uint32_t* outDelta) {
   // The window's pages are what mapSectionsIntoAddressSpace maps and fills, and
   // it rounds each box down to a page boundary. An unaligned baked base would
@@ -86,16 +87,53 @@ iree_status_t TorqMemoryMap::reserve(uint32_t base, size_t size, uint32_t* outDe
       "executable footprint of %zu bytes does not fit the address space", size
   );
 }
+#else
+iree_status_t TorqMemoryMap::reserve(uint32_t base, size_t size, uint32_t* outDelta) {
+  // Callers hold hardwareMutex(); see TorqExecutable load.
+  // The heap places windows on 4 KB boundaries, so the baked base's 4 KB
+  // offset must be zero for the shift to keep the offsets the command buffer
+  // checks.
+  if ((base & 0xFFFu) != 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "executable XRAM base 0x%08x is not 4 KB aligned", base);
+  }
+  if (!hw_) {
+    hw_ = newTorqHw(hwType_, base, kAddressSpaceTop - base, TorqHwXramMode::Contiguous);
+    if (!hw_) {
+      return iree_make_status(IREE_STATUS_INTERNAL, "failed to instantiate TorqHw");
+    }
+    if (!hw_->open()) {
+      hw_.reset();
+      return iree_make_status(IREE_STATUS_INTERNAL, "failed to open TorqHw");
+    }
+  }
+
+  auto placedOpt = hw_->reserveWindow(alignUp4k(size));
+  if (!placedOpt) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "failed to allocate %zu bytes for executable XRAM", size);
+  }
+  const uint32_t placed = *placedOpt;
+  ++windowCount_;
+  *outDelta = placed - base;
+
+  LOGD << "TorqMemoryMap: placed baked base " << std::hex << base << " at " << placed
+       << std::dec << " size " << size;
+  return iree_ok_status();
+}
+#endif
 
 TorqMemoryMap::~TorqMemoryMap() {
   // reserve() opened the hardware; close it here, since not every backend
   // closes itself on destruction (the FPGA backends release their
-  // process-wide lock only in close()).
+  // process-wide lock only in close()). On RTOS the hardware owns its windows
+  // and frees them when it is destroyed.
   if (hw_) {
     hw_->close();
   }
 }
 
+#if TORQ_OS_LINUX
 void TorqMemoryMap::release(uint32_t addr, size_t size) {
   uint64_t lo = addr;
   uint64_t hi = lo + alignUp4k(size);
@@ -125,6 +163,16 @@ void TorqMemoryMap::release(uint32_t addr, size_t size) {
 
   LOGD << "TorqMemoryMap: released [" << std::hex << lo << ", " << hi << ")" << std::dec;
 }
+#else
+void TorqMemoryMap::release(uint32_t addr, size_t /*size*/) {
+  // Callers hold hardwareMutex(); see TorqExecutable unload.
+  if (windowCount_ == 0 || !hw_) {
+    return;
+  }
+  hw_->releaseWindow(addr);
+  --windowCount_;
+}
+#endif
 
 }  // namespace synaptics
 

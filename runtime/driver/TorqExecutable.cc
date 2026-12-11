@@ -2,7 +2,9 @@
 #include "TorqUtils.h"
 #include "TorqEventLog.h"
 #include "TorqIO.h"
+#if TORQ_OS_LINUX
 #include "TorqDump.h"
+#endif
 #include "torq_allocator.h"
 #include "torq_device.h"
 
@@ -20,7 +22,9 @@
 using synaptics::io::FLAG_torq_hw_type;
 using synaptics::io::FLAG_torq_step_by_step;
 using synaptics::io::FLAG_torq_fill_memory;
+#if TORQ_OS_LINUX
 using synaptics::dump::FLAG_torq_dump_bus_logs;
+#endif
 using synaptics::io::FLAG_torq_explicit_dmabuf_sync;
 using synaptics::io::FLAG_torq_enable_css_logs;
 using synaptics::io::FLAG_torq_skip_hardware_compatibility_check;
@@ -215,7 +219,11 @@ typedef struct fake_npu_top_t
 } fake_npu_top_t;
 
 static bool isZeroCopyDebugModeEnabled() {
+#if TORQ_OS_LINUX
   return dump::FLAG_torq_dump_io_data_dir[0] || dump::FLAG_torq_dump_test_vectors_dir[0];
+#else
+  return false;
+#endif
 }
 
 // adding helper in case strategy complexity exceeds a single flag
@@ -638,12 +646,15 @@ iree_status_t TorqExecutable::syncBinding(int binding_id, iree_hal_torq_Binding_
     }
 
     // dump the whole binding data (input or output)
+#if TORQ_OS_LINUX
     if (from_host && !isWriteOnly) {
       dump::dumpBinding(executableName(), bindingId, hostAddress, bindingSize, true);
     } else if (!from_host && !isReadOnly) {
       dump::dumpBinding(executableName(), bindingId, hostAddress, bindingSize, false);
     }
+#endif
     
+#if TORQ_OS_LINUX
     if (testVectorWriter_) {
       if (from_host) {
         testVectorWriter_->loadXram(0, bindingAddress, hostAddress, bindingSize, 4, "hex", "binding.in." + std::to_string(bindingId) + ".hex");
@@ -651,6 +662,7 @@ iree_status_t TorqExecutable::syncBinding(int binding_id, iree_hal_torq_Binding_
         testVectorWriter_->saveXram(nextJobId_ == 0 ? 0: nextJobId_ - 1, bindingAddress, hostAddress, bindingSize, 4, "hex", "binding.out." + std::to_string(bindingId) + ".hex");        
       }
     }
+#endif
 
     return iree_ok_status();
 }
@@ -888,7 +900,9 @@ iree_status_t TorqExecutable::initialize() {
     }
     hardwareLock.reset();
 
+#if TORQ_OS_LINUX
     createTestVectorWriters();
+#endif
 
     TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_LOAD_HOST_CODE);
     ret = loadHostCode();
@@ -962,7 +976,9 @@ iree_status_t TorqExecutable::initialize() {
     }
   }
 
+#if TORQ_OS_LINUX
   createTestVectorWriters();
+#endif
 
   {
     TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_LOAD_CODE_SEGMENTS);
@@ -1247,12 +1263,14 @@ iree_status_t TorqExecutable::parseEntryPoints() {
   return iree_ok_status();
 }
 
+#if TORQ_OS_LINUX
 void TorqExecutable::createTestVectorWriters() {
   for (auto& entryPoint : entryPoints_) {
     entryPoint.testVectorWriter = dump::createTestVectorWriter(entryPoint.name);
   }
   testVectorWriter_ = entry().testVectorWriter.get();
 }
+#endif
 
 iree_status_t TorqExecutable::lookupEntryPoint(iree_string_view_t name, uint32_t* ordinal) const {
   for (size_t i = 0; i < entryPoints_.size(); i++) {
@@ -1375,8 +1393,10 @@ iree_status_t TorqExecutable::executeActions(TorqDispatchEventLog* eventLog, con
     
     LOGD << "Completed action " << actionIndex_;
 
+#if TORQ_OS_LINUX
     dump::dumpBuffers(torq_, actionIndex_, nativeExecutable_, entry().name,
                       entry().buffersDebugInfo, entry().actions);
+#endif
 
     actionIndex_++;
   }
@@ -1493,8 +1513,10 @@ iree_status_t TorqExecutable::replayActions(TorqDispatchEventLog* eventLog, cons
       return status;
     }
 
+#if TORQ_OS_LINUX
     dump::dumpBuffers(torq_, actionIndex_, nativeExecutable_, this->entry().name,
                       this->entry().buffersDebugInfo, this->entry().actions);
+#endif
   }
 
   actionIndex_ = entry().replayList.size();
@@ -1843,6 +1865,7 @@ bool TorqExecutable::bindingForwardedBase(size_t ordinal, uint32_t bindingVecPos
   return true;
 }
 
+#if TORQ_OS_LINUX
 iree_status_t TorqExecutable::setupDumpDirectories() {
   iree_status_t status = dump::setupIODumpDirs(executableName());
   if (!iree_status_is_ok(status)) return status;
@@ -1897,6 +1920,7 @@ void TorqExecutable::writeInitialStateToTestVector() {
   // the test vector) match.
 
 }
+#endif
 
 
 // Maps this executable's sections into the shared device address space at
@@ -2202,6 +2226,7 @@ iree_status_t TorqExecutable::executeDispatch(uint32_t ordinal, iree_hal_executa
   }
 
   // setup dump directories before execution if necessary
+#if TORQ_OS_LINUX
   TORQ_ADD_PROFILING_EVENT_BEGIN(eventLog, EventType::INIT_PREPARE_OUTPUT_DIRS);
   status = setupDumpDirectories();
   TORQ_ADD_PROFILING_EVENT_END(eventLog, EventType::INIT_PREPARE_OUTPUT_DIRS);
@@ -2209,13 +2234,16 @@ iree_status_t TorqExecutable::executeDispatch(uint32_t ordinal, iree_hal_executa
   if (!iree_status_is_ok(status)) {
     return status;
   }
+#endif
 
   // increment the invocation count id  
   nextInvocationId_++;
 
+#if TORQ_OS_LINUX
   if (testVectorWriter_) {
     writeInitialStateToTestVector();
   }
+#endif
   
   if (hasHardware()) {
     // acquire the hardware, this won't start execution on it yet
@@ -2315,9 +2343,11 @@ TorqExecutable::~TorqExecutable() {
   }
 
   // unmap this executable's buffers from the shared address space and hand
-  // the reserved window back; the hardware itself is owned by the memory map
-  // and closed at device teardown. Both touch the shared hardware, so they run
-  // under its lock: an unload must not interleave with another dispatch.
+  // the reserved window back; the hardware itself is owned by the memory map.
+  // Both touch the shared hardware, so they run under its lock: an unload
+  // must not interleave with another dispatch. On Linux the hardware stays
+  // open until device teardown; the memory map releases its window and keeps
+  // the hardware open for the next load.
   std::optional<io::TorqMutex::ScopedLock> hardwareLock;
   if (memoryMap_) {
     hardwareLock.emplace(memoryMap_->hardwareMutex());
@@ -2332,8 +2362,8 @@ TorqExecutable::~TorqExecutable() {
     memoryMap_->release(reservedWindowBase_, reservedWindowSize_);
   }
 
-  // the memory map's hardware is owned by it and closed at device teardown;
-  // only the legacy per-executable instance is closed here
+  // the memory map owns the shared hardware and closes it at device teardown
+  // (see ~TorqMemoryMap); only the legacy per-executable instance is closed here
   if (torqOwned_) {
     torqOwned_->close();
   }
@@ -2629,6 +2659,15 @@ iree_status_t TorqExecutable::loadNpuCode() {
 
 }
 
+bool TorqExecutable::hasEntryPointHostCode() const {
+  for (const auto& entryPoint : entryPoints_) {
+    if (flatbuffers_uint8_vec_len(entryPoint.hostCode) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // each entry point has its own library: the host programs of different
 // dispatches may use the same symbol names
 iree_status_t TorqExecutable::loadHostCode() {
@@ -2819,7 +2858,11 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
     return iree_make_status(IREE_STATUS_INTERNAL, "Mismatched argument and size counts");
   }
 
+#if TORQ_OS_LINUX
   assert(sizeof(uintptr_t) == sizeof(uint64_t) && "Host pointer size not compatible");
+#else
+  static_assert(sizeof(uintptr_t) == sizeof(uint32_t), "Host pointer size not compatible");
+#endif
 
   // Read optional stride metadata for strided XRAM access
   auto strides_fb = ns(StartHostParams_strides(params));
@@ -2919,6 +2962,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
 
     hostArgumentAddresses_[i] = xramBuffer;
 
+#if TORQ_OS_LINUX
     if (testVectorWriter_) {
 
       // dump the inputs of the host program to the last job so that they can be checked when they are generated
@@ -2928,6 +2972,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       }
 
     }
+#endif
 
   }
 
@@ -2984,6 +3029,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       torq_->writeXram(xramAddress, argumentSize, xramBuffer);
     }
 
+#if TORQ_OS_LINUX
     if (testVectorWriter_) {
 
       // make sure the next job will be able to see the results of the host program in XRAM
@@ -2991,10 +3037,12 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
         "host_program." + std::to_string(actionIndex_) + ".result." + std::to_string(i) + ".txt");
 
     }
+#endif
 
   }
   
   return iree_ok_status();
+
 }
 
   iree_status_t TorqExecutable::processWaitHostAction(ns(HostAction_table_t) action, ns(WaitHostParams_table_t) params) {
@@ -3008,6 +3056,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
 
       LOGD << "action: Starting NPU with entry point at " << code_entry;
 
+#if TORQ_OS_LINUX
       if (nextJobId_ > 0) {
         auto status = dump::createJobDirectory(executableName(), nextJobId_);
 
@@ -3015,6 +3064,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           return status;
         }
       }
+#endif
 
       if (FLAG_torq_step_by_step) {
         return torq_execute_step_by_step(torq_, code_entry, actionIndex_);
@@ -3022,6 +3072,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
 
       LOGD << "Starting NSS job " << nextJobId_ << " with code entry " << code_entry;
 
+#if TORQ_OS_LINUX
       if (testVectorWriter_) {
         testVectorWriter_->writeCdescAddr(nextJobId_, code_entry);
 
@@ -3029,6 +3080,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
           torq_->setDumpDirectory(testVectorWriter_->getJobDir(nextJobId_));
         }
       }
+#endif
 
       if (!torq_->start(code_entry)) {
           return iree_make_status(IREE_STATUS_INTERNAL, "torq failed to start with code entry %d", code_entry);
@@ -3055,6 +3107,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
     return iree_ok_status();
   }
 
+#if TORQ_OS_LINUX
   iree_status_t TorqExecutable::writeHostCopyDataToTestVector(const std::vector<uint8_t> & data, uint32_t outputAddress, uint32_t inputOffset, uint32_t outputOffset, ns(BufferType_enum_t) inputType, ns(BufferType_enum_t) outputType) {
 
       const std::string fileName = "host_copy." + std::to_string(actionIndex_) + ".output.offset" + std::to_string(outputOffset) + ".txt";
@@ -3086,6 +3139,7 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       return iree_ok_status();
 
   }
+#endif
 
   iree_status_t TorqExecutable::resolveDynamicByteOffset(
       ns(HostCopyParams_table_t) params,
@@ -3187,12 +3241,14 @@ iree_status_t TorqExecutable::processStartHostAction(ns(HostAction_table_t) acti
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "unsupported output memory type");
     }
     
+#if TORQ_OS_LINUX
     if (testVectorWriter_) {
       auto status = writeHostCopyDataToTestVector(data, outputAddress, inputOffset, outputOffset, inputType, outputType);
       if (!iree_status_is_ok(status)) {
         return status;
       }      
     }
+#endif
 
     return iree_ok_status();
   };

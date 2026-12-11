@@ -11,7 +11,9 @@
 
 set(torq_deps iree::base::internal)
 set(torq_srcs src/TorqUtils.cpp src/TorqHw.cpp src/TorqEventLog.cpp)
-if(TORQ_OS_LINUX)
+if(TORQ_OS_RTOS)
+  list(APPEND torq_srcs src/TorqDeviceBufferAPI_rtos.cpp)
+else()
   list(APPEND torq_srcs src/TorqDeviceBufferAPI.cpp)
 endif()
 
@@ -20,12 +22,15 @@ set(torq_defs
     TORQ_OS_RTOS=$<BOOL:${TORQ_OS_RTOS}>
 )
 
-if(DEFINED IREE_FILE_IO_ENABLE)
-  if(IREE_FILE_IO_ENABLE)
-    list(APPEND torq_defs "IREE_FILE_IO_ENABLE=1")
-  else()
-    list(APPEND torq_defs "IREE_FILE_IO_ENABLE=0")
-  endif()
+if(TORQ_OS_LINUX AND DEFINED IREE_FILE_IO_ENABLE)
+  list(APPEND torq_defs IREE_FILE_IO_ENABLE=$<BOOL:${IREE_FILE_IO_ENABLE}>)
+endif()
+
+if(DEFINED TORQ_ENABLE_DEBUG_LOG)
+  list(APPEND torq_defs TORQ_ENABLE_DEBUG_LOG=$<BOOL:${TORQ_ENABLE_DEBUG_LOG}>)
+endif()
+if(TORQ_OS_RTOS)
+  list(APPEND torq_deps "$<BUILD_LOCAL_INTERFACE:zephyr_interface>")
 endif()
 
 set(include_dirs
@@ -124,3 +129,7 @@ iree_cc_library(
   PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/inc
 )
+
+if(TORQ_OS_RTOS)
+  add_dependencies(torq_hw_TorqHw.objects zephyr_generated_headers)
+endif()

@@ -27,6 +27,7 @@ typedef enum torq_hw_device_buffer_mode_e {
     TORQ_HW_DEVICE_BUFFER_MODE_MALLOC = 1,
     TORQ_HW_DEVICE_BUFFER_MODE_DMA_HEAP = 2,
     TORQ_HW_DEVICE_BUFFER_MODE_DMA_HEAP_UNCACHED = 3,
+    TORQ_HW_DEVICE_BUFFER_MODE_RTOS_CACHED = 4,
 } torq_hw_device_buffer_mode_t;
 
 typedef struct torq_hw_device_buffer_t {

@@ -31,9 +31,7 @@ enum TorqLogLevel {
 #define LOGD TORQ_LOG(TORQ_LOG_DEBUG)
 #define LOGV TORQ_LOG(TORQ_LOG_VERBOSE)
 
-#define TORQ_LOG(level) \
-  TorqLogger::enabled(level) && TorqLogger{level}.out() << __FUNCTION__ << "():" << __LINE__ << ": "
-
+#if TORQ_OS_LINUX
 class TorqLogger {
 public:
     TorqLogger(int level) : _level(level) {}
@@ -57,6 +55,33 @@ private:
     int _level;
     std::ostringstream _log_message;
  };
+#else
+#if TORQ_ENABLE_DEBUG_LOG
+#include TORQ_RTOS_LOGGER_HEADER
+#else
+class TorqLogger {
+public:
+    static int request_log_level;
+
+    static bool enabled(int level)
+    {
+        return level <= request_log_level;
+    }
+};
+
+struct TorqNullLogger {
+    template <typename T>
+    inline TorqNullLogger& operator<<(const T&) { return *this; }
+};
+#endif
+#endif
+
+#if TORQ_OS_LINUX || TORQ_ENABLE_DEBUG_LOG
+#define TORQ_LOG(level) \
+  TorqLogger::enabled(level) && TorqLogger{level}.out() << __FUNCTION__ << "():" << __LINE__ << ": "
+#else
+#define TORQ_LOG(level) if (true) {} else ::TorqNullLogger()
+#endif
 
 struct Cmd {    
     bool isLastCmd;

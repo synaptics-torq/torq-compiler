@@ -33,6 +33,11 @@ independent of the engine.
 - `load_model(model_bytes, model_size)` copies the model and reads tensor
   shapes and types from VMFB reflection. Linux also supports
   `load_model(std::string(model_path))`.
+- On Zephyr, `prepare_model_buffer(size)` returns an APSRAM buffer to fill
+  directly (for example from flash or a stream), and
+  `load_prepared_model(model_size)` finalizes the load from it. Both return
+  null or false if a model is already loaded; `model_size` must not exceed
+  the prepared size.
 - Assign every input with the exact tensor size, type, and layout before
   calling `predict()`. Resizing and image decoding are application work.
 - `predict()` runs synchronously and allocates output buffers automatically.
@@ -53,9 +58,12 @@ through that target or `TORQ_IREE_INCLUDE_DIR`. `TORQ_LINUX_DEVICE` defaults
 to `torq`; use `local-task` for CPU-compiled models. Engine-owned NPU tensors
 reuse HAL buffers directly; host/custom buffers use a copy path.
 
-On Zephyr, size `APSRAM_TORQ_XRAM`, `APSRAM_TORQ_HEAP`, and
-`CONFIG_TORQ_HEAP_SIZE` for the model. Keep `APSRAM_TORQ_HEAP` exclusive to
-TORQ, without `DT_MEM_SW_*` attributes.
+On Zephyr, executable windows and engine buffers come from the cached APSRAM
+heap (`DT_MEM_SW_APSRAM | DT_MEM_SW_CACHED`). Each executable window is its
+whole XRAM footprint, gaps included, so size that heap for the sum of the
+loaded executables' footprints. Without an MMU that is real memory. Keep the
+TORQ heap (`APSRAM_TORQ_HEAP`, `CONFIG_TORQ_HEAP_SIZE`) exclusive to TORQ,
+without `DT_MEM_SW_*` attributes.
 
 Linux logging defaults to warnings and errors. Set `TORQ_LOG_LEVEL=1` for
 info logs or `0` for verbose logs.

@@ -60,6 +60,18 @@ public:
     /// @return                true if success
     bool load_model(const std::string &model_file);
 #endif
+#if TORQ_OS_RTOS
+    /// Preallocate a model buffer in APSRAM that the caller fills before load_prepared_model().
+    /// Any previous model is unloaded.
+    /// @param size            model buffer size to preallocate in bytes
+    /// @return                pointer to allocated APSRAM buffer, or nullptr on failure
+    void *prepare_model_buffer(size_t size);
+
+    /// Finalize model loading using data previously written directly into prepare_model_buffer().
+    /// @param model_size      actual model size in bytes (must be <= prepared size)
+    /// @return                true if success
+    bool load_prepared_model(size_t model_size);
+#endif
     /// Dispose the current model and its input/output tensors.
     void unload_model();
 

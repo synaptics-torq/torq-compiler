@@ -33,7 +33,9 @@ add_subdirectory(third_party/torq-hw/rt)
 # we don't checkout all submodules of iree as we don't use them
 set(IREE_ERROR_ON_MISSING_SUBMODULES OFF)
 # we want to have assertions even if we are building for Release or RelWithDebInfo
-set(IREE_ENABLE_ASSERTIONS ON)
+if(NOT TORQ_OS_RTOS)
+  set(IREE_ENABLE_ASSERTIONS ON)
+endif()
 # add the cmake for our IREE plugin
 set(IREE_CMAKE_PLUGIN_PATHS ${CMAKE_CURRENT_LIST_DIR})
 # disable IREE compiler backend plugins by default
@@ -56,10 +58,6 @@ if(TORQ_OS_RTOS)
   )
 endif()
 add_subdirectory(third_party/iree)
-
-if(TORQ_OS_RTOS)
-  add_dependencies(iree_base_base.objects zephyr_generated_headers)
-endif()
 
 option(TORQ_BUILD_CLI "Build the Torq engine MobileNetV2 Linux sample" OFF)
 if(TORQ_BUILD_CLI)

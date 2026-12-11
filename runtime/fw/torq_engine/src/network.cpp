@@ -90,6 +90,45 @@ bool Network::load_model(const std::string &model_file)
 }
 #endif
 
+#if TORQ_OS_RTOS
+void *Network::prepare_model_buffer(size_t size)
+{
+    unload_model();
+    if (!size) return nullptr;
+    if (!d) d = std::make_unique<NetworkPrivate>();
+    d->predictor = make_torq_predictor();
+    if (!d->predictor) return nullptr;
+    return d->predictor->prepare_model_buffer(size);
+}
+
+bool Network::load_prepared_model(size_t model_size)
+{
+    if (!d || !d->predictor || !model_size) {
+        unload_model();
+        return false;
+    }
+
+    NetworkMetadata metadata;
+    if (!d->predictor->load_prepared_model(model_size, &metadata) ||
+        !metadata.valid || metadata.inputs.empty() || metadata.outputs.empty()) {
+        unload_model();
+        return false;
+    }
+
+    inputs.tensors_.reserve(metadata.inputs.size());
+    outputs.tensors_.reserve(metadata.outputs.size());
+    for (auto &attributes : metadata.inputs) {
+        if (!attributes.size()) { unload_model(); return false; }
+        inputs.tensors_.emplace_back(std::move(attributes));
+    }
+    for (auto &attributes : metadata.outputs) {
+        if (!attributes.size()) { unload_model(); return false; }
+        outputs.tensors_.emplace_back(std::move(attributes));
+    }
+    return true;
+}
+#endif
+
 bool Network::predict()
 {
     if (!d || !d->predictor) return false;

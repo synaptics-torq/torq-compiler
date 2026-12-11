@@ -25,6 +25,8 @@
 #include "reg/torq_css_regs.h"
 #include "reg/torq_reg_util.h"
 
+#include "iree/base/api.h"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,7 +35,9 @@
 #include <cstring>
 #include <cstdint>
 #include <vector>
+#if TORQ_OS_LINUX
 #include <thread>
+#endif
 
 using namespace std;
 
@@ -159,6 +163,8 @@ std::optional<TorqDeviceBuffer> TorqHw::mapDeviceBufferAt(uint32_t xramAddr, siz
     return std::nullopt;
 }
 
+// The base definition is needed for the vtable. On RTOS, freeDeviceBuffer() is
+// a no-op and the backend overrides this method anyway.
 void TorqHw::unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer) {
     freeDeviceBuffer(buffer);
 }
@@ -256,6 +262,7 @@ void TorqHw::consumeCssDebugBuffer() {
 
 }
 
+#if TORQ_OS_LINUX
 void TorqHw::startCssDebugBufferPolling() {
 
     if (!isCssDebugBufferCallbackEnabled()) {
@@ -286,7 +293,7 @@ void TorqHw::stopCssDebugBufferPolling() {
     _css_debug_buffer_polling = false;
     _css_debug_buffer_thread.join();
 }
-
+#endif
 
 bool TorqHw::checkCssFault() {
     uint32_t cssFaultIrq = 0;
@@ -328,7 +335,9 @@ bool TorqHw::wait(bool nssCfg, bool slice1Cfg, bool slice2Cfg, bool dmaInCfg, bo
 
     const auto timeout = waitTimeout();
 
+#if TORQ_OS_LINUX
     startCssDebugBufferPolling();
+#endif
 
     bool result = true;
 
@@ -386,7 +395,9 @@ bool TorqHw::wait(bool nssCfg, bool slice1Cfg, bool slice2Cfg, bool dmaInCfg, bo
     }
 
     // drain any remaining logs
+#if TORQ_OS_LINUX
     stopCssDebugBufferPolling();
+#endif
 
     return result;
 }
@@ -520,6 +531,7 @@ bool TorqHw::readItcm(uint32_t addr, size_t size, void *dataOut) const {
     return readLram(REG_ADDR__TORQ_HV_ITCM + addr, size, dataOut);
 }
 
+#if TORQ_OS_LINUX
 std::optional<TorqDeviceBuffer> TorqHw::allocateDeviceBuffer(size_t size) {
     TorqDeviceBuffer buffer{};
     iree_status_t status =
@@ -541,5 +553,13 @@ void TorqHw::freeDeviceBuffer(TorqDeviceBuffer &buffer) {
         iree_status_ignore(status);
     }
 }
+#else
+// Hardware types that allocate device buffers override these.
+std::optional<TorqDeviceBuffer> TorqHw::allocateDeviceBuffer(size_t size) {
+    return std::nullopt;
+}
+
+void TorqHw::freeDeviceBuffer(TorqDeviceBuffer &buffer) {}
+#endif
 
 }  // synaptics namespace

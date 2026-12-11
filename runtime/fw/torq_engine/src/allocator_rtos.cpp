@@ -26,19 +26,18 @@ public:
     void *allocate(size_t size) override {
         if (!size || size > std::numeric_limits<size_t>::max() - (buffer_alignment - 1)) return nullptr;
         const size_t aligned_size = ROUND_UP(size, buffer_alignment);
-        void *data = mem_attr_heap_aligned_alloc(DT_MEM_SW_APSRAM | DT_MEM_SW_CACHED,
-            buffer_alignment, aligned_size);
-        if (!data) {
+        void *ptr = mem_attr_heap_aligned_alloc(
+            DT_MEM_SW_APSRAM | DT_MEM_SW_CACHED, buffer_alignment, aligned_size);
+        if (!ptr) {
             LOG_ERR("%s allocation failed: requested=%zu aligned=%zu",
                 "cached APSRAM", size, aligned_size);
         }
-        return data;
+        return ptr;
     }
 
     /// @copydoc Allocator::deallocate
     void deallocate(void *data) override {
-        if (!data) return;
-        mem_attr_heap_free(data);
+        if (data) mem_attr_heap_free(data);
     }
 };
 

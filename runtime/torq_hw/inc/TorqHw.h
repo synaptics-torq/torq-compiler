@@ -15,7 +15,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#if TORQ_OS_LINUX
 #include <thread>
+#endif
 
 #ifdef ENABLE_ASTRA_MACHINA
 #define DEF_HW_TYPE "astra_machina"
@@ -133,6 +135,12 @@ class TorqHw {
     /// unmap and free a buffer previously mapped with mapDeviceBufferAt
     virtual void unmapDeviceBuffer(uint32_t xramAddr, TorqDeviceBuffer &buffer);
 
+    /// Reserve a device-placed window of the XRAM address space and return its
+    /// XRAM address. Returns nullopt if the hardware has no device-placed windows.
+    virtual std::optional<uint32_t> reserveWindow(size_t size) { (void)size; return std::nullopt; }
+    /// Release a window returned by reserveWindow.
+    virtual void releaseWindow(uint32_t xramAddr) { (void)xramAddr; }
+
     // Get elapsed time since last start()
     /// @return duration in microseconds
     Timer::Duration getTimeSinceStart() const { return _start_timer.get(); }
@@ -175,7 +183,9 @@ class TorqHw {
     CssDebugBufferCallback _css_debug_buffer_callback{nullptr};
     void *_css_debug_buffer_callback_user_data{nullptr};
     uint32_t _css_debug_buffer_read_count{0};
+#if TORQ_OS_LINUX
     std::thread _css_debug_buffer_thread;
+#endif
     std::atomic<bool> _css_debug_buffer_polling{false};
 
   protected:

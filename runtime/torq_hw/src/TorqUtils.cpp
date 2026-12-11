@@ -15,7 +15,9 @@
 #include <variant>
 #include <bitset>
 
+#if !(TORQ_OS_RTOS && TORQ_ENABLE_DEBUG_LOG)
 int TorqLogger::request_log_level = TORQ_LOG_NONE;
+#endif
 
 iree_status_t parse_debug_level_callback(iree_string_view_t flag_name, void* storage,
                                iree_string_view_t value) {   
@@ -121,6 +123,7 @@ int CfgCmd::serializedSize() const {
     case offsetof(torq_nss_regs_t, field) + c * 4 : oss << " (" #field "_" #c ")"; break;
 
 
+#if IREE_FILE_IO_ENABLE
 std::string printRegisterAddress(uint32_t address) {
 
     std::ostringstream oss;
@@ -185,6 +188,7 @@ std::string printRegisterAddress(uint32_t address) {
 
     return oss.str();
 }
+#endif
 
 void CfgCmd::print() const {
 #if IREE_FILE_IO_ENABLE
