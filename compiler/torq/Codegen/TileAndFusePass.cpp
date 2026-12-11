@@ -1203,14 +1203,40 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     // With probeConvFusion(): see ConvFusionDecisions.
     ConvFusionDecisions convDecisions_;
 
+    // Weight tiles shared with the other exports of the executable, or null.
+    SharedWeightTiles *sharedWeightTiles_ = nullptr;
+
+    // Whether another export tiled an op that reads the weights `tiOp` reads.
+    bool hasSharedWeightTile(TilingInterface tiOp) const;
+
+    // The sizes of `tileSizes` with the dims that tile a weight operand set to the tile another
+    // export chose for that operand. Unchanged if no export recorded one. Raises `budget` to the
+    // largest budget those tiles were fitted against.
+    SmallVector<OpFoldResult> getSharedWeightTile(
+        TilingInterface tiOp, const SetVector<Operation *> &producerOps,
+        ArrayRef<OpFoldResult> tileSizes, int &budget
+    ) const;
+
+    // Records the tile of each weight operand of a tiled op and its fused producers, or, in the
+    // other exports, warns if one differs from the recorded tile: the tiling can refuse a producer
+    // that the shared tile was mapped through.
+    void shareWeightTiles(
+        TilingInterface tiOp, const SetVector<Operation *> &fusedProducers,
+        ArrayRef<OpFoldResult> tileSizes
+    );
+
   public:
     TileAndFusePass() {}
 
-    explicit TileAndFusePass(const TileAndFuseOptions &options) {
+    explicit TileAndFusePass(
+        const TileAndFuseOptions &options, SharedWeightTiles *sharedWeightTiles = nullptr
+    )
+        : sharedWeightTiles_(sharedWeightTiles) {
         this->sliceCount = options.sliceCount;
     }
 
-    TileAndFusePass(const TileAndFusePass &pass) : TileAndFuseBase(pass) {
+    TileAndFusePass(const TileAndFusePass &pass)
+        : TileAndFuseBase(pass), sharedWeightTiles_(pass.sharedWeightTiles_) {
         this->sliceCount = pass.sliceCount;
     }
 
@@ -4512,6 +4538,194 @@ void TileAndFusePass::decideConvProducersByProbe(
     }
 }
 
+// Whether `value` is computed only from constants, without a reduction: a weight, or the part of
+// one a tile of its consumer reads is a function of the consumer's tile alone. Appends the
+// constants, and the offsets of the slices taken of them (the K split cuts one weight into
+// several), to `key`. Both are taken without their unit dims: an export can see the same weight
+// with unit dims folded away (a size-1 export reads it in a `linalg.matmul` where the others use
+// a `linalg.batch_matmul` with a unit batch).
+static bool
+collectWeightKey(Value value, SmallVectorImpl<Attribute> &key, DenseSet<Value> &visited) {
+    if (!visited.insert(value).second)
+        return true;
+    Operation *op = value.getDefiningOp();
+    if (!op)
+        return false;
+    if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+        // Its bytes, not the attribute, which carries the shape. A hash collision only makes two
+        // weights share a tile choice: identical pieces are found by value when stored.
+        auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+        if (!dense) {
+            key.push_back(constant.getValue());
+            return true;
+        }
+        Builder builder(op->getContext());
+        key.push_back(TypeAttr::get(dense.getElementType()));
+        key.push_back(builder.getI64IntegerAttr(dense.getNumElements()));
+        key.push_back(builder.getI64IntegerAttr(llvm::hash_value(dense.getRawData())));
+        return true;
+    }
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op); linalgOp && linalgOp.getNumReductionLoops())
+        return false;
+    if (auto slice = dyn_cast<tensor::ExtractSliceOp>(op)) {
+        SmallVector<int64_t> offsets;
+        for (auto [offset, size] :
+             llvm::zip_equal(slice.getStaticOffsets(), slice.getSourceType().getShape())) {
+            if (size != 1)
+                offsets.push_back(offset);
+        }
+        key.push_back(Builder(op->getContext()).getDenseI64ArrayAttr(offsets));
+    }
+    // Data enters only through tensors: an op without tensor operands, other than an empty
+    // tensor, reads something else (a binding).
+    auto tensorOperands = llvm::make_filter_range(op->getOperands(), [](Value v) {
+        return isa<TensorType>(v.getType());
+    });
+    if (tensorOperands.empty())
+        return isa<tensor::EmptyOp>(op);
+    return llvm::all_of(tensorOperands, [&](Value v) { return collectWeightKey(v, key, visited); });
+}
+
+// An operand that reads a weight, of the tiled op or of a producer fused into its tile.
+struct WeightOperand {
+    // The operand: its shape and the weight constants it is computed from, without unit dims, so
+    // the ops that read the weight in different exports need not agree on its form.
+    Attribute key;
+    // Per non-unit dim of the operand: the iteration dim of the tiled op that tiles it, or -1 if
+    // the tile reads the whole dim.
+    SmallVector<int64_t> tiledOpDims;
+    SmallVector<int64_t> shape;
+};
+
+// Collects the weight operands of `op`, whose iteration dims map to the dims of the tiled op as
+// given by `tiledOpDimOf` (-1: not tiled), and of the producers that `isFused` accepts, through
+// their indexing maps.
+static void collectWeightOperands(
+    linalg::LinalgOp op, ArrayRef<int64_t> tiledOpDimOf, function_ref<bool(Operation *)> isFused,
+    SmallVectorImpl<WeightOperand> &weightOperands
+) {
+    Builder builder(op->getContext());
+    for (OpOperand *operand : op.getDpsInputOperands()) {
+        auto type = dyn_cast<RankedTensorType>(operand->get().getType());
+        if (!type || !type.hasStaticShape())
+            continue;
+        SmallVector<int64_t> operandDims;
+        for (AffineExpr expr : op.getMatchingIndexingMap(operand).getResults()) {
+            auto dim = dyn_cast<AffineDimExpr>(expr);
+            operandDims.push_back(dim ? tiledOpDimOf[dim.getPosition()] : -1);
+        }
+
+        SmallVector<int64_t> tiledOpDims, shape;
+        for (auto [dim, size] : llvm::zip_equal(operandDims, type.getShape())) {
+            if (size != 1) {
+                tiledOpDims.push_back(dim);
+                shape.push_back(size);
+            }
+        }
+        SmallVector<Attribute> key{builder.getDenseI64ArrayAttr(shape)};
+        DenseSet<Value> visited;
+        if (collectWeightKey(operand->get(), key, visited)) {
+            if (key.size() > 1)
+                weightOperands.push_back({builder.getArrayAttr(key), tiledOpDims, shape});
+            continue;
+        }
+
+        auto producer = operand->get().getDefiningOp<linalg::LinalgOp>();
+        if (!producer || !isFused(producer) || producer->getNumResults() != 1)
+            continue;
+        AffineMap resultMap = producer.getIndexingMapMatchingResult(cast<OpResult>(operand->get()));
+        if (!resultMap.isProjectedPermutation())
+            continue;
+        SmallVector<int64_t> producerDimOf(producer.getNumLoops(), -1);
+        for (auto [expr, dim] : llvm::zip_equal(resultMap.getResults(), operandDims))
+            producerDimOf[cast<AffineDimExpr>(expr).getPosition()] = dim;
+        collectWeightOperands(producer, producerDimOf, isFused, weightOperands);
+    }
+}
+
+static SmallVector<WeightOperand>
+getWeightOperands(Operation *tiledOp, function_ref<bool(Operation *)> isFused) {
+    SmallVector<WeightOperand> weightOperands;
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(tiledOp))
+        collectWeightOperands(
+            linalgOp, llvm::to_vector(llvm::seq<int64_t>(linalgOp.getNumLoops())), isFused,
+            weightOperands
+        );
+    return weightOperands;
+}
+
+bool TileAndFusePass::hasSharedWeightTile(TilingInterface tiOp) const {
+    if (!sharedWeightTiles_ || sharedWeightTiles_->record)
+        return false;
+    // Its own operands only: a producer that reads the weight is checked on its own, so an op
+    // that fits is not made the root of a tile loop it would not otherwise have.
+    return llvm::any_of(getWeightOperands(tiOp, [](Operation *) { return false; }), [&](auto &w) {
+        return sharedWeightTiles_->tiles.contains(w.key);
+    });
+}
+
+SmallVector<OpFoldResult> TileAndFusePass::getSharedWeightTile(
+    TilingInterface tiOp, const SetVector<Operation *> &producerOps,
+    ArrayRef<OpFoldResult> tileSizes, int &budget
+) const {
+    SmallVector<OpFoldResult> sizes(tileSizes);
+    SmallVector<bool> set(sizes.size(), false);
+    Builder builder(tiOp->getContext());
+    auto isFused = [&](Operation *op) { return producerOps.contains(op); };
+    for (const WeightOperand &weight : getWeightOperands(tiOp, isFused)) {
+        auto it = sharedWeightTiles_->tiles.find(weight.key);
+        if (it == sharedWeightTiles_->tiles.end())
+            continue;
+        // Only a tile this op can reproduce: an untiled dim must have been read whole, and a
+        // dim already set by another weight must agree.
+        bool reproducible = llvm::all_of(llvm::seq(weight.shape.size()), [&](size_t i) {
+            int64_t dim = weight.tiledOpDims[i];
+            if (dim < 0)
+                return it->second[i] == weight.shape[i];
+            return !set[dim] || getConstantIntValue(sizes[dim]) == it->second[i];
+        });
+        if (!reproducible) {
+            tiOp->emitWarning("can't reproduce the tile another export chose for a weight, so "
+                              "this export stores its own pieces of it");
+            continue;
+        }
+        // A tile fitted against the whole LRAM (-1) fits only against the whole LRAM.
+        int weightBudget = sharedWeightTiles_->budgets.lookup(weight.key);
+        if (budget >= 0 && (weightBudget < 0 || weightBudget > budget))
+            budget = weightBudget;
+        for (auto [dim, size] : llvm::zip_equal(weight.tiledOpDims, it->second)) {
+            if (dim < 0)
+                continue;
+            sizes[dim] = builder.getIndexAttr(size);
+            set[dim] = true;
+        }
+    }
+    return sizes;
+}
+
+void TileAndFusePass::shareWeightTiles(
+    TilingInterface tiOp, const SetVector<Operation *> &fusedProducers,
+    ArrayRef<OpFoldResult> tileSizes
+) {
+    auto isFused = [&](Operation *op) { return fusedProducers.contains(op); };
+    for (const WeightOperand &weight : getWeightOperands(tiOp, isFused)) {
+        SmallVector<int64_t> tile;
+        for (auto [dim, size] : llvm::zip_equal(weight.tiledOpDims, weight.shape))
+            tile.push_back(dim < 0 ? size : *getConstantIntValue(tileSizes[dim]));
+        if (!sharedWeightTiles_->record) {
+            auto it = sharedWeightTiles_->tiles.find(weight.key);
+            if (it != sharedWeightTiles_->tiles.end() && it->second != tile) {
+                tiOp->emitWarning("this export tiles a weight differently from another export, "
+                                  "so it stores its own pieces of it");
+                return;
+            }
+            continue;
+        }
+        sharedWeightTiles_->tiles.try_emplace(weight.key, std::move(tile));
+        sharedWeightTiles_->budgets.try_emplace(weight.key, tileBudgetPercent_);
+    }
+}
+
 void TileAndFusePass::tileAndFuse(
     TilingInterface tiOp, const DenseSet<TilingInterface> &toTileOps
 ) {
@@ -4685,11 +4899,57 @@ void TileAndFusePass::tileAndFuse(
             rewriter, tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, toTileOps,
             producerOps, tileSizes
         );
-    if (!clDisableRefitUnfusedProducers && fuseMode == TileAndFuseProducersFuseMode::MaxProducers)
+    // The refit keeps a tile if this export's loop reads no more bytes with it. With shared weight
+    // tiles that is the wrong test: the other exports take its weight dims too, and a narrower
+    // weight tile can make a smaller size reload its whole input for every weight tile.
+    if (!clDisableRefitUnfusedProducers && !sharedWeightTiles_ &&
+        fuseMode == TileAndFuseProducersFuseMode::MaxProducers)
         refitWithoutUnfusedProducers(
             rewriter, tiOp, iterDomainOffsets, iterDomainSizes, *iterDomainConstSizes, toTileOps,
             producerOps, tilingInfo, heavyConvs, tileFit, tileOffsets, tileSizes
         );
+
+    // Share the weight tiles with the other exports of the executable: the first export records
+    // the tile of each weight it reads (below, once tiled), the others take that tile if it fits,
+    // also when they would not tile the op at all. The first export, the largest size, can have
+    // fitted a matmul against the whole LRAM where a smaller size keeps the streaming budget: an
+    // export checks the tile against its own budget first, and takes the budget the tile was
+    // fitted with only if it does not fit in its own. An export that keeps its own tile stores
+    // its own pieces of the weight, nothing worse, but warns, here or after the tiling (see
+    // shareWeightTiles).
+    bool checkSharedTiles = sharedWeightTiles_;
+    if (sharedWeightTiles_ && !sharedWeightTiles_->record) {
+        int ownBudget = tileBudgetPercent_;
+        int sharedBudget = tileBudgetPercent_;
+        SmallVector<OpFoldResult> sharedSizes =
+            getSharedWeightTile(tiOp, producerOps, tileSizes, sharedBudget);
+        if (sharedSizes != tileSizes) {
+            OwningOpRef<ModuleOp> probe =
+                extractOpsForMemoryCheck("shared_weight_tile", tiOp, tilingInfo, producerOps);
+            bool tiled =
+                succeeded(tileModuleForMemoryCheck(*probe, tilingInfo, sharedSizes.size()));
+            auto fitsWithBudget = [&](int budget) {
+                tileBudgetPercent_ = budget;
+                FailureOr<bool> fits = failure();
+                if (tiled)
+                    fits = checkTileFitsInMemory(*probe, tilingInfo, tileOffsets, sharedSizes);
+                return succeeded(fits) && *fits;
+            };
+            bool fits = fitsWithBudget(ownBudget) ||
+                        (sharedBudget != ownBudget && fitsWithBudget(sharedBudget));
+            LLVM_DEBUG(llvm::dbgs() << "  shared weight tile fits: " << fits << "\n");
+            if (fits) {
+                tileSizes = std::move(sharedSizes);
+                tileFit = TileFit::FitsShrunk;
+            }
+            else {
+                tileBudgetPercent_ = ownBudget;
+                checkSharedTiles = false;
+                tiOp->emitWarning("the tile another export chose for a weight does not fit, so "
+                                  "this export stores its own pieces of it");
+            }
+        }
+    }
 
     // The decision holds only for convs that end up in this tile loop: tiOp, its
     // pattern group, and the producers the tiling fuses. A candidate producer left
@@ -4765,6 +5025,8 @@ void TileAndFusePass::tileAndFuse(
     }
 
     fusedProducers.insert(tiledResults->fusedProducers.begin(), tiledResults->fusedProducers.end());
+    if (checkSharedTiles)
+        shareWeightTiles(tiOp, tiledResults->fusedProducers, tileSizes);
 
     // FoldConvert sizes the ops of this loop against the budget the probe sized it with.
     if (reducedBudgets_) {
@@ -5094,8 +5356,9 @@ void TileAndFusePass::runOnOperation() {
         if (isa<tensor::ConcatOp>(tiOp.getOperation()))
             return;
 
-        // Check if tiOp already fits in memory.
-        if (needsTiling(tiOp))
+        // Check if tiOp already fits in memory. An op whose weights another export tiled is
+        // tiled the same way even if it fits.
+        if (hasSharedWeightTile(tiOp) || needsTiling(tiOp))
             orderTi.push_back(tiOp);
     });
 
@@ -5169,7 +5432,7 @@ void TileAndFusePass::runOnOperation() {
             deferredGroupMembers.erase(tiOp.getOperation());
             // Queue dead originals too: erasing them releases their producers
             // and removes any remaining group markings in the normal cleanup.
-            if (tiOp->use_empty() || needsTiling(tiOp))
+            if (tiOp->use_empty() || hasSharedWeightTile(tiOp) || needsTiling(tiOp))
                 orderTi.push_back(tiOp);
         });
     }
@@ -5179,8 +5442,9 @@ void TileAndFusePass::runOnOperation() {
 
 } // namespace
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createTileAndFusePass(int64_t sliceCount) {
-    return std::make_unique<TileAndFusePass>(TileAndFuseOptions{sliceCount});
+std::unique_ptr<InterfacePass<FunctionOpInterface>>
+createTileAndFusePass(int64_t sliceCount, SharedWeightTiles *sharedWeightTiles) {
+    return std::make_unique<TileAndFusePass>(TileAndFuseOptions{sliceCount}, sharedWeightTiles);
 }
 
 } // namespace mlir::syna::torq

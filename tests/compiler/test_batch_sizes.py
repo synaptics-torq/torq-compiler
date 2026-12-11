@@ -97,16 +97,32 @@ def test_compiled_sizes_run_and_others_fail(request, case_config, input_data, ru
     assert np.abs(y - ref).max() <= 0.01 * np.abs(ref).max()
 
 
-@pytest.mark.ci
-def test_duplicate_sizes_are_rejected(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, tmp_path):
+def _compile(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, vmfb, batch_sizes_option):
     # Compile only: one run per chip is enough. Requesting runtime_hw_type makes the plugin run the
     # test for each chip; the C model runtimes run it, the hardware runtimes would only repeat it.
     if runtime_hw_type.data not in ("sim", "host_sim"):
         pytest.skip("compile-only check, run with the C model runtimes")
-    result = subprocess.run(
-        [str(torq_compiler.file_path), str(mlp_mlir), "-o", str(tmp_path / "mlp.vmfb"), "--iree-input-type=none",
-         f"--torq-hw={chip_config.data['target']}", "--torq-target-host-triple=native", "--torq-batch-sizes=4,4"],
+    return subprocess.run(
+        [str(torq_compiler.file_path), str(mlp_mlir), "-o", str(vmfb), "--iree-input-type=none",
+         f"--torq-hw={chip_config.data['target']}", "--torq-target-host-triple=native", batch_sizes_option],
         capture_output=True, text=True, timeout=600,
     )
+
+
+@pytest.mark.ci
+def test_sizes_are_in_the_entry_point_reflection(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, tmp_path):
+    import iree.runtime as ireert
+
+    vmfb = tmp_path / "mlp.vmfb"
+    result = _compile(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, vmfb, _BATCH_SIZES_OPTION)
+    assert result.returncode == 0, result.stderr
+    module = ireert.VmModule.mmap(ireert.VmInstance(), str(vmfb))
+    assert module.lookup_function("main").reflection["torq.batch_sizes"] == ",".join(map(str, SIZES))
+
+
+@pytest.mark.ci
+def test_duplicate_sizes_are_rejected(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, tmp_path):
+    result = _compile(torq_compiler, runtime_hw_type, chip_config, mlp_mlir, tmp_path / "mlp.vmfb",
+                      "--torq-batch-sizes=4,4")
     assert result.returncode != 0
     assert "--torq-batch-sizes must list distinct positive sizes" in result.stderr

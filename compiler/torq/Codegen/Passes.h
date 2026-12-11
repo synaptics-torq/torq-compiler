@@ -79,6 +79,7 @@ std::unique_ptr<OperationPass<iree_compiler::IREE::HAL::ExecutableVariantOp>>
 createAnnotateBatchSizesPass();
 std::unique_ptr<OperationPass<iree_compiler::IREE::HAL::ExecutableVariantOp>>
 createFinalizeBatchSizesPass();
+std::unique_ptr<OperationPass<ModuleOp>> createReflectBatchSizesPass();
 
 std::unique_ptr<OperationPass<func::FuncOp>>
 createExecutorAssignmentPass(StringRef executorMapPath = "");
@@ -169,7 +170,20 @@ std::unique_ptr<InterfacePass<FunctionOpInterface>> createResolveAddressesPass()
 std::unique_ptr<InterfacePass<FunctionOpInterface>>
 createReductionTilingPass(bool longReductionsOnly = false);
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>> createTileAndFusePass(int64_t sliceCount = 0);
+// The weight tiles TileAndFuse chose in the first export of an executable, reused by its other
+// exports, so that split constants cut the same pieces of each weight in every export (ADR0012).
+struct SharedWeightTiles {
+    // Set while TileAndFuse runs on the export whose tiles the others reuse.
+    bool record = true;
+    // The tile of each operand that reads a weight, keyed by its op, its operand number and the
+    // weight constants it is computed from.
+    DenseMap<Attribute, SmallVector<int64_t>> tiles;
+    // The LRAM budget each tile was fitted against (percent, -1 for the whole LRAM).
+    DenseMap<Attribute, int> budgets;
+};
+
+std::unique_ptr<InterfacePass<FunctionOpInterface>>
+createTileAndFusePass(int64_t sliceCount = 0, SharedWeightTiles *sharedWeightTiles = nullptr);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createPeelTileLoopsPass();
 

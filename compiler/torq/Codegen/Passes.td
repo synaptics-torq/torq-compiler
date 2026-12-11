@@ -308,6 +308,19 @@ def FinalizeBatchSizes
   ];
 }
 
+def ReflectBatchSizes : Pass<"torq-reflect-batch-sizes", "ModuleOp"> {
+
+  let summary = "Record --torq-batch-sizes in the reflection of every entry point";
+
+  let description = [{
+    Adds `torq.batch_sizes` (the sizes as a comma-separated string) to the
+    `iree.reflection` of every ABI entry point, so the runtime reads the
+    compiled sizes from the module instead of a side file (ADR0011).
+  }];
+
+  let constructor = "mlir::syna::torq::createReflectBatchSizesPass()";
+}
+
 def LowerArithConstants
     : InterfacePass<"torq-lower-arith-constants", "mlir::FunctionOpInterface"> {
 

@@ -46,11 +46,12 @@ class TensorInfo:
     """Dtype and shape metadata for a tensor."""
 
     dtype: npt.DTypeLike
-    shape: list[int | str]
+    # None for a dynamic dim (``?``)
+    shape: list[int | None]
 
     def is_valid(self) -> bool:
-        """Return True if every dimension is a an integer."""
-        return all(isinstance(d, int) for d in self.shape)
+        """Return True if every dimension is an integer or dynamic."""
+        return all(d is None or isinstance(d, int) for d in self.shape)
 
 
 def _parse_tensor_type(tensor_type: str) -> TensorInfo:
@@ -60,11 +61,11 @@ def _parse_tensor_type(tensor_type: str) -> TensorInfo:
         tensor_type: Dimension-x-dtype string extracted from a tensor<…> descriptor.
 
     Returns:
-        Populated TensorInfo with numpy dtype and integer shape.
+        Populated TensorInfo with numpy dtype and shape, None for a dynamic dim.
 
     Raises:
         ValueError: If the string has fewer than two parts, contains an
-            unsupported dtype, or includes non-integer dimensions.
+            unsupported dtype, or includes a dimension that is neither an integer nor ``?``.
     """
     parts = tensor_type.strip().split("x")
     if len(parts) < 2:
@@ -81,6 +82,8 @@ def _parse_tensor_type(tensor_type: str) -> TensorInfo:
         d = d.strip()
         if d.isdigit():
             shape.append(int(d))
+        elif d == "?":
+            shape.append(None)
         else:
             shape.append(d)
 
@@ -100,11 +103,13 @@ def random_inputs_from_info(inputs_info: Iterable[TensorInfo]) -> list[np.ndarra
         List of numpy arrays with appropriate shapes and dtypes.
 
     Raises:
-        ValueError: If an unsupported dtype is encountered.
+        ValueError: If an unsupported dtype or a dynamic dim is encountered.
     """
     rng = np.random.default_rng()
     inputs_data = []
     for info in inputs_info:
+        if None in info.shape:
+            raise ValueError(f"Can't generate random input for dynamic shape {info.shape}; pass inputs explicitly")
         if np.issubdtype(info.dtype, np.floating) or info.dtype == np.dtype(ml_dtypes.bfloat16):
             inputs_data.append(rng.standard_normal(info.shape).astype(info.dtype))
         elif np.issubdtype(info.dtype, np.integer):

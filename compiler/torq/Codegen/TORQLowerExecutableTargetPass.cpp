@@ -514,9 +514,9 @@ void addSlicePreparationPasses(OpPassManager &funcPm) {
     }
 }
 
-// TileAndFuse makes the operations fit in LRAM. It runs for the slices and for the CSS programs:
-// both keep their data in LRAM. With the slices disabled, the passes that prepare the operations
-// for the slice kernels do not run.
+// The passes before TileAndFuse. TileAndFuse makes the operations fit in LRAM. It runs for the
+// slices and for the CSS programs: both keep their data in LRAM. With the slices disabled, the
+// passes that prepare the operations for the slice kernels do not run.
 void addPassesUpToTileAndFuse(OpPassManager &pm) {
     auto &funcPm = pm.nest<func::FuncOp>();
 
@@ -544,7 +544,17 @@ void addPassesUpToTileAndFuse(OpPassManager &pm) {
         funcPm.addPass(createMarkPatternsForTileAndFusePass());
         funcPm.addPass(createReductionTilingPass(/*longReductionsOnly=*/true));
     }
-    funcPm.addPass(createTileAndFusePass(TorqHw::get().getSliceCount()));
+}
+
+// Bytes a function loads from its bindings.
+int64_t loadedBytes(func::FuncOp funcOp) {
+    int64_t bytes = 0;
+    funcOp.walk([&](IREE::TensorExt::DispatchTensorLoadOp load) {
+        RankedTensorType type = load.getType();
+        if (type.hasStaticShape())
+            bytes += type.getNumElements() * llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+    });
+    return bytes;
 }
 
 LogicalResult saveDebugInfo(FunctionOpInterface op, const std::string &outputPath) {
@@ -577,7 +587,7 @@ LogicalResult saveDebugInfo(FunctionOpInterface op, const std::string &outputPat
 // Only host programs need no LRAM, thus no TileAndFuse.
 bool usesTileAndFuse() { return !clFromPreBufferizedIR && (!clDisableSlices || !clDisableCSS); }
 
-// The whole pipeline, or with tile-and-fuse only up to and including TileAndFuse (see
+// The whole pipeline, or with tile-and-fuse only up to TileAndFuse (see runTileAndFuse and
 // runAfterTileAndFuse).
 void addAllPasses(OpPassManager &pipeline) {
     pipeline.addPass(createAnalyzeTensorSizesPass());
@@ -703,6 +713,37 @@ struct TORQLowerExecutableTargetPass
         OpBuilder(funcOp).clone(*copy.getOperation());
         funcOp.erase();
         emitDiagnostics(without);
+    }
+
+    // Run TileAndFuse on one function at a time. With several exports, the export that loads the
+    // most data (the largest specialized size, the most constrained) goes first, and the others
+    // reuse its tiles on the dims that index a weight, so they read the same pieces of every
+    // weight and the pieces are stored once (ADR0012).
+    LogicalResult runTileAndFuse(TimingScope &timingScope, const std::string &dispatchName) {
+        auto funcOps = getDispatchFunctions(getOperation());
+        if (failed(funcOps))
+            return failure();
+        llvm::stable_sort(*funcOps, [](func::FuncOp a, func::FuncOp b) {
+            return loadedBytes(a) > loadedBytes(b);
+        });
+
+        SharedWeightTiles sharedWeightTiles;
+        PassManager pipeline(getOperation().getContext(), func::FuncOp::getOperationName());
+        if (clShowPassProgress) {
+            pipeline.addInstrumentation(std::make_unique<torq::ProgressLogger>(dispatchName));
+        }
+        pipeline.addPass(createTileAndFusePass(
+            TorqHw::get().getSliceCount(), funcOps->size() > 1 ? &sharedWeightTiles : nullptr
+        ));
+        pipeline.enableTiming(timingScope);
+        if (failed(mlir::applyPassManagerCLOptions(pipeline)))
+            return failure();
+        for (func::FuncOp funcOp : *funcOps) {
+            if (failed(pipeline.run(funcOp)))
+                return failure();
+            sharedWeightTiles.record = false;
+        }
+        return success();
     }
 
     // Run the pipeline after TileAndFuse with the slices of each scf.forall sharing their
@@ -841,7 +882,8 @@ struct TORQLowerExecutableTargetPass
             return signalPassFailure();
         }
 
-        if (usesTileAndFuse() && failed(runAfterTileAndFuse(runPipeline))) {
+        if (usesTileAndFuse() && (failed(runTileAndFuse(timingScope, dispatchName)) ||
+                                  failed(runAfterTileAndFuse(runPipeline)))) {
             return signalPassFailure();
         }
 

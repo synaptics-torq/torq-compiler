@@ -1,0 +1,198 @@
+# Copyright 2026 Synaptics Inc.
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+import re
+import subprocess
+
+import ml_dtypes
+import numpy as np
+import pytest
+
+from torq.lab.pipeline.io import MlirIoSpec, TensorType
+from torq.testing.versioned_fixtures import versioned_cached_data_fixture, versioned_hashable_object_fixture
+
+# A feed-forward block with constant weights too large for LRAM, compiled with --torq-batch-sizes and
+# split constants: every size tiles the weights, and on its own each size would cut them into
+# different pieces. The exports reuse the weight tiles of the largest size, so each piece is stored
+# once, as the whole weights are without split constants (ADR0012).
+
+H, F = 256, 1024
+SIZES = (1, 64, 128)
+
+_RNG = np.random.default_rng(0)
+_W1 = (_RNG.standard_normal((H, F)) * 0.05).astype(ml_dtypes.bfloat16)
+_W2 = (_RNG.standard_normal((F, H)) * 0.05).astype(ml_dtypes.bfloat16)
+
+
+def _dense(w):
+    return f'dense<"0x{w.view(np.uint16).astype("<u2").tobytes().hex().upper()}"> : tensor<{w.shape[0]}x{w.shape[1]}xbf16>'
+
+
+_FFN = f"""
+func.func @main(%x: tensor<?x{H}xbf16>) -> tensor<?x{H}xbf16> {{
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0.0 : bf16
+  %w1 = arith.constant {_dense(_W1)}
+  %w2 = arith.constant {_dense(_W2)}
+  %s = tensor.dim %x, %c0 : tensor<?x{H}xbf16>
+  %e1 = tensor.empty(%s) : tensor<?x{F}xbf16>
+  %f1 = linalg.fill ins(%zero : bf16) outs(%e1 : tensor<?x{F}xbf16>) -> tensor<?x{F}xbf16>
+  %a = linalg.matmul ins(%x, %w1 : tensor<?x{H}xbf16>, tensor<{H}x{F}xbf16>) outs(%f1 : tensor<?x{F}xbf16>) -> tensor<?x{F}xbf16>
+  %b = linalg.generic {{indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>],
+                        iterator_types = ["parallel", "parallel"]}}
+       ins(%a : tensor<?x{F}xbf16>) outs(%e1 : tensor<?x{F}xbf16>) {{
+  ^bb0(%in: bf16, %out: bf16):
+    %r = arith.maxnumf %in, %zero : bf16
+    linalg.yield %r : bf16
+  }} -> tensor<?x{F}xbf16>
+  %e2 = tensor.empty(%s) : tensor<?x{H}xbf16>
+  %f2 = linalg.fill ins(%zero : bf16) outs(%e2 : tensor<?x{H}xbf16>) -> tensor<?x{H}xbf16>
+  %y = linalg.matmul ins(%b, %w2 : tensor<?x{F}xbf16>, tensor<{F}x{H}xbf16>) outs(%f2 : tensor<?x{H}xbf16>) -> tensor<?x{H}xbf16>
+  return %y : tensor<?x{H}xbf16>
+}}
+"""
+
+# The stream schedule, as in the LLM flag sets, fits a matmul whose weights do not fit in LRAM
+# against a smaller budget, unless its tile then also splits the rows. With the budget below, the
+# largest size splits its rows and fits its weight tiles against the whole LRAM, while the smaller
+# sizes keep the budget: they must take the whole LRAM with the tiles.
+_OPTIONS = ["--iree-input-type=none", "--torq-enable-split-constants-optimization",
+            "--torq-disable-slicing", "--torq-prefetch-algorithm=stream-schedule",
+            "--torq-prefetch-matmul-tile-budget-percent=15"]
+
+
+@pytest.fixture(scope="module")
+def ffn_mlir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("shared_weight_tiles") / "ffn.mlir"
+    path.write_text(_FFN)
+    return path
+
+
+@pytest.fixture(params=SIZES, ids=lambda m: f"rows{m}")
+def case_config(request, ffn_mlir):
+    return {
+        "mlir_model_file": "static_mlir_model_file",
+        "static_mlir_model_file": ffn_mlir,
+        "input_data": "ffn_input_data",
+        "rows": request.param,
+        "torq_compiler_options": [*_OPTIONS, "--torq-batch-sizes=" + ",".join(map(str, SIZES))],
+    }
+
+
+@versioned_hashable_object_fixture
+def mlir_io_spec(case_config):
+    m = case_config["rows"]
+    return MlirIoSpec(inputs=[TensorType([m, H], "bf16")], outputs=[TensorType([m, H], "bf16")])
+
+
+@versioned_cached_data_fixture
+def ffn_input_data(request, mlir_io_spec):
+    return [np.random.default_rng(1).standard_normal(mlir_io_spec.inputs[0].shape).astype(ml_dtypes.bfloat16)]
+
+
+@pytest.mark.ci
+def test_sizes_with_shared_weight_tiles_run(case_config, torq_results, input_data):
+    x = input_data.data[0].astype(np.float32)
+    ref = np.maximum(x @ _W1.astype(np.float32), 0) @ _W2.astype(np.float32)
+    y = torq_results.data[0].astype(np.float32)
+    assert np.abs(y - ref).max() <= 0.02 * np.abs(ref).max()
+
+
+@pytest.mark.ci
+def test_split_weights_are_stored_once(torq_compiler, runtime_hw_type, chip_config, ffn_mlir, tmp_path):
+    if runtime_hw_type.data not in ("sim", "host_sim"):
+        pytest.skip("compile-only check, run with the C model runtimes")
+
+    def image_size(options):
+        vmfb = tmp_path / f"ffn_{len(options)}.vmfb"
+        result = subprocess.run(
+            [str(torq_compiler.file_path), str(ffn_mlir), "-o", str(vmfb), *options,
+             f"--torq-hw={chip_config.data['target']}", "--torq-target-host-triple=native",
+             "--torq-batch-sizes=" + ",".join(map(str, SIZES))],
+            check=True, capture_output=True, text=True, timeout=1200,
+        )
+        # Every export must end up with the shared tiles: the compiler warns, after tiling, when
+        # an export keeps its own.
+        assert "stores its own pieces" not in result.stderr
+        return vmfb.stat().st_size
+
+    # Whole weights are stored once. Split, each export would store its own pieces of a weight
+    # without the shared tiles.
+    whole = image_size([o for o in _OPTIONS if o != "--torq-enable-split-constants-optimization"])
+    assert image_size(_OPTIONS) - whole < (_W1.nbytes + _W2.nbytes) / 4
+
+
+# A Gemma3 decoder MLP as the ONNX importer sees it: int4 weights, blockwise dequantized, and a
+# dynamic sequence. On the torch path the whole MLP is one dispatch, so the down projection reads
+# the GELU*mul result inside its dispatch. On its own, the largest size would refit the down
+# projection's tile around that row-tiled producer to 64 rows x 32 columns; the smaller sizes then
+# take the 32-column weight tile with all their rows and reload their whole input per weight tile.
+# With shared weight tiles the largest size must keep the 64-column tile.
+
+D, FF, QBLOCK = 640, 2048, 32
+
+
+def _resource(rng, shape, dtype):
+    n = int(np.prod(shape))
+    if dtype == "bf16":  # scales in a plausible range; random bits would be NaNs
+        data = rng.uniform(0.005, 0.2, n).astype(ml_dtypes.bfloat16).tobytes()
+    else:  # si4, two per byte
+        data = rng.integers(0, 256, n // 2, dtype=np.uint8).tobytes()
+    return "0x08000000" + data.hex().upper()
+
+
+def _gemma_mlp():
+    rng = np.random.default_rng(0)
+    ops, resources = [], []
+
+    def weight(name, k, n):
+        types = {}
+        for part, shape, dtype in (("q", (k, n), "si4"), ("s", (k // QBLOCK, n), "bf16"),
+                                   ("z", (k // QBLOCK, n), "si4")):
+            res = f"{name}_{part}"
+            types[part] = f"!torch.vtensor<[{shape[0]},{shape[1]}],{dtype}>"
+            resources.append(f'      {res}: "{_resource(rng, shape, dtype)}"')
+            ops.append(f'    %{res} = torch.operator "onnx.Constant"() {{torch.onnx.value = dense_resource<{res}> : '
+                       f'tensor<{shape[0]}x{shape[1]}x{dtype}>}} : () -> {types[part]}')
+        ops.append(f'    %{name} = torch.operator "onnx.DequantizeLinear"(%{name}_q, %{name}_s, %{name}_z) '
+                   f'{{torch.onnx.axis = 0 : si64, torch.onnx.block_size = {QBLOCK} : si64}} : '
+                   f'({types["q"]}, {types["s"]}, {types["z"]}) -> !torch.vtensor<[{k},{n}],bf16>')
+
+    weight("gate", D, FF)
+    weight("up", D, FF)
+    weight("down", FF, D)
+    x, h = f"!torch.vtensor<[1,?,{D}],bf16>", f"!torch.vtensor<[1,?,{FF}],bf16>"
+    w_in, w_out = f"!torch.vtensor<[{D},{FF}],bf16>", f"!torch.vtensor<[{FF},{D}],bf16>"
+    ops += [
+        f'    %g = torch.operator "onnx.MatMul"(%x, %gate) : ({x}, {w_in}) -> {h}',
+        f'    %u = torch.operator "onnx.MatMul"(%x, %up) : ({x}, {w_in}) -> {h}',
+        f'    %a = torch.operator "onnx.Gelu"(%g) {{torch.onnx.approximate = "tanh"}} : ({h}) -> {h}',
+        f'    %m = torch.operator "onnx.Mul"(%a, %u) : ({h}, {h}) -> {h}',
+        f'    %y = torch.operator "onnx.MatMul"(%m, %down) : ({h}, {w_out}) -> {x}',
+    ]
+    meta = ('torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, '
+            'torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "2.14.1"')
+    return "\n".join(["module {", f"  func.func @main(%x: {x}) -> {x} attributes {{{meta}}} {{", *ops,
+                      f"    return %y : {x}", "  }", "}", "{-#", "  dialect_resources: {", "    builtin: {",
+                      ",\n".join(resources), "    }", "  }", "#-}", ""])
+
+
+@pytest.mark.ci
+def test_shared_weight_tile_skips_the_producer_refit(torq_compiler, runtime_hw_type, chip_config, tmp_path):
+    if runtime_hw_type.data not in ("sim", "host_sim"):
+        pytest.skip("compile-only check, run with the C model runtimes")
+    if chip_config.data["target"] != "SL2610":
+        pytest.skip("on SR200 the tile has 32 columns with or without the refit")
+    mlir = tmp_path / "mlp.mlir"
+    mlir.write_text(_gemma_mlp())
+    result = subprocess.run(
+        [str(torq_compiler.file_path), str(mlir), "-o", str(tmp_path / "mlp.vmfb"), "--torq-hw=SL2610",
+         "--torq-target-host-triple=native", "--torq-disable-slicing", "--torq-batch-sizes=1,128",
+         "--mlir-print-ir-after=torq-tile-and-fuse", "--mlir-elide-resource-strings-if-larger=16"],
+        check=True, capture_output=True, text=True, timeout=600,
+    )
+    # The down projection's column loops, in both exports.
+    assert re.findall(rf"to %c{D} step %c(\d+)", result.stderr) == ["64", "64"]

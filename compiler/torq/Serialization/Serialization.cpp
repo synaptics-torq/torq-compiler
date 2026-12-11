@@ -186,6 +186,9 @@ class Serializer {
     // --torq-emit-relocations):
     // parallel to _segments: (xram_address, size) of each emitted segment
     SmallVector<std::pair<uint32_t, uint32_t>> _segmentRanges;
+    // XRAM addresses of the initialized globals already emitted: AssignAddresses gives identical
+    // constants one address, and their globals (one per type) are stored once
+    DenseSet<uint32_t> _emittedGlobalAddresses;
     // a relocation whose target is resolved once all ranges are known
     struct PendingRelocation {
         uint32_t sectionIndex; // segment the patched word lives in
@@ -380,6 +383,9 @@ LogicalResult Serializer::processGlobalOp(memref::GlobalOp &globalOp) {
         if (!maybeData) {
             return globalOp.emitError("Global is initialized but has no initial value");
         }
+
+        if (!_emittedGlobalAddresses.insert(xramAddress).second)
+            return success();
 
         return addSegment(xramAddress, cast<DenseTypedElementsAttr>(*maybeData), false);
     }

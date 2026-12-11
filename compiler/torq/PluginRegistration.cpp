@@ -143,6 +143,7 @@ struct TORQSession : public PluginSession<
         }
 
         passManager.addPass(createTorqAnnotateTorqResourcesPass());
+        passManager.addPass(createReflectBatchSizesPass());
     }
 
     void populateDetectedCustomInputConversionTypes(ModuleOp &module, StringSet<> &typeMnemonics)

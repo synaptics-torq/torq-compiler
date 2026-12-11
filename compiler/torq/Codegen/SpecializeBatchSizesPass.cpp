@@ -6,7 +6,8 @@
 
 // Per-size specialization of dispatches with a dynamic batched dim (ADR0011).
 // torq-annotate-batch-sizes runs before iree-codegen-specialize-exports and
-// torq-finalize-batch-sizes after it.
+// torq-finalize-batch-sizes after it. torq-reflect-batch-sizes records the
+// sizes on the entry points for the runtime.
 
 #include "PassesDetail.h"
 
@@ -361,6 +362,30 @@ class FinalizeBatchSizesPass : public impl::FinalizeBatchSizesBase<FinalizeBatch
     }
 };
 
+class ReflectBatchSizesPass : public impl::ReflectBatchSizesBase<ReflectBatchSizesPass> {
+  public:
+    using ReflectBatchSizesBase::ReflectBatchSizesBase;
+
+    void runOnOperation() override {
+        if (clBatchSizes.empty()) {
+            return;
+        }
+        std::string sizes;
+        llvm::raw_string_ostream os(sizes);
+        llvm::interleave(clBatchSizes, os, ",");
+        for (auto funcOp : getOperation().getOps<FunctionOpInterface>()) {
+            auto reflection = funcOp->getAttrOfType<DictionaryAttr>("iree.reflection");
+            // ABI wrappers are the only functions with a declaration.
+            if (!reflection || !reflection.contains("iree.abi.declaration")) {
+                continue;
+            }
+            NamedAttrList attrs(reflection);
+            attrs.set("torq.batch_sizes", StringAttr::get(&getContext(), sizes));
+            funcOp->setAttr("iree.reflection", attrs.getDictionary(&getContext()));
+        }
+    }
+};
+
 } // namespace
 
 std::unique_ptr<OperationPass<IREE::HAL::ExecutableVariantOp>> createAnnotateBatchSizesPass() {
@@ -369,6 +394,10 @@ std::unique_ptr<OperationPass<IREE::HAL::ExecutableVariantOp>> createAnnotateBat
 
 std::unique_ptr<OperationPass<IREE::HAL::ExecutableVariantOp>> createFinalizeBatchSizesPass() {
     return std::make_unique<FinalizeBatchSizesPass>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>> createReflectBatchSizesPass() {
+    return std::make_unique<ReflectBatchSizesPass>();
 }
 
 } // namespace mlir::syna::torq

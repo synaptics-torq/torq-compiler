@@ -1634,6 +1634,19 @@ using SliceCodes = std::unordered_map<size_t, SmallVector<torq_hl::CreateInvocat
 // XRAM constants already placed, by type and value
 using PlacedConsts = DenseMap<std::pair<Type, Attribute>, int64_t>;
 
+// The key of an XRAM constant in PlacedConsts. A dense constant stored without padding is the
+// same bytes whatever its shape, so it is keyed by its flat form: exports that view one weight
+// piece with different shapes store it once.
+static std::pair<Type, Attribute> getPlacedConstKey(MemRefType type, Attribute value) {
+    auto dense = dyn_cast<DenseElementsAttr>(value);
+    if (!dense || !type.getLayout().isIdentity() ||
+        getEncodedTotalSizeBytes(type) !=
+            llvm::divideCeil(dense.getNumElements() * type.getElementTypeBitWidth(), 8))
+        return {type, value};
+    auto flatType = RankedTensorType::get({dense.getNumElements()}, dense.getElementType());
+    return {flatType, dense.reshape(flatType)};
+}
+
 // Constants in `placedConsts` (placed by earlier functions of the executable) are reused; the
 // constants of this function are added to it at the end.
 static FailureOr<int64_t> assignInitializedXramAddresses(
@@ -1700,7 +1713,7 @@ static FailureOr<int64_t> assignInitializedXramAddresses(
                 continue;
             }
 
-            auto key = std::make_pair(Type(type), cast<syna::torq_hl::ConstOp>(op).getValue());
+            auto key = getPlacedConstKey(type, cast<syna::torq_hl::ConstOp>(op).getValue());
             if (auto placed = placedConsts.find(key); placed != placedConsts.end()) {
                 setXramAddress(&op, placed->second);
                 continue;
