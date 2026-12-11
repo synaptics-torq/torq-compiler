@@ -4445,14 +4445,37 @@ static FailureOr<Value> pickGroupResultInt8(Value value, Operation *stopBefore =
     return value;
 }
 
+// True if `op` is a tensor reshape that only inserts or drops unit dims.
+static bool isUnitDimReshapeOp(Operation *op) {
+    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op))
+        return isUnitDimReshape(collapseOp);
+    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op))
+        return isUnitDimReshape(expandOp);
+    return false;
+}
+
+// True if `value` is the result of a 1D conv or pool lifted to 2D: a unit-dim expand
+// produces its image.
+static bool isLifted1DConvResult(Value value) {
+    auto linalgOp = value.getDefiningOp<linalg::LinalgOp>();
+    if (!linalgOp || !linalg::isaConvolutionOpInterface(linalgOp))
+        return false;
+    auto expandOp = linalgOp.getDpsInputs()[0].getDefiningOp<tensor::ExpandShapeOp>();
+    return expandOp && isUnitDimReshape(expandOp);
+}
+
 static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore = nullptr) {
     // Float fusion ends at a truncation or clamp generic. Shape/layout ops are
     // traversed speculatively while looking for that terminal. If the chain ends
     // first, or reaches a generic that merges in runtime data, fall back to the
     // last generic result so those ops stay outside the fuse group; when there is
-    // no generic, the anchor remains the fallback.
+    // no generic, the anchor remains the fallback. For a 1D conv or pool lifted to
+    // 2D, the unit-dim reshapes right after the fallback (the collapse back to 1D)
+    // join the group: left out, the whole 2D result would be one buffer.
     std::optional<ArrayRef<int64_t>> filterShape = anchorFilterShape(value);
+    const bool lifted1D = isLifted1DConvResult(value);
     Value fallbackResult = value;
+    bool onlyUnitDimReshapes = lifted1D; // since fallbackResult
     while (true) {
         Operation *consumer = getLinearChainConsumer(value);
         if (!consumer) {
@@ -4467,6 +4490,7 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
                 return fallbackResult;
             value = genericOp.getResult(0);
             fallbackResult = value;
+            onlyUnitDimReshapes = lifted1D;
             for (Operation &bodyOp : genericOp.getRegion().getOps()) {
                 if (isa<linalg::YieldOp>(bodyOp))
                     continue;
@@ -4478,6 +4502,9 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         }
         else if (shouldInclude(consumer)) {
             value = consumer->getResult(0);
+            onlyUnitDimReshapes = onlyUnitDimReshapes && isUnitDimReshapeOp(consumer);
+            if (onlyUnitDimReshapes)
+                fallbackResult = value;
         }
         else {
             return fallbackResult;

@@ -96,6 +96,7 @@ NO_FIT_MODELS = [
 ]
 
 
+@pytest.mark.ci
 @pytest.mark.parametrize("model_name", NO_FIT_MODELS)
 def test_no_probe_tile_fits_uses_minimum_tile(model_name, torq_compiler, tmp_path):
     """When no tile fits the memory probe, tile-and-fuse must use the minimum
