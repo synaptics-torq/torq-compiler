@@ -331,7 +331,14 @@ The results can also be shared across sessions: ``--remote-cache-write STORE`` w
 session computes to a store, a directory or ``s3://bucket/prefix``, and ``--remote-cache-read
 STORES`` reads results from stores before computing them (both read the environment variables
 ``TORQ_REMOTE_CACHE_WRITE`` and ``TORQ_REMOTE_CACHE_READ`` by default). A store keeps one archive
-per result, under its version. Only results computed successfully are stored; not the runs on an
+per result, under its version, and only creates an archive it doesn't have. When two sessions
+compute the same result at the same time (the C model jobs of the two chips make the same models
+and MLIR), the first to store it wins, and the other one goes on with the stored result instead of
+its own (unless it runs with ``--recompute-cache``). Every job then uses the same files: a result
+can differ slightly between machines (a TFLite model quantized with float calibration), and a
+compile is versioned by the content of its MLIR, so a job that kept its own MLIR would store
+compiles that the jobs on hardware, which fetch the stored MLIR, never find. Only results computed
+successfully are stored; not the runs on an
 FPGA or a physical board, which measure the hardware, nor the compiler's IR dumps, nor the inputs,
 which are cheap to make again (fixtures marked ``@local_only``). A run on emulated boards
 (``sim``) is stored when every board of the session has the same software: ``torq-lab emulator

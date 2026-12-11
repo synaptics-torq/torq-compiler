@@ -106,9 +106,16 @@ def _fetch_remote(request, fun, version, dest, is_dir):
     return _remote.fetch(fun.__name__, version, dest, is_dir)
 
 
-def _store_remote(fun, version, src, is_dir):
-    if _remote is not None and not getattr(fun, "local_only", False):
-        _remote.store(fun.__name__, version, src, is_dir)
+def _store_remote(request, fun, version, src, is_dir):
+    """
+    Writes the result of a fixture in src to the shared store. True if another session stored it
+    first and src now has the stored result (see remote_cache): never with --recompute-cache, whose
+    session keeps the results it computed.
+    """
+    if _remote is None or getattr(fun, "local_only", False):
+        return False
+    return _remote.store(fun.__name__, version, src, is_dir,
+                         use_stored=not request.config.getoption("--recompute-cache"))
 
 
 def collection_data(metafunc, name, key, compute):
@@ -146,9 +153,9 @@ def collection_data(metafunc, name, key, compute):
         tmp.write_text(json.dumps(data))
         os.replace(tmp, path)
         if _remote is not None:
-            _remote.store(fixture_name, version, path, False)
+            _remote.store(fixture_name, version, path, False, use_stored=not recompute)
         # what is read back, so that the data is the same whether it was computed or not (e.g.
-        # lists instead of tuples)
+        # lists instead of tuples), and the stored data if another session stored it first
         return json.loads(path.read_text())
 
 
@@ -768,7 +775,7 @@ def versioned_generated_file_fixture(suffix):
                         logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_file.file_path}")
                         _require_cached(fun)
                         fun(**kwargs_data)
-                        _store_remote(fun, versioned_file.version, versioned_file.file_path, False)
+                        _store_remote(request, fun, versioned_file.version, versioned_file.file_path, False)
                         _record_cache_use(request, fun, "computed")
                 else:
                     logger.debug("[cache hit] " + fun.__name__ + f" -> {versioned_file.file_path}")
@@ -848,7 +855,7 @@ def versioned_generated_directory_fixture(fun):
 
                     fun(**kwargs_data)
 
-                    _store_remote(fun, versioned_dir.version, versioned_dir.dir_path, True)
+                    _store_remote(request, fun, versioned_dir.version, versioned_dir.dir_path, True)
                     _record_cache_use(request, fun, "computed")
 
                 # mark the directory as valid
@@ -1007,7 +1014,8 @@ def versioned_cached_data_fixture(fun):
                 logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_data.file_path}")
                 _require_cached(fun)
                 versioned_data.save(fun(**kwargs_data))
-                _store_remote(fun, versioned_data.version, versioned_data.file_path, False)
+                if _store_remote(request, fun, versioned_data.version, versioned_data.file_path, False):
+                    versioned_data.load(request)
                 _record_cache_use(request, fun, "computed")
 
         logger.debug("[data version] " + fun.__name__ + " -> " + versioned_data.version)

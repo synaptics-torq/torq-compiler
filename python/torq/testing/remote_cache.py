@@ -7,6 +7,14 @@ a local directory or an S3 prefix (s3://bucket/prefix). Each entry is one archiv
 <fixture name>/<version>.tar.gz, written once and never changed: its version is the hash of what
 it depends on.
 
+Two sessions can compute the same entry at the same time, e.g. the C model jobs of two chips,
+which make the same models and MLIR. A store only creates an entry it doesn't have, so the first
+session to write it wins, and the other one then goes on with the stored entry instead of its own
+result. A result can differ between machines (a TFLite model quantized with float calibration),
+and some results are versioned by the content of another (a compile by its MLIR, see
+mlir_model_file): a session that kept its own MLIR would store a compile that the sessions
+fetching the stored MLIR never find.
+
 Entries are only written for results that were computed successfully. A directory with a
 .no_remote_cache file (e.g. the results of a run on a board) is not written. A directory fetched
 from a store gets a .from_remote_cache file, so that the times measured when it was computed, on
@@ -19,6 +27,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
 import warnings
 from pathlib import Path
 
@@ -30,6 +39,10 @@ _EXCLUDED_DIR_ENTRIES = {"phases", "ir", "valid"}
 
 NO_REMOTE_CACHE_MARKER = ".no_remote_cache"
 FROM_REMOTE_CACHE_MARKER = ".from_remote_cache"
+
+
+class EntryExists(Exception):
+    """Raised by the put of a store that has the entry already."""
 
 
 class LocalStore:
@@ -52,7 +65,13 @@ class LocalStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         shutil.copyfile(src, tmp)
-        os.replace(tmp, path)
+        try:
+            # unlike a rename, a link doesn't replace an existing entry
+            os.link(tmp, path)
+        except FileExistsError:
+            raise EntryExists(key) from None
+        finally:
+            tmp.unlink()
 
 
 class S3Store:
@@ -92,7 +111,33 @@ class S3Store:
             raise
 
     def put(self, key, src):
-        self.s3.upload_file(str(src), self.bucket, self._key(key))
+        import botocore
+        # a conditional write, which only creates the key. One request, so an entry is at most 5 GB:
+        # the multipart upload_file doesn't take IfNoneMatch.
+        for attempt in range(3):
+            try:
+                with open(src, "rb") as f:
+                    self.s3.put_object(Bucket=self.bucket, Key=self._key(key), Body=f, IfNoneMatch="*")
+                return
+            except botocore.exceptions.ClientError as e:
+                code = e.response.get("Error", {}).get("Code")
+                if code == "PreconditionFailed":
+                    raise EntryExists(key) from None
+                # another write of the key is in progress: S3 asks to try again
+                if code != "ConditionalRequestConflict" or attempt == 2:
+                    raise
+                time.sleep(1)
+
+
+def _write_archive(archive, src, is_dir):
+    """Writes the entry of src (a file, or the contents of a directory) to the archive."""
+    with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
+        if is_dir:
+            for item in sorted(src.iterdir()):
+                if item.name not in _EXCLUDED_DIR_ENTRIES and not item.name.endswith(".lock"):
+                    tar.add(item, arcname=item.name)
+        else:
+            tar.add(src, arcname="file")
 
 
 def _open_store(url):
@@ -121,58 +166,73 @@ class RemoteCache:
         if self.write_store is store:
             self.write_store = None
 
+    @staticmethod
+    def _get(store, key, dest, is_dir):
+        """Puts the entry of store in dest (a file, or the contents of a directory); False if the
+        store doesn't have it."""
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            archive = Path(tmp) / "entry.tar.gz"
+            if not store.get(key, archive):
+                return False
+            # created first: the archive of an empty directory has no members
+            extracted = Path(tmp) / "entry"
+            extracted.mkdir()
+            with tarfile.open(archive) as tar:
+                tar.extractall(extracted, filter="data")
+            if is_dir:
+                # what a compute that failed left there (e.g. debug/ of a compile that timed out)
+                # would stop the entries from being moved in
+                for item in dest.iterdir():
+                    if item.is_dir() and not item.is_symlink():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                for item in extracted.iterdir():
+                    os.replace(item, dest / item.name)
+                (dest / FROM_REMOTE_CACHE_MARKER).touch()
+            else:
+                os.replace(extracted / "file", dest)
+        return True
+
     def fetch(self, fixture_name, version, dest, is_dir):
         """Puts the entry in dest (a file, or the contents of a directory); False if no store has it."""
         key = f"{fixture_name}/{version}.tar.gz"
         for store in list(self.read_stores):
             try:
-                with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-                    archive = Path(tmp) / "entry.tar.gz"
-                    if not store.get(key, archive):
-                        continue
-                    # created first: the archive of an empty directory has no members
-                    extracted = Path(tmp) / "entry"
-                    extracted.mkdir()
-                    with tarfile.open(archive) as tar:
-                        tar.extractall(extracted, filter="data")
-                    if is_dir:
-                        # what a compute that failed left there (e.g. debug/ of a compile that
-                        # timed out) would stop the entries from being moved in
-                        for item in dest.iterdir():
-                            if item.is_dir() and not item.is_symlink():
-                                shutil.rmtree(item)
-                            else:
-                                item.unlink()
-                        for item in extracted.iterdir():
-                            os.replace(item, dest / item.name)
-                        (dest / FROM_REMOTE_CACHE_MARKER).touch()
-                    else:
-                        os.replace(extracted / "file", dest)
+                if not self._get(store, key, dest, is_dir):
+                    continue
                 logger.debug(f"[remote cache hit] {key} from {store.name}")
                 return True
             except Exception as e:
                 self._disable(store, e)
         return False
 
-    def store(self, fixture_name, version, src, is_dir):
-        """Writes the entry in src to the write store, unless it is there already."""
+    def store(self, fixture_name, version, src, is_dir, use_stored=True):
+        """
+        Writes the entry in src to the write store, unless it is there already. If another session
+        wrote it first, and use_stored is set, replaces src with the stored entry and returns True,
+        so that this session goes on with the same result as the others.
+        """
         store = self.write_store
         if store is None or (is_dir and (src / NO_REMOTE_CACHE_MARKER).exists()):
-            return
+            return False
         key = f"{fixture_name}/{version}.tar.gz"
         try:
-            if store.exists(key):
-                return
-            with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
-                archive = Path(tmp) / "entry.tar.gz"
-                with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
-                    if is_dir:
-                        for item in sorted(src.iterdir()):
-                            if item.name not in _EXCLUDED_DIR_ENTRIES and not item.name.endswith(".lock"):
-                                tar.add(item, arcname=item.name)
-                    else:
-                        tar.add(src, arcname="file")
-                store.put(key, archive)
-            logger.debug(f"[remote cache store] {key} to {store.name}")
+            if not store.exists(key):
+                try:
+                    with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
+                        archive = Path(tmp) / "entry.tar.gz"
+                        _write_archive(archive, src, is_dir)
+                        store.put(key, archive)
+                    logger.debug(f"[remote cache store] {key} to {store.name}")
+                    return False
+                except EntryExists:
+                    pass  # written by another session since the check
+            # the stored entry, unless it expired since the check: this session then keeps its own
+            if use_stored and self._get(store, key, src, is_dir):
+                logger.debug(f"[remote cache] {key}: computed by another session first, its entry is used")
+                return True
+            return False
         except Exception as e:
             self._disable(store, e)
+            return False
