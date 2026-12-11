@@ -110,7 +110,7 @@ jobs:
           aws_fpga_chip: ${{ matrix.chip }}
 
           pytest_args: >-
-            -m "fpga_ci and not not_fpga_ci${{ env.RUN_RELEASE_ONLY != 'true' && ' and not release_only' || '' }}" -n auto --dist worksteal --slow-tests-first
+            -m "fpga_ci and not not_fpga_ci${{ env.RUN_RELEASE_ONLY != 'true' && ' and not release_only' || '' }}" -n auto --dist worksteal
             --torq-runtime-hw-type aws_fpga
             --torq-runtime-timeout=20
             --torq-runtime-runs=3

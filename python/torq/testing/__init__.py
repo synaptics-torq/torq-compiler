@@ -18,7 +18,6 @@ pytest_plugins = [
     "torq.testing.collection_timings",
     "torq.testing.issues",
     "torq.testing.xfail",
-    "torq.testing.scheduling",
     "torq.testing.engines",
     "torq.testing.dtype_utils",
     "torq.testing.quantization",

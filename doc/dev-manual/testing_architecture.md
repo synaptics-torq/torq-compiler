@@ -466,13 +466,8 @@ The SR job reaches already-booted boards through a Linux PC with torq-lab; see
 ### Fitting in the time
 
 A job must end within its time limit, and a pull request waits for the C model jobs, so their
-duration matters. The framework has four tools for it:
+duration matters. The framework has three tools for it:
 
-- **Start the slow tests first.** A job with many workers ends when its last test ends. The
-  xdist ``worksteal`` scheduler moves waiting tests from busy workers to idle ones, but it can't
-  split a test: a test of 5 minutes that starts 2 minutes before the end makes the job 3 minutes
-  longer. With ``--slow-tests-first``, the tests listed in ``tests/slow-tests.txt`` start first,
-  spread over the workers.
 - **Run the slowest tests less often.** A test with the ``release_only`` marker runs in the C
   model job in the merge queue and on ``main``, but on a pull request only with the
   ``run-release-only`` label. The FPGA and Astra Machina jobs follow the same rule, as they run
@@ -480,7 +475,7 @@ duration matters. The framework has four tools for it:
 - **Only compile the slowest runs on the C model.** On the emulated boards, the run of a large
   model takes minutes, and under load it can go past its runtime timeout, after which the board
   stops answering. On a pull request, the C model jobs only compile the cases of
-  ``tests/sim-compile-only.txt`` (``torq.testing.sim_compile_only``), unless it has the
+  ``tests/sim-compile-only.txt`` (runs over 100 s, and slow cases that smaller ones cover) (``torq.testing.sim_compile_only``), unless it has the
   ``run-slow-model-sim`` label; the merge queue and ``main`` run them. Their tests still pass, so
   the dashboard keeps their compile-time estimates under the same test names. The FPGA and Astra
   Machina jobs run them, compared with the framework reference only.
@@ -510,7 +505,6 @@ The plugin is in ``python/torq/testing/``; the modules are loaded by
 | ``xfail.py`` | The ``-xfails.txt`` files, ``--try-xfails``, ``--check-xfails``, ``--issue`` | ``pytest_collection_modifyitems`` |
 | ``issues.py`` | Updates the xfail files and issues from a report (``python3 -m torq.testing.issues update``) | ``main`` |
 | ``reporting.py`` | Status reports, upload to the dashboard | |
-| ``scheduling.py`` | ``--slow-tests-first`` | the module docstring |
 | ``step_timings.py`` | ``--torq-step-timings`` | the module docstring |
 | ``aws_fpga.py``, ``remote_testing.py`` | Runs on the FPGA and on the boards | |
 

@@ -358,14 +358,14 @@ A marker on the test function, or on a case, selects the CI jobs that run it:
 
 A test without these markers runs only when someone selects it.
 
-**A slow test.** If a test takes minutes in CI, add it to ``tests/slow-tests.txt``, so that CI
-starts it first. If it is too slow for every pull request, also give it the ``release_only``
+**A slow test.** If a test is too slow for every pull request, give it the ``release_only``
 marker: the C model job then runs it in the merge queue and on ``main``, and on a pull request
 only with the ``run-release-only`` label.
 
 **A run too slow for the C model job.** If the run of a case on the C model takes over 100 s in
-CI (the ``fixture torq_results_dir`` step in the slowest tests of the C model job's log), add the
-case to ``tests/sim-compile-only.txt``, with the runtime as ``*`` and the chip only if the run is
+CI (the ``fixture torq_results_dir`` step in the slowest tests of the C model job's log), or the
+whole test is slow while smaller cases check the same computation, add the case to
+``tests/sim-compile-only.txt``, with the runtime as ``*`` and the chip only if the run is
 slow on that chip only. Its test function must call ``compile_only_on_sim(request)`` first, and get
 its reference and its results with ``request.getfixturevalue`` (see
 ``tests/models/test_onnx_rtdetr.py``). On a pull request, the C model job then only compiles the

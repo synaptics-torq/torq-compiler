@@ -13,6 +13,7 @@ from torq.testing.onnx import (
 )
 from torq.testing.cases import drop_duplicate_cases
 from torq.testing.hf import get_hf_file_etag, get_hf_model_file
+from torq.testing.sim_compile_only import compile_only_on_sim
 from torq.testing.iree import get_dtype
 from torq.lab.model_tools.extraction.onnx.decoder_components import extract_representative_components
 
@@ -283,5 +284,10 @@ def reference_results(request, onnx_layer_model):
 
 @pytest.mark.ci
 @pytest.mark.fpga_ci
-def test_onnx_model_torq(request, reference_results, torq_results, case_config, onnx_layer_model):
+def test_onnx_model_torq(request, case_config, onnx_layer_model):
+    # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
+    if compile_only_on_sim(request):
+        return
+    reference_results = request.getfixturevalue("reference_results")
+    torq_results = request.getfixturevalue("torq_results")
     compare_test_results(request, torq_results, reference_results, case_config)

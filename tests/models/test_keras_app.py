@@ -1,6 +1,7 @@
 import pytest
 
 from torq.testing.comparison import compare_test_results
+from torq.testing.sim_compile_only import compile_only_on_sim
 from torq.testing.tensorflow import generate_layers_from_model
 from torq.testing.iree import llvmcpu_reference_results
 from torq.testing.cases import Case, drop_duplicate_cases, get_test_cases_from_tf_model, keras_layer_key
@@ -59,13 +60,6 @@ MODELS = [
     ("convnext_tiny", (224, 224, 3), True),      # 2
 ]
 
-# Full models too slow to run on the C model in CI: VGG16 and Xception didn't end in the 40 minutes
-# of the job, ConvNeXt-Tiny and InceptionResNetV2 took 5 to 9 minutes. The C model job only compiles
-# them (test_keras_app_compile). The Astra Machina board runs them and compares its outputs with
-# TFLite only, as there are no C model outputs to compare with (no_cmodel_run).
-NOT_RUN_ON_CMODEL = ("vgg16", "xception", "convnext_tiny", "inceptionresnetv2")
-
-
 def _compute_test_cases():
     # the names of the layers, part of the test names, are numbered per process (conv2d_6): count
     # from 0 whatever was built before
@@ -94,15 +88,10 @@ def pytest_generate_tests(metafunc):
     test = metafunc.function.__name__
     params = []
     for case in _test_cases:
-        full_model = case.name.startswith("full_model_")
-        not_on_cmodel = full_model and case.name[len("full_model_"):] in NOT_RUN_ON_CMODEL
-        if test == "test_keras_app_compile":
-            if not_on_cmodel:
-                params.append(pytest.param(case, marks=(pytest.mark.ci,)))
-        elif test == "test_keras_app_tflite_torq":
-            marks = (pytest.mark.no_cmodel_run,) if not_on_cmodel else (pytest.mark.ci,)
+        if test == "test_keras_app_tflite_torq":
+            marks = (pytest.mark.ci,)
             # Only the full models run on the Astra Machina board
-            if full_model:
+            if case.name.startswith("full_model_"):
                 marks += (pytest.mark.astra_machina_sl_ci,)
             params.append(pytest.param(case, marks=marks))
         else:
@@ -185,12 +174,13 @@ def case_config(request, runtime_hw_type, chip_config):
             **extra_args
         }
 
-def test_keras_app_compile(torq_compiled_model):
-    pass
-
-
 # ci and astra_machina_sl_ci per case: see pytest_generate_tests
-def test_keras_app_tflite_torq(request, tflite_reference_results, torq_results, case_config):
+def test_keras_app_tflite_torq(request, case_config):
+    # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
+    if compile_only_on_sim(request):
+        return
+    tflite_reference_results = request.getfixturevalue("tflite_reference_results")
+    torq_results = request.getfixturevalue("torq_results")
     compare_test_results(request, torq_results, tflite_reference_results, case_config)
 
 

@@ -113,7 +113,7 @@ jobs:
           emulator_count: ${{ env.QEMU_COUNT }}
           pytest_args: >-
             -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
-            -n ${{ vars.CMODEL_PYTEST_COUNT || 8 }} --dist worksteal --slow-tests-first --durations=30
+            -n ${{ vars.CMODEL_PYTEST_COUNT || 8 }} --dist worksteal --durations=30
             --show-capture=no --tb=short --check-xfails
             --torq-runtime-hw-type sim
             --torq-chips ${{ matrix.chip }}            

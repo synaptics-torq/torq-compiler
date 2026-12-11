@@ -79,7 +79,6 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--issue ISSUE`` | Run only the tests of the known failures of an issue |
 | ``--check-xfails`` | Fail when a line of an ``-xfails.txt`` file matches no test |
 | ``--save-test-status-report-to FILE`` | Write the outcome of each test, for ``torq.testing.issues`` |
-| ``--slow-tests-first`` | Start the tests of ``slow-tests.txt`` first, spread over the xdist workers |
 | ``--run-slow-model-sim`` | Run on ``sim`` the cases of ``sim-compile-only.txt``, which are otherwise only compiled there |
 | ``--debug-ir [DIR]`` | Save the IR after each compiler pass |
 | ``--no-output-capture`` | Print the whole compiler and runtime output |
@@ -98,8 +97,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 |---|---|
 | ``tests/<folder>/test_x-xfails.txt`` | The known failures of ``tests/<folder>/test_x.py``, next to it: ``<test function>[<test parameters>] <issue>`` per line, ``#`` for comments |
 | ``extras/xfail/test_x-xfails.txt`` | The same, for internal chips and models |
-| ``tests/slow-tests.txt``, ``extras/tests/slow-tests.txt`` | The slow tests, slowest first: ``<test file name>::<test name>`` per line (the file name without its folder), ``*`` as the only wildcard. A test matches the first line it fits |
-| ``tests/sim-compile-only.txt``, ``extras/tests/sim-compile-only.txt`` | The cases only compiled on ``sim`` without ``--run-slow-model-sim`` (their run there takes over 100 s), with the ``no_cmodel_run`` marker on every runtime: the same format as ``slow-tests.txt``, with the runtime written as ``*``. Their test functions call ``compile_only_on_sim`` (``torq.testing.sim_compile_only``) |
+| ``tests/sim-compile-only.txt``, ``extras/tests/sim-compile-only.txt`` | The cases only compiled on ``sim`` without ``--run-slow-model-sim`` (their run there takes over 100 s, or smaller cases cover a slow one), with the ``no_cmodel_run`` marker on every runtime: ``<test file name>::<test name>`` per line (the file name without its folder), ``*`` as the only wildcard, with the runtime written as ``*``. Their test functions call ``compile_only_on_sim`` (``torq.testing.sim_compile_only``) |
 | ``tests/ops/keras_ops-not-fpga-ci.txt`` | Keras op case names that get the ``not_fpga_ci`` marker |
 | ``tests/ops/keras_known_failures.py`` | ``SKIP_TESTS``: Keras op cases that are skipped (they crash the test process) |
 | ``tests/testdata/chips/<chip>.json`` | A chip description; ``extras/chips`` for internal chips |
@@ -193,8 +191,8 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 
 | Job (workflow) | Selection | Runtime, chips | Workers |
 |---|---|---|---|
-| C model (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only`` | ``sim``; one job per chip of the ``TEST_CHIPS`` variable | 18, ``--dist worksteal --slow-tests-first`` |
-| AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal --slow-tests-first`` |
+| C model (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only`` | ``sim``; one job per chip of the ``TEST_CHIPS`` variable | 18, ``--dist worksteal`` |
+| AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal`` |
 | Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
 | host_sim smoke (``test-cmodel.yml``) | ``-m "ci and host_sim_smoke"``, in ``tests/compiler``, ``tests/runtime`` and ``tests/test_torq_wrapper.py`` | ``host_sim``; ``sl2610-v1`` | 8 |
 | Astra Machina SR (``test-astra-machina-sr.yml``) | ``-m astra_machina_sr_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina_sr``; one job per chip of the ``SR_BOARD_TEST_CHIPS`` variable | 4 |

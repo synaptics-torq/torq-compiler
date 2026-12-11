@@ -48,15 +48,15 @@ def make_matmul_wi8_dequant_loop_reorder_bf16():
     return g.export(g.op("MatMul", x, weights, dtype=BF16, shape=[300, 3200]))
 
 
-def make_matmul_dql_q8_0():
+def make_matmul_dql_q8_0(n=256):
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=22)
     x = g.input("x", BF16, [1, 1, 640])
-    quantized = g.const(rng.integers(-128, 128, [640, 256], dtype=np.int8), I8)
-    scale = g.const(rng.uniform(0.00019168853759765625, 0.0023651123046875, [20, 256]), BF16)
-    zero_point = g.const(rng.integers(-88, 77, [20, 256], dtype=np.int8), I8)
+    quantized = g.const(rng.integers(-128, 128, [640, n], dtype=np.int8), I8)
+    scale = g.const(rng.uniform(0.00019168853759765625, 0.0023651123046875, [20, n]), BF16)
+    zero_point = g.const(rng.integers(-88, 77, [20, n], dtype=np.int8), I8)
     weights = g.dequantize(quantized, scale, zero_point, axis=0, block_size=32)
-    return g.export(g.op("MatMul", x, weights, dtype=BF16, shape=[1, 1, 256]))
+    return g.export(g.op("MatMul", x, weights, dtype=BF16, shape=[1, 1, n]))
 
 
 def make_tied_operands_kv_cache():
@@ -166,6 +166,9 @@ CASES = {
     ),
     "matmul-wi8-dequant-loop-reorder-bf16": make_matmul_wi8_dequant_loop_reorder_bf16,
     "matmul_dql_q8_0": make_matmul_dql_q8_0,
+    # The decoder head of the Gemma3 int4/int8 model in small: its constant int8 weights (2.6 MB)
+    # are larger than LRAM on every chip, and N (prime) leaves a partial last tile
+    "matmul_dql_q8_0_wide_n": partial(make_matmul_dql_q8_0, 4099),
     "matmul_dql_q8_0_odd_tile": partial(
         _make_block_dequant_matmul, [640, 205], 32, zero_point_range=(-84, 77), opset=22
     ),
@@ -227,6 +230,7 @@ CONFIG = {
     # Torq's own error, so the fp32 reference does not help (more elements over the default
     # tolerance than with the llvm-cpu reference).
     "matmul_dql_q8_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    "matmul_dql_q8_0_wide_n": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_q4_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_128x256_i4_zp": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_q8_0_odd_tile": {"reference": "onnx_fp32_reference_results"},

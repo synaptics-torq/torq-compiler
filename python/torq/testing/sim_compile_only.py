@@ -12,9 +12,10 @@ Under load, such a run can go past its runtime timeout, and the emulated board t
 answering, so that the next test sent to it fails too.
 
 tests/sim-compile-only.txt (and extras/tests/sim-compile-only.txt) list the cases whose run on
-``sim`` takes over 100 s in CI, one pattern per line: test file name::test id, where * is the only
-wildcard. A test id contains the chip, so a case can be listed for one chip only. The runtime is
-written as *, so that the line also matches the case on hardware.
+``sim`` takes over 100 s in CI, or whose whole test is slow while smaller cases check the same
+computation, one pattern per line: test file name::test id, where * is the only wildcard. A test id
+contains the chip, so a case can be listed for one chip only. The runtime is written as *, so that
+the line also matches the case on hardware.
 
 On ``sim``, a listed case is only compiled, unless ``--run-slow-model-sim`` is given (the C
 model job gives it on pushes, and on pull requests with the ``run-slow-model-sim`` label). Its
@@ -25,15 +26,32 @@ on the dashboard. On hardware, a listed case has the ``no_cmodel_run`` marker: t
 usually stores no outputs for it, so its outputs are compared with the framework reference only.
 """
 
+import re
 from pathlib import Path
 
 import pytest
 
-from .scheduling import load_test_patterns, pattern_rank
-
 _LIST_NAME = "sim-compile-only.txt"
 
 _listed_key = pytest.StashKey[set]()
+
+
+def _load_patterns(rootdir: Path) -> list[re.Pattern]:
+    """The patterns of tests/sim-compile-only.txt and extras/tests/sim-compile-only.txt."""
+    patterns = []
+    for path in (rootdir / "tests" / _LIST_NAME, rootdir / "extras" / "tests" / _LIST_NAME):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        patterns += [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    return [re.compile(".*".join(map(re.escape, p.split("*")))) for p in patterns]
+
+
+def _is_listed(item, patterns) -> bool:
+    module, test_name = item.nodeid.split("::", 1)
+    name = f"{Path(module).name}::{test_name}"
+    return any(p.fullmatch(name) for p in patterns)
 
 
 def pytest_addoption(parser):
@@ -46,8 +64,8 @@ def pytest_addoption(parser):
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
-    patterns = load_test_patterns(Path(config.rootpath), _LIST_NAME)
-    listed = {item.nodeid for item in items if pattern_rank(item, patterns) is not None}
+    patterns = _load_patterns(Path(config.rootpath))
+    listed = {item.nodeid for item in items if _is_listed(item, patterns)}
     for item in items:
         if item.nodeid in listed:
             item.add_marker(pytest.mark.no_cmodel_run)
