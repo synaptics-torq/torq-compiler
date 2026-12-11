@@ -21,6 +21,7 @@
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "iree/compiler/Dialect/Util/IR/UtilOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -58,6 +59,18 @@ static Value stripAssumeAlignment(Value m) {
         m = a.getMemref();
     }
     return m;
+}
+
+// True if `memref` is a view of a binding declared read-only
+static bool isReadOnlyBinding(Value memref) {
+    auto subspanOp = getViewBase(memref).getDefiningOp<IREE::HAL::InterfaceBindingSubspanOp>();
+    if (!subspanOp) {
+        return false;
+    }
+    return bitEnumContainsAny(
+        subspanOp.getDescriptorFlags().value_or(IREE::HAL::DescriptorFlags::None),
+        IREE::HAL::DescriptorFlags::ReadOnly
+    );
 }
 
 static FailureOr<int32_t> traceBindingLoadIndex(Value v) {
@@ -107,6 +120,68 @@ static std::optional<uint64_t> tracePushConstantMax(Value v) {
         v = a.getOperand(r.getResultNumber());
     }
     return maxOffset;
+}
+
+// How the ops may access `region` and its views
+static syna::torq_hl::ArgAccessBitfield
+getRegionAccess(Value region, const BufferViewFlowAnalysis &aliases) {
+    using syna::torq_hl::ArgAccessBitfield;
+    auto access = ArgAccessBitfield::None;
+    auto views = aliases.resolve(region);
+    for (Value view : views) {
+        // A write through a view may overwrite only part of `region`, and the rest keeps its old
+        // contents, so it counts as a read as well
+        auto viewAccess = view == region ? ArgAccessBitfield::None : ArgAccessBitfield::Read;
+        for (Operation *user : view.getUsers()) {
+            // The analysis does not follow a memref result of an op that is not a view
+            bool hasUntrackedResult = llvm::any_of(user->getResults(), [&](Value result) {
+                return isa<BaseMemRefType>(result.getType()) && !views.contains(result);
+            });
+            if (hasUntrackedResult) {
+                return ArgAccessBitfield::Read | ArgAccessBitfield::Write;
+            }
+            for (const auto &userAccess : getBufferAccesses(user, std::nullopt)) {
+                if (userAccess.buffer == view) {
+                    access = access | userAccess.access | viewAccess;
+                }
+            }
+        }
+    }
+    return access;
+}
+
+using RegionAccessMap = DenseMap<Operation *, syna::torq_hl::ArgAccessBitfield>;
+
+// The access of every region the patterns may stage: each subspan, and each subview with a runtime
+// offset
+static RegionAccessMap getRegionAccesses(FunctionOpInterface funcOp) {
+    using syna::torq_hl::ArgAccessBitfield;
+    BufferViewFlowAnalysis aliases(funcOp);
+    RegionAccessMap regionAccess;
+    funcOp.walk([&](Operation *op) {
+        auto subviewOp = dyn_cast<memref::SubViewOp>(op);
+        if (isa<IREE::HAL::InterfaceBindingSubspanOp>(op) ||
+            (subviewOp && !subviewOp.getOffsets().empty())) {
+            Value region = op->getResult(0);
+            auto access = getRegionAccess(region, aliases);
+            // Nothing writes a read-only binding; an op without declared effects only counts as
+            // writing
+            if (isReadOnlyBinding(region)) {
+                access = access & ~ArgAccessBitfield::Write;
+            }
+            regionAccess[op] = access;
+        }
+    });
+    return regionAccess;
+}
+
+[[maybe_unused]] static bool hasCopyBack(Value buffer) {
+    return llvm::any_of(buffer.getUsers(), [&](Operation *user) {
+        auto copy = dyn_cast<syna::torq_hl::DynamicHostCopyOp>(user);
+        return copy &&
+               copy.getDirection() == syna::torq_hl::DynamicHostCopyDirection::PostDispatchWrite &&
+               copy.getInput() == buffer;
+    });
 }
 
 static void updateSubViewUserTypes(PatternRewriter &rewriter, Operation *op) {
@@ -174,7 +249,8 @@ class HalInterfaceBindingSubspanPattern
     : public OpRewritePattern<IREE::HAL::InterfaceBindingSubspanOp> {
 
   public:
-    using OpRewritePattern::OpRewritePattern;
+    HalInterfaceBindingSubspanPattern(MLIRContext *ctx, const RegionAccessMap &regionAccess)
+        : OpRewritePattern(ctx), regionAccess(regionAccess) {}
 
     LogicalResult matchAndRewrite(
         IREE::HAL::InterfaceBindingSubspanOp subspanOp, PatternRewriter &rewriter
@@ -218,14 +294,8 @@ class HalInterfaceBindingSubspanPattern
 
         LLVM_DEBUG({ subspanOp.dump(); });
 
-        bool isReadOnly = false;
+        bool isReadOnly = isReadOnlyBinding(subspanOp.getResult());
         bool isWriteOnly = false; // IREE has no WriteOnly DescriptorFlag yet.
-        if (bitEnumContainsAny(
-                subspanOp.getDescriptorFlags().value_or(IREE::HAL::DescriptorFlags::None),
-                IREE::HAL::DescriptorFlags::ReadOnly
-            )) {
-            isReadOnly = true;
-        }
 
         auto byteOffsetValue = subspanOp.getByteOffset();
         auto byteOffsetConstantOp = byteOffsetValue.getDefiningOp<arith::ConstantOp>();
@@ -266,7 +336,7 @@ class HalInterfaceBindingSubspanPattern
             }
 
             // Route the dynamic region through a static buffer with
-            // pre/post host copies (skip pre for write-only, post for read-only).
+            // pre/post host copies (pre if the region is read, post if it is written).
             auto baseMap = syna::torq_hl::MapBindingOp::create(
                 rewriter, loc, outputType, rewriter.getIndexAttr(0), subspanOp.getBindingAttr(),
                 rewriter.getBoolAttr(isReadOnly), rewriter.getBoolAttr(isWriteOnly),
@@ -294,13 +364,14 @@ class HalInterfaceBindingSubspanPattern
                 );
             };
 
-            if (!isWriteOnly) {
+            auto access = regionAccess.at(subspanOp);
+            if (bitEnumContainsAny(access, syna::torq_hl::ArgAccessBitfield::Read)) {
                 emitCopy(
                     destAlloc.getResult(), baseMap.getResult(),
                     syna::torq_hl::DynamicHostCopyDirection::PreDispatchRead
                 );
             }
-            if (!isReadOnly) {
+            if (bitEnumContainsAny(access, syna::torq_hl::ArgAccessBitfield::Write)) {
                 auto funcOp = subspanOp->getParentOfType<FunctionOpInterface>();
                 OpBuilder::InsertionGuard guard(rewriter);
                 rewriter.setInsertionPoint(funcOp.getFunctionBody().back().getTerminator());
@@ -361,6 +432,9 @@ class HalInterfaceBindingSubspanPattern
 
         return success();
     }
+
+  private:
+    const RegionAccessMap &regionAccess;
 };
 
 struct ElideNoOp final : public OpRewritePattern<memref::AssumeAlignmentOp> {
@@ -373,13 +447,16 @@ struct ElideNoOp final : public OpRewritePattern<memref::AssumeAlignmentOp> {
     }
 };
 
-// Rewrites a memref.subview whose first-dim offset comes from a
-// dispatch.workload.ordinal (and whose other dims are static contiguous)
-// into a static alloc + a dynamic_host_copy that snapshots the runtime
-// region. Matches the IR shape default dispatch creation emits.
+// Replaces a memref.subview whose first offset is a runtime value with a staging buffer. The
+// offset is a dispatch.workload.ordinal or an i32 loaded from a binding. A
+// torq_hl.dynamic_host_copy fills the buffer from the region before the dispatch if the region
+// is read, and another copies it back after the dispatch if the region is written. The region
+// must be one contiguous block: its other offsets are 0 and its strides are the natural ones of
+// its shape.
 class WorkloadOrdinalSubviewPattern : public OpRewritePattern<memref::SubViewOp> {
   public:
-    using OpRewritePattern::OpRewritePattern;
+    WorkloadOrdinalSubviewPattern(MLIRContext *ctx, const RegionAccessMap &regionAccess)
+        : OpRewritePattern(ctx), regionAccess(regionAccess) {}
 
     LogicalResult
     matchAndRewrite(memref::SubViewOp subviewOp, PatternRewriter &rewriter) const override {
@@ -438,22 +515,52 @@ class WorkloadOrdinalSubviewPattern : public OpRewritePattern<memref::SubViewOp>
         auto loc = subviewOp.getLoc();
         auto alloc = memref::AllocOp::create(rewriter, loc, staticDstType, ValueRange{});
 
-        syna::torq_hl::DynamicHostCopyOp::create(
-            rewriter, loc, alloc.getResult(), subviewOp.getSource(),
-            rewriter.getDenseI64ArrayAttr(fromStrides), rewriter.getDenseI64ArrayAttr(toStrides),
-            rewriter.getDenseI64ArrayAttr(shape), rewriter.getI64IntegerAttr(contiguousBytes),
-            constantIdxAttr, bindingIdxAttr,
-            /*index_unit_bytes=*/rewriter.getI64IntegerAttr(offsetUnitBytes),
-            syna::torq_hl::DynamicHostCopyDirectionAttr::get(
-                rewriter.getContext(), syna::torq_hl::DynamicHostCopyDirection::PreDispatchRead
-            )
-        );
+        auto emitCopy = [&](Value out, Value in, ArrayRef<int64_t> inStrides,
+                            ArrayRef<int64_t> outStrides,
+                            syna::torq_hl::DynamicHostCopyDirection dir) {
+            syna::torq_hl::DynamicHostCopyOp::create(
+                rewriter, loc, out, in, rewriter.getDenseI64ArrayAttr(inStrides),
+                rewriter.getDenseI64ArrayAttr(outStrides), rewriter.getDenseI64ArrayAttr(shape),
+                rewriter.getI64IntegerAttr(contiguousBytes), constantIdxAttr, bindingIdxAttr,
+                /*index_unit_bytes=*/rewriter.getI64IntegerAttr(offsetUnitBytes),
+                syna::torq_hl::DynamicHostCopyDirectionAttr::get(rewriter.getContext(), dir)
+            );
+        };
+
+        auto access = regionAccess.at(subviewOp);
+        if (bitEnumContainsAny(access, syna::torq_hl::ArgAccessBitfield::Read)) {
+            emitCopy(
+                alloc.getResult(), subviewOp.getSource(), fromStrides, toStrides,
+                syna::torq_hl::DynamicHostCopyDirection::PreDispatchRead
+            );
+        }
+
+        // A copy back of a region nothing writes would overwrite other writes to the binding with
+        // the region's contents from before the dispatch
+        if (bitEnumContainsAny(access, syna::torq_hl::ArgAccessBitfield::Write)) {
+            auto funcOp = subviewOp->getParentOfType<FunctionOpInterface>();
+            OpBuilder::InsertionGuard guard(rewriter);
+            // The driver visits ops bottom-up, so a region inside a staging buffer gets its copy
+            // back before that buffer does
+            assert(
+                !hasCopyBack(getViewBase(subviewOp.getSource())) &&
+                "copy back of a region created after the one of the buffer it lies in"
+            );
+            rewriter.setInsertionPoint(funcOp.getFunctionBody().back().getTerminator());
+            emitCopy(
+                subviewOp.getSource(), alloc.getResult(), toStrides, fromStrides,
+                syna::torq_hl::DynamicHostCopyDirection::PostDispatchWrite
+            );
+        }
 
         // Cast back to the original strided-layout type so downstream users keep typing.
         auto casted = memref::CastOp::create(rewriter, loc, resultType, alloc.getResult());
         rewriter.replaceOp(subviewOp, casted.getResult());
         return success();
     }
+
+  private:
+    const RegionAccessMap &regionAccess;
 };
 
 class MapBindingsPass : public impl::MapBindingsBase<MapBindingsPass> {
@@ -469,10 +576,13 @@ void MapBindingsPass::runOnOperation() {
 
     MLIRContext *ctx = funcOp.getContext();
 
+    // Computed before the patterns, which replace the views the accesses are found through
+    auto regionAccess = getRegionAccesses(funcOp);
+
     RewritePatternSet patterns(ctx);
 
-    patterns.add<HalInterfaceBindingSubspanPattern>(ctx);
-    patterns.add<WorkloadOrdinalSubviewPattern>(ctx);
+    patterns.add<HalInterfaceBindingSubspanPattern>(ctx, regionAccess);
+    patterns.add<WorkloadOrdinalSubviewPattern>(ctx, regionAccess);
     patterns.add<ElideNoOp>(ctx);
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {

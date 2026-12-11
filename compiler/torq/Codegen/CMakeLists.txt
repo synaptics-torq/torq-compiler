@@ -119,6 +119,7 @@ iree_cc_library(
     iree::compiler::Dialect::Util::Transforms
     iree::compiler::Utils
     iree::compiler::plugins::target::LLVMCPU::LLVMIRPasses
+    MLIRBufferizationTransforms
     MLIRFuncDialect
     MLIRFunctionInterfaces
     MLIRLinalgDialect

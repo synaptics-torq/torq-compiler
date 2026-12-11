@@ -46,6 +46,9 @@ def case_config(request, runtime_hw_type, chip_config):
     # The last argument is the offset of a region; [0, 32) keeps it inside the tensor in each case.
     if "dyn-offset" in request.param.name:
         extra_args["tweaked_input_data_range_by_input"] = {-1: (0, 32)}
+    # The region of this case ends at the end of the tensor at offset 512, the last valid one.
+    if "insert-slice-dyn-offset" in request.param.name:
+        extra_args["tweaked_input_data_range_by_input"] = {-1: (512, 513)}
 
     # Skip DMA throughput test cases - they require --torq-fake-reduce and are
     # meant to be run only via test_dma_throughput.py.
