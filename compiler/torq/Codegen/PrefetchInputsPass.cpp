@@ -861,32 +861,17 @@ bool beatsOutcome(const AllocOutcome &schedule, const AllocOutcome &baseline) {
 }
 
 /// The cost of the input order after allocation, as it is or with the PrefetchConstantLoads
-/// moves, whichever is faster. Pricing the moved order is deferred until a candidate beats
-/// the unmoved input order or no schedule wins.
+/// moves, whichever is faster: the cost a schedule has to beat.
 struct InputOrderBaseline {
-    FunctionOpInterface funcOp;
-    ArrayRef<Operation *> inputOrder;
-    int64_t poolSize;
-    AllocOutcome kept;
     AllocOutcome best;
-    SmallVector<Operation *> movedOrder;
-    bool movedPriced = false;
+    SmallVector<Operation *> movedOrder; // empty when the input order is kept as it is
 
+    /// Prices the input order of `funcOp` after allocation, as it is and with the moves.
     InputOrderBaseline(
         FunctionOpInterface funcOp, ArrayRef<Operation *> inputOrder, int64_t poolSize
     )
-        : funcOp(funcOp), inputOrder(inputOrder), poolSize(poolSize),
-          kept(measureRealAllocation(funcOp, poolSize)), best(kept) {
-        LLVM_DEBUG(llvm::dbgs() << "[prefetch] input order: " << cyclesText(kept) << " cyc\n");
-    }
-
-    /// Prices the PrefetchConstantLoads order once and updates `best` and `movedOrder`
-    /// when the moves make the input order faster. `funcOp` must hold `inputOrder`.
-    void priceMovedOrder() {
-        if (movedPriced) {
-            return;
-        }
-        movedPriced = true;
+        : best(measureRealAllocation(funcOp, poolSize)) {
+        LLVM_DEBUG(llvm::dbgs() << "[prefetch] input order: " << cyclesText(best) << " cyc\n");
         AllocOutcome moved;
         SmallVector<Operation *> order = constantLoadsOrder(funcOp, &moved, poolSize);
         if (order.empty() || llvm::equal(order, inputOrder)) {
@@ -897,19 +882,10 @@ struct InputOrderBaseline {
             llvm::dbgs() << "[prefetch] input order with constant-load moves: " << cyclesText(moved)
                          << " cyc\n"
         );
-        if (beatsOutcome(moved, kept)) {
+        if (beatsOutcome(moved, best)) {
             best = moved;
             movedOrder = std::move(order);
         }
-    }
-
-    /// True if `schedule` beats the input order both as it is and with constant-load moves.
-    bool beatenBy(const AllocOutcome &schedule) {
-        if (!beatsOutcome(schedule, kept)) {
-            return false;
-        }
-        priceMovedOrder();
-        return beatsOutcome(schedule, best);
     }
 };
 
@@ -958,7 +934,7 @@ std::optional<ScheduleCandidate> buildScheduleCandidate(
 /// the input order in the block.
 std::optional<ScheduleCandidate> chooseSchedule(
     const StreamGraph &graph, size_t numOps, int64_t usable, int64_t inputBar,
-    InputOrderBaseline &input, function_ref<AllocOutcome(const ScheduleCandidate &)> price
+    const InputOrderBaseline &input, function_ref<AllocOutcome(const ScheduleCandidate &)> price
 ) {
     const int64_t capPercents[] = {
         clListCapPercent, clListCapPercent * 85 / 100, clListCapPercent * 70 / 100
@@ -991,11 +967,11 @@ std::optional<ScheduleCandidate> chooseSchedule(
                          << cyclesText(input.best) << " cyc\n"
         );
         if (outcome.noSwaps) {
-            if (input.beatenBy(outcome)) {
+            if (beatsOutcome(outcome, input.best)) {
                 return candidate;
             }
         }
-        else if (input.beatenBy(outcome) &&
+        else if (beatsOutcome(outcome, input.best) &&
                  (!bestSwapped || outcome.simulatedMakespan < bestSwappedMakespan)) {
             bestSwapped = *candidate;
             bestSwappedMakespan = outcome.simulatedMakespan;
@@ -1084,17 +1060,14 @@ void PrefetchInputsPass::runOnOperation() {
     StreamGraph graph(originalOrder, startCompute);
     const int64_t inputPredicted = simulateOrder(graph, originalOrder);
 
-    // The input order's cost after allocation, before a schedule replaces it. Constant-load
-    // moves are priced lazily when a candidate beats the unmoved input order or when no
-    // schedule wins.
-    InputOrderBaseline input(funcOp, originalOrder, poolSize);
-    if (!input.kept.ok) {
-        input.priceMovedOrder();
-    }
+    // The input order's cost after allocation, with the constant-load moves when they are
+    // faster, before a schedule replaces it.
+    const InputOrderBaseline input(funcOp, originalOrder, poolSize);
 
     // What the prediction of a schedule has to beat before the pass prices the schedule
-    // after allocation. The prediction cannot see the swaps the allocator adds, so the bar
-    // is the higher of the two prices of the input order.
+    // after allocation: the higher of the prediction of the input order and its cost after
+    // allocation. The prediction cannot see the swaps the allocator adds, so a schedule is
+    // assumed to be no faster after allocation than predicted.
     const int64_t inputBar =
         input.best.ok ? std::max(inputPredicted, input.best.simulatedMakespan) : inputPredicted;
     const int64_t usable = poolSize - HwInfo::nss_max_program_size * 2;
@@ -1122,7 +1095,6 @@ void PrefetchInputsPass::runOnOperation() {
         return;
     }
     // No schedule wins: keep the input order, with the constant-load moves if they are faster.
-    input.priceMovedOrder();
     applyOrderToBlock(input.movedOrder); // empty when the input order stays as it is
 }
 

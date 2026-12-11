@@ -375,7 +375,7 @@ clone) what the order costs:
 
 ```mermaid
 flowchart TD
-    G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is] --> L
+    G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is\nand with the constant-load moves] --> L
     subgraph L [chooseSchedule: one run over the caps]
       direction TB
       a1[for cap in 100%, 85%, 70% of usable LRAM] --> a2[listSchedule]
@@ -417,24 +417,26 @@ flowchart TD
   only once.
 - A schedule must beat the input order. Before the pass prices a schedule after
   allocation, its prediction must be lower than the higher of two prices of the input
-  order: the prediction, and the real cost after allocation as it is. The prediction
-  cannot see swaps, so the real cost is the higher one when the input order needs swaps.
-  When the input order as it is does not allocate, the bar uses the price with the
-  constant-load moves.
+  order: the prediction, and the real cost after allocation (with the constant-load moves
+  when they are faster). The prediction cannot see swaps, so the real cost is the higher
+  one when the input order needs swaps. The pass assumes that a schedule is not faster
+  after allocation than its prediction, so a schedule that does not pass the bar could not
+  win.
 - If no schedule beats the input order after allocation, the input order is kept, so the
   pass never makes a block slower by its own measure.
-- The pass prices the input order with the moves of `torq-prefetch-constant-loads` only
-  when it needs that price: when a schedule beats the input order as it is, when no
-  schedule wins, or when the input order as it is does not allocate. The faster of the two
-  prices is what a schedule must beat, and it is what the input order gets. The moves can
+- The pass prices the input order with the moves of `torq-prefetch-constant-loads` before
+  it builds any schedule. The faster of the two prices is what a schedule must beat, and it
+  is what the input order gets if no schedule wins. Pricing it first lowers the bar when the
+  moves are faster, so fewer schedules go to the allocator (one fewer on the moonshine
+  encoder on SL2610). The moves can
   add swaps: a 1x1 conv (14x14x96 to 576, SR200) takes 111609 cycles as it is and 172582
   cycles with the moves. When the moves are faster, the input order gets them
   (inceptionresnetv2 conv2d_173 on SR200: 3238991 cycles, 3721596 without).
 
 Every attempt runs the real allocator on a clone. A block pays 1 allocator run for the
 input order as it is, 1 more for the input order with the constant-load moves when the
-pass needs that price and the moves change the order, and 1 for each cap whose schedule
-passes the bar and is not a duplicate: at most 5 runs. The pass throws the clones away,
+moves change the order, and 1 for each cap whose schedule passes the bar and is not a
+duplicate: at most 5 runs. The pass throws the clones away,
 so it runs them without the MLIR verifier.
 
 ## 9. The tile budgets
