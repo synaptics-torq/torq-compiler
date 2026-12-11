@@ -52,6 +52,7 @@ Source: ``pytest.ini`` (``pytest --markers`` lists them).
 | ``astra_machina_sr_ci`` | Run by the Astra Machina SR board CI job |
 | ``release_only`` | Run by the CI jobs in the merge queue and on ``main``; on a pull request only with the ``run-release-only`` label |
 | ``not_fpga_ci`` | Not run by the FPGA CI job, even when its test function is ``fpga_ci`` |
+| ``no_cmodel_run`` | Not run by the C model CI job, which only compiles it: the jobs on hardware compare its outputs with the framework reference only, not with the C model |
 | ``host_sim_smoke`` | Also run by the host_sim smoke job, the only CI job that uses the C model in the host runtime (``host_sim``) |
 | ``int8``, ``int16`` | Keras op cases of one quantization |
 | ``pooling``, ``conv``, ... | Keras op cases of one family module (the module name) |
@@ -79,6 +80,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--check-xfails`` | Fail when a line of an ``-xfails.txt`` file matches no test |
 | ``--save-test-status-report-to FILE`` | Write the outcome of each test, for ``torq.testing.issues`` |
 | ``--slow-tests-first`` | Start the tests of ``slow-tests.txt`` first, spread over the xdist workers |
+| ``--run-slow-model-sim`` | Run on ``sim`` the cases of ``sim-compile-only.txt``, which are otherwise only compiled there |
 | ``--debug-ir [DIR]`` | Save the IR after each compiler pass |
 | ``--no-output-capture`` | Print the whole compiler and runtime output |
 | ``--extra-torq-compiler-options OPTS`` | Add compiler options to every test |
@@ -97,6 +99,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``tests/<folder>/test_x-xfails.txt`` | The known failures of ``tests/<folder>/test_x.py``, next to it: ``<test function>[<test parameters>] <issue>`` per line, ``#`` for comments |
 | ``extras/xfail/test_x-xfails.txt`` | The same, for internal chips and models |
 | ``tests/slow-tests.txt``, ``extras/tests/slow-tests.txt`` | The slow tests, slowest first: ``<test file name>::<test name>`` per line (the file name without its folder), ``*`` as the only wildcard. A test matches the first line it fits |
+| ``tests/sim-compile-only.txt``, ``extras/tests/sim-compile-only.txt`` | The cases only compiled on ``sim`` without ``--run-slow-model-sim`` (their run there takes over 100 s), with the ``no_cmodel_run`` marker on every runtime: the same format as ``slow-tests.txt``, with the runtime written as ``*``. Their test functions call ``compile_only_on_sim`` (``torq.testing.sim_compile_only``) |
 | ``tests/ops/keras_ops-not-fpga-ci.txt`` | Keras op case names that get the ``not_fpga_ci`` marker |
 | ``tests/ops/keras_known_failures.py`` | ``SKIP_TESTS``: Keras op cases that are skipped (they crash the test process) |
 | ``tests/testdata/chips/<chip>.json`` | A chip description; ``extras/chips`` for internal chips |
@@ -251,6 +254,7 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | ``skip-test-cmodel`` | Don't run the C model jobs; the FPGA and board jobs still run if labeled |
 | ``skip-test-torq-lab`` | Don't run the torq-lab job |
 | ``run-release-only`` | Run the ``release_only`` tests in the C model, FPGA and board jobs |
+| ``run-slow-model-sim`` | Run the cases of ``tests/sim-compile-only.txt`` in the C model jobs, which otherwise only compile them on a pull request (``--run-slow-model-sim``, as in the merge queue and on ``main``) |
 | ``generate-test-status-report`` | Run the known failures too (``--try-xfails``), attach a status report per job, don't fail on test failures |
 | ``test-stage-dashboard`` | Upload the results to the staging dashboard instead of production |
 | ``verify-ir`` | Verify the IR after each compiler pass (``--torq-verify-ir``), as on ``main`` |

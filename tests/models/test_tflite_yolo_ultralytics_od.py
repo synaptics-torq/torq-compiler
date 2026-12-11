@@ -26,6 +26,7 @@ from ultralytics.data import utils as data_utils
 from ultralytics.utils import ROOT, YAML, checks
 from ultralytics.utils.downloads import safe_download
 
+from torq.testing.sim_compile_only import compile_only_on_sim
 from torq.testing.yolo import bbox_iou, fixture_data, letterbox
 from torq.testing.versioned_fixtures import (
     content_hash,
@@ -311,8 +312,14 @@ def case_config(request, input_size, runtime_hw_type):
 @pytest.mark.fpga_ci
 @pytest.mark.astra_machina_sl_ci
 @pytest.mark.parametrize("input_size", (640, 320, 224), indirect=True)
-def test_yolo_ultra_detections(tflite_reference_results, torq_results,
-                               yolo_ultra_bus_image):
+def test_yolo_ultra_detections(request, case_config, chip_config, yolo_ultra_bus_image):
+    # the reference and the results only when the case runs (see tests/sim-compile-only.txt);
+    # case_config and chip_config parametrize the test
+    if compile_only_on_sim(request):
+        return
+    tflite_reference_results = request.getfixturevalue("tflite_reference_results")
+    torq_results = request.getfixturevalue("torq_results")
+
     tflite_raw = np.asarray(fixture_data(tflite_reference_results)[0], dtype=np.float32)
     torq_raw = np.asarray(fixture_data(torq_results)[0], dtype=np.float32)
 

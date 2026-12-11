@@ -1,0 +1,76 @@
+# Copyright 2026 SYNAPTICS Inc.
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""
+Cases that the C model CI job only compiles, because their run there is too slow.
+
+The C model job runs the tests on boards emulated with QEMU, whose NPU is the C model (``sim``).
+There, a run of a large model takes minutes: 260 to 290 s for the YOLO detectors at 640x640.
+Under load, such a run can go past its runtime timeout, and the emulated board then stops
+answering, so that the next test sent to it fails too.
+
+tests/sim-compile-only.txt (and extras/tests/sim-compile-only.txt) list the cases whose run on
+``sim`` takes over 100 s in CI, one pattern per line: test file name::test id, where * is the only
+wildcard. A test id contains the chip, so a case can be listed for one chip only. The runtime is
+written as *, so that the line also matches the case on hardware.
+
+On ``sim``, a listed case is only compiled, unless ``--run-slow-model-sim`` is given (the C
+model job gives it on pushes, and on pull requests with the ``run-slow-model-sim`` label). Its
+test function calls ``compile_only_on_sim``
+first, and gets its reference and its results with ``request.getfixturevalue`` only when that
+returns false. The test then passes, so the case keeps its name and its compile-time estimates
+on the dashboard. On hardware, a listed case has the ``no_cmodel_run`` marker: the C model job
+usually stores no outputs for it, so its outputs are compared with the framework reference only.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from .scheduling import load_test_patterns, pattern_rank
+
+_LIST_NAME = "sim-compile-only.txt"
+
+_listed_key = pytest.StashKey[set]()
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--run-slow-model-sim",
+        action="store_true",
+        default=False,
+        help=f"Run on sim the cases of tests/{_LIST_NAME}, which are otherwise only compiled there",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
+    patterns = load_test_patterns(Path(config.rootpath), _LIST_NAME)
+    listed = {item.nodeid for item in items if pattern_rank(item, patterns) is not None}
+    for item in items:
+        if item.nodeid in listed:
+            item.add_marker(pytest.mark.no_cmodel_run)
+    config.stash[_listed_key] = listed
+
+
+def compile_only_on_sim(request) -> bool:
+    """
+    At the start of a test function: true if its case is only compiled (see the module), after
+    compiling it. The test function then returns without getting its reference and results.
+    """
+    if request.node.nodeid not in request.config.stash.get(_listed_key, set()):
+        return False
+    if request.config.getoption("--run-slow-model-sim"):
+        return False
+    runtime_hw_type = request.getfixturevalue("runtime_hw_type").data
+    if runtime_hw_type != "sim":
+        return False
+    request.getfixturevalue("torq_compiled_model")
+    # as torq_results does, so that the dashboard files the test as before
+    record_property = request.getfixturevalue("record_property")
+    record_property("runtime_hw_type", runtime_hw_type)
+    record_property("runtime_target", request.getfixturevalue("chip_config").data.get("chip_name"))
+    print(f"Only compiled: its run on sim is too slow for CI (tests/{_LIST_NAME}). "
+          "--run-slow-model-sim runs it.")
+    return True

@@ -459,7 +459,7 @@ The SR job reaches already-booted boards through a Linux PC with torq-lab; see
 ### Fitting in the time
 
 A job must end within its time limit, and a pull request waits for the C model jobs, so their
-duration matters. The framework has three tools for it:
+duration matters. The framework has four tools for it:
 
 - **Start the slow tests first.** A job with many workers ends when its last test ends. The
   xdist ``worksteal`` scheduler moves waiting tests from busy workers to idle ones, but it can't
@@ -470,6 +470,13 @@ duration matters. The framework has three tools for it:
   model job in the merge queue and on ``main``, but on a pull request only with the
   ``run-release-only`` label. The FPGA and Astra Machina jobs follow the same rule, as they run
   what the C model jobs compiled.
+- **Only compile the slowest runs on the C model.** On the emulated boards, the run of a large
+  model takes minutes, and under load it can go past its runtime timeout, after which the board
+  stops answering. On a pull request, the C model jobs only compile the cases of
+  ``tests/sim-compile-only.txt`` (``torq.testing.sim_compile_only``), unless it has the
+  ``run-slow-model-sim`` label; the merge queue and ``main`` run them. Their tests still pass, so
+  the dashboard keeps their compile-time estimates under the same test names. The FPGA and Astra
+  Machina jobs run them, compared with the framework reference only.
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test
   plan usually share one function: every Keras op case is ``fpga_ci`` because
   ``test_keras_model_torq`` is. The ``not_fpga_ci`` marker removes one case from the FPGA job

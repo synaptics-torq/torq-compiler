@@ -48,9 +48,12 @@ jobs:
         # ["sr200-v1"]. SL2610 is tested on the Astra Machina SL boards instead.
         chip: ${{ vars.FPGA_TEST_CHIPS && fromJSON(vars.FPGA_TEST_CHIPS) || fromJSON('["sr200-v1"]') }}
 
-    env:      
-      RUNTIME_PROFILING_OUTPUT_DIR: ${{ github.workspace }}/aws_fpga_profiling_logs_${{ matrix.chip }}
-      TEST_STATUS_REPORT_PATH: ${{ github.workspace }}/aws_fpga_test_status_${{ matrix.chip }}.json
+    env:
+      # relative to the workspace, where pytest runs and upload-artifact looks: in a container job,
+      # github.workspace is the path on the host, and pytest, which gets it in its arguments,
+      # would write the files outside the workspace mounted in the container
+      RUNTIME_PROFILING_OUTPUT_DIR: aws_fpga_profiling_logs_${{ matrix.chip }}
+      TEST_STATUS_REPORT_PATH: aws_fpga_test_status_${{ matrix.chip }}.json
       QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
       # one emulated board: its device model server drives the only FPGA slot
       QEMU_COUNT: 1

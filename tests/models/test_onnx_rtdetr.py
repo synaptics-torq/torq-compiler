@@ -4,6 +4,7 @@ import scipy.ndimage
 
 from torq.lab.pipeline.io import get_dtype
 from torq.testing.comparison import compare_test_results
+from torq.testing.sim_compile_only import compile_only_on_sim
 from torq.testing.onnx import (
     generate_lazy_onnx_layers_from_hf,
     is_onnx_qdq_wrapper_layer,
@@ -136,5 +137,10 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("onnx_layer_model", cases, indirect=True)
 
 @pytest.mark.ci
-def test_onnx_rtdetr_model_torq(request, onnx_reference_results, torq_results, case_config, onnx_layer_model):
+def test_onnx_rtdetr_model_torq(request, case_config, onnx_layer_model):
+    # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
+    if compile_only_on_sim(request):
+        return
+    onnx_reference_results = request.getfixturevalue("onnx_reference_results")
+    torq_results = request.getfixturevalue("torq_results")
     compare_test_results(request, torq_results, onnx_reference_results, case_config)

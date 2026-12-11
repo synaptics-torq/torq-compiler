@@ -21,6 +21,9 @@ env:
   # the release_only tests (the Gemma3 full model) run on pushes, and on pull requests with the
   # run-release-only label
   RUN_RELEASE_ONLY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-release-only')) && 'true' || 'false' }}
+  # the cases of tests/sim-compile-only.txt run on pushes, and on pull requests with the
+  # run-slow-model-sim label; otherwise they are only compiled
+  RUN_SLOW_MODEL_SIM: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-slow-model-sim')) && 'true' || 'false' }}
   DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
 
 defaults:
@@ -45,9 +48,12 @@ jobs:
     container:
       image: ${{ inputs.docker_image_tests_name }}
 
-    env:      
-      TEST_STATUS_REPORT_PATH: ${{ github.workspace }}/host_test_status_${{ matrix.chip }}.json
-      CMODEL_PROFILING_LOGS_PATH: ${{ github.workspace }}/cmodel_compile_profiling_logs_${{ matrix.chip }}
+    env:
+      # relative to the workspace, where pytest runs and upload-artifact looks: in a container job,
+      # github.workspace is the path on the host, and pytest, which gets it in its arguments,
+      # would write the files outside the workspace mounted in the container
+      TEST_STATUS_REPORT_PATH: host_test_status_${{ matrix.chip }}.json
+      CMODEL_PROFILING_LOGS_PATH: cmodel_compile_profiling_logs_${{ matrix.chip }}
       QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
       # emulated boards: 18 pytest workers share them, so fewer boards make the tests wait
       QEMU_COUNT: ${{ vars.CMODEL_QEMU_COUNT || 4 }}
@@ -117,6 +123,7 @@ jobs:
             --torq-collection-timings=${{ env.CMODEL_PROFILING_LOGS_PATH }}/collection_timings.json
             --test-cache-summary=$GITHUB_STEP_SUMMARY
             ${{ env.GENERATE_STATUS_REPORT == 'true' && format('--try-xfails --save-test-status-report-to={0}', env.TEST_STATUS_REPORT_PATH) || '' }}
+            ${{ env.RUN_SLOW_MODEL_SIM == 'true' && '--run-slow-model-sim' || '' }}
           torq_perf_server: ${{ env.DASHBOARD_SERVER }}
           ignore_failures: ${{ env.GENERATE_STATUS_REPORT }}
           batch_name: cmodel-${{ matrix.chip }}

@@ -28,11 +28,12 @@ def pytest_addoption(parser):
     )
 
 
-def _load_patterns(rootdir: Path) -> list[re.Pattern]:
-    """The patterns of the slow test lists, slowest first: test file name::test id, where * is
-    the only wildcard."""
+def load_test_patterns(rootdir: Path, list_name: str = _LIST_NAME) -> list[re.Pattern]:
+    """The patterns of a test list, tests/<list_name> then extras/tests/<list_name>, in order
+    (slowest first for the slow test lists): test file name::test id, where * is the only
+    wildcard."""
     patterns = []
-    for path in (rootdir / "tests" / _LIST_NAME, rootdir / "extras" / "tests" / _LIST_NAME):
+    for path in (rootdir / "tests" / list_name, rootdir / "extras" / "tests" / list_name):
         try:
             lines = path.read_text().splitlines()
         except OSError:
@@ -41,7 +42,7 @@ def _load_patterns(rootdir: Path) -> list[re.Pattern]:
     return [re.compile(".*".join(map(re.escape, p.split("*")))) for p in patterns]
 
 
-def _rank(item, patterns):
+def pattern_rank(item, patterns):
     """The index of the first pattern matching the item, or None."""
     module, test_name = item.nodeid.split("::", 1)
     name = f"{Path(module).name}::{test_name}"
@@ -59,7 +60,7 @@ def _worksteal_part_sizes(count: int, workers: int) -> list[int]:
 
 def order_slow_first(items, patterns, workers):
     """The items with the slow ones at the start of each worker's part, slowest first."""
-    ranks = {id(item): _rank(item, patterns) for item in items}
+    ranks = {id(item): pattern_rank(item, patterns) for item in items}
     slow = sorted((i for i in items if ranks[id(i)] is not None), key=lambda i: ranks[id(i)])
     rest = iter([i for i in items if ranks[id(i)] is None])
     if workers <= 1:
@@ -76,7 +77,7 @@ def order_slow_first(items, patterns, workers):
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
     if not config.getoption("--slow-tests-first", default=False):
         return
-    patterns = _load_patterns(Path(config.rootpath))
+    patterns = load_test_patterns(Path(config.rootpath))
     if not patterns:
         return
     # every worker computes the same order from the same collection

@@ -363,6 +363,17 @@ starts it first. If it is too slow for every pull request, also give it the ``re
 marker: the C model job then runs it in the merge queue and on ``main``, and on a pull request
 only with the ``run-release-only`` label.
 
+**A run too slow for the C model job.** If the run of a case on the C model takes over 100 s in
+CI (the ``fixture torq_results_dir`` step in the slowest tests of the C model job's log), add the
+case to ``tests/sim-compile-only.txt``, with the runtime as ``*`` and the chip only if the run is
+slow on that chip only. Its test function must call ``compile_only_on_sim(request)`` first, and get
+its reference and its results with ``request.getfixturevalue`` (see
+``tests/models/test_onnx_rtdetr.py``). On a pull request, the C model job then only compiles the
+case: the test passes, so the case keeps its compile-time estimates on the dashboard. To run it on
+the C model, add the ``run-slow-model-sim`` label to the pull request, or pass
+``--run-slow-model-sim``; the merge queue and ``main`` run it. The FPGA and Astra Machina jobs
+still run the case, and compare its outputs with the framework reference only (``no_cmodel_run``).
+
 **A case that doesn't need the FPGA.** To keep one case of an ``fpga_ci`` test function off the
 FPGA job, give the case the ``not_fpga_ci`` marker. For Keras cases, add its name to
 ``tests/ops/keras_ops-not-fpga-ci.txt``.

@@ -45,6 +45,7 @@ try:
     from iree.compiler.ir import Context as _IREEContext  # noqa: F401
     pytest_plugins.append("torq.testing.iree")
     pytest_plugins.append("torq.testing.cmodel_comparison")
+    pytest_plugins.append("torq.testing.sim_compile_only")
     pytest_plugins.append("torq.testing.torq_compile")
 
 except ImportError:
