@@ -35,7 +35,7 @@ _IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", "astra_sl_image/eMMCimg/
 # the guest file that records what emulates the board (see _emulator_version)
 EMULATOR_VERSION_FILE = "/run/torq-emulator-version"
 # the settings of the image's run.sh that change what the board computes or measures
-_RUN_SETTINGS = ("TORQ_BACKEND", "TORQ_TIME_SCALE", "QEMU_ICOUNT", "QEMU_RAM_SIZE")
+_RUN_SETTINGS = ("TORQ_BACKEND", "TORQ_TIME_SCALE", "QEMU_ICOUNT", "QEMU_RAM_SIZE", "TORQ_CACHE_EMULATION")
 
 
 def _cache_dir():
@@ -185,7 +185,7 @@ def _adb(*args, timeout, capture=False):
         return subprocess.CompletedProcess(args, 1, "timed out" if capture else None)
 
 
-def _emulator_version(qemu_bin, image):
+def _emulator_version(qemu_bin, image, environ=os.environ):
     """
     A hash of what emulates the boards: the QEMU executables and the libraries next to them, the
     image files and the run.sh settings. Test results computed on a board can be shared between
@@ -205,7 +205,7 @@ def _emulator_version(qemu_bin, image):
             for block in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(block)
     for name in _RUN_SETTINGS:
-        digest.update(f"{name}={os.environ.get(name, '')}\0".encode())
+        digest.update(f"{name}={environ.get(name, '')}\0".encode())
     return digest.hexdigest()
 
 
@@ -251,6 +251,13 @@ def _start(args, log_dir):
     if args.image == _IMAGE and not image.exists():
         raise RuntimeError(f"No cached {_IMAGE} image at {image}; run `torq-lab emulator image pull {_IMAGE}` first")
     _check_image(image)
+    settings = {}
+    if args.cache_emulation:
+        # an older run.sh would silently ignore the setting
+        if "TORQ_CACHE_EMULATION" not in (image / "run.sh").read_text(errors="replace"):
+            raise RuntimeError(f"The run.sh of {image} doesn't support --cache-emulation; "
+                               f"pull a newer image with `torq-lab emulator image pull {_IMAGE}`")
+        settings["TORQ_CACHE_EMULATION"] = "1"
     _check_qemu(qemu_bin)
     adb_ports = range(args.adb_port_base, args.adb_port_base + args.num_instances)
     ssh_ports = range(args.ssh_port_base, args.ssh_port_base + args.num_instances)
@@ -272,6 +279,7 @@ def _start(args, log_dir):
                 "ADB_PORT": str(adb_port), "SSH_PORT": str(ssh_port),
             }
             env["QEMU_ICOUNT"] = "shift=0,sleep=off" if args.fast_sleep else "shift=0,sleep=on"
+            env.update(settings)
             log = log_dir / f"{index}.log"
             record = log_dir / f"{index}.emulator-pid"
             address = _emulator_serial.socket_path(log_dir, index, create=True)
@@ -312,7 +320,7 @@ def _start(args, log_dir):
                 process.terminate()
                 address.unlink(missing_ok=True)
 
-    version = _emulator_version(qemu_bin, image)
+    version = _emulator_version(qemu_bin, image, {**os.environ, **settings})
     for _, device, *_ in guests:
         written = _adb("-s", device, "shell", f"echo {version} > {EMULATOR_VERSION_FILE}",
                        timeout=30, capture=True)
@@ -453,6 +461,11 @@ def main(argv=None):
     start.add_argument(
         "--fast-sleep", action="store_true", default=False,
         help="Run QEMU with -icount shift=0,sleep=off so idle CPUs jump to timers (default: sleep=on)",
+    )
+    start.add_argument(
+        "--cache-emulation", action="store_true", default=False,
+        help="Emulate a CPU data cache that keeps what the NPU writes stale until the guest invalidates it, "
+             "to find missing cache maintenance (sets TORQ_CACHE_EMULATION=1 for the image's run.sh)",
     )
     start.add_argument("--timeout", type=_positive_int, default=600, help="ADB readiness timeout in seconds (default: 600)")
     stop = commands.add_parser("stop", help="Stop emulators recorded in the log directory")

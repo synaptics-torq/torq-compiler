@@ -79,6 +79,29 @@ $ pytest tests/ops/test_tosa_ops.py -m ci -k add
 
 On a physical board, add `--torq-runtime-hw-type astra_machina`.
 
+## Find missing cache maintenance
+
+QEMU doesn't model the CPU caches, so a runtime that forgets to invalidate a buffer the NPU wrote
+(or another cache maintenance step) passes on the emulated boards and fails only on the
+physical ones, and there only some of the time. To catch it on the emulator, start the boards
+with the cache emulation:
+
+```
+$ torq-lab emulator start --cache-emulation
+$ torq-lab boards setup --local-runner-path <your torq-run-module>
+$ pytest -m astra_machina_sl_ci --torq-chips sl2610-v1 --tflite-layer-test-generate-full-model-only
+```
+
+Every line the NPU writes then stays stale for the CPU until the runtime invalidates it, so a
+missing invalidate fails the test every time, typically with "output is all zero". Buffers the
+runtime maps non-cacheable (the uncached dma-buf heap) are not affected. The emulated boards get
+another emulator version, so their test results are cached apart from the others.
+
+To see which pages each job cleaned or invalidated, set `TORQ_CACHE_TRACE=1` before
+`torq-lab emulator start`, and read the `torq-cache:` lines with `torq-lab emulator logs`.
+Writes the CPU doesn't clean before a job are not emulated yet. For how the emulation works, see
+`tests/astra_sl_linux/README.md` in `third_party/qemu`.
+
 ## Flash a bench board
 
 `torq-lab burn` installs an Astra SDK firmware image on lab boards through U-Boot, when the board

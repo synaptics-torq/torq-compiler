@@ -291,6 +291,7 @@ Source: `torq-lab emulator <command> --help`.
 | `--adb-port-base PORT`, `--ssh-port-base PORT` | `start` | First ADB and SSH ports (default 5555 and 2222, one more per board) |
 | `--image DIR` | `start` | Image directory (default: the installed `astra-sl`) |
 | `--qemu-bin-dir DIR` | `start` | Directory of `qemu-system-aarch64` (default: the installed one) |
+| `--cache-emulation` | `start` | Emulate a CPU data cache that keeps what the NPU writes stale until the guest invalidates it, to find missing cache maintenance (see [Testing How-to Guides](../dev-manual/testing_howto.md#find-missing-cache-maintenance)) |
 | `--timeout SECONDS` | `start` | How long to wait for ADB (default 600) |
 | `--log-dir DIR` | all but `install`, `image` | Logs and process state (default `~/.cache/qemu_logs`); give the same to every command |
 

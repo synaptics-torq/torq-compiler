@@ -327,6 +327,7 @@ def test_astra_launcher_configures_native_serial(tmp_path, monkeypatch):
     monkeypatch.setenv("QEMU_BUILD_DIR", str(tmp_path))
     monkeypatch.delenv("QEMU_SERIAL_SOCKET", raising=False)
     monkeypatch.delenv("QEMU_SERIAL_LOG", raising=False)
+    monkeypatch.delenv("TORQ_CACHE_EMULATION", raising=False)
 
     def run():
         return subprocess.check_output(["bash", launcher], text=True).splitlines()[1:]
@@ -347,6 +348,11 @@ def test_astra_launcher_configures_native_serial(tmp_path, monkeypatch):
         "socket,id=guestserial,path=0.sock,server=on,wait=off,"
         f"logfile={str(log_dir / '0.log').replace(',', ',,')},logappend=on"
     )
+    assert "torq.cache-emulation=on" not in args
+    monkeypatch.setenv("TORQ_CACHE_EMULATION", "1")
+    args = run()
+    assert args[args.index("torq.cache-emulation=on") - 1] == "-global"
+    assert args[args.index("-accel") + 1] == "tcg"
 
 
 def _check_serial_console(log_dir):
@@ -459,13 +465,30 @@ def test_emulator_version(tmp_path, monkeypatch):
     image.mkdir()
     (image / "linux").write_text("kernel")
     monkeypatch.delenv("TORQ_TIME_SCALE", raising=False)
+    monkeypatch.delenv("TORQ_CACHE_EMULATION", raising=False)
     version = emulator._emulator_version(qemu_bin, image)
     assert version == emulator._emulator_version(qemu_bin, image)
     monkeypatch.setenv("TORQ_TIME_SCALE", "0.125")
     assert emulator._emulator_version(qemu_bin, image) != version
     monkeypatch.delenv("TORQ_TIME_SCALE")
+    assert emulator._emulator_version(qemu_bin, image, {"TORQ_CACHE_EMULATION": "1"}) != version
     (image / "linux").write_text("other kernel")
     assert emulator._emulator_version(qemu_bin, image) != version
+
+
+def test_start_cache_emulation_needs_a_capable_image(tmp_path):
+    image = tmp_path / "image"
+    rootfs = image / "astra_sl_image/eMMCimg/rootfs.subimg"
+    rootfs.parent.mkdir(parents=True)
+    for path in (rootfs, image / "linux", image / "initramfs.cpio.gz"):
+        path.write_text("test")
+    launcher = image / "run.sh"
+    launcher.write_text('#!/bin/sh\nexec "$QEMU_BUILD_DIR/qemu-system-aarch64"\n')
+    launcher.chmod(0o755)
+    result = _run_lab(["emulator", "start", "--image", str(image), "--cache-emulation",
+                       "--log-dir", str(tmp_path / "logs")])
+    assert result.returncode == 1
+    assert "doesn't support --cache-emulation" in result.stderr
 
 
 def test_start_without_cached_image(tmp_path, monkeypatch):
