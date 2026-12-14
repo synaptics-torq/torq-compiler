@@ -1,17 +1,18 @@
 # Cases whose run on the C model (sim) takes over 100 s in the C model CI job, or whose whole test
-# is slow while smaller cases check the same computation: on pull requests, that job only compiles
-# them, unless the pull request has the run-slow-model-sim label (pytest
-# --run-slow-model-sim, which the job also passes on pushes: merge queue and main). Their tests
-# still pass, so they keep their compile-time estimates on the dashboard. On hardware they run,
-# compared with the framework reference only (no_cmodel_run). See
-# torq/testing/sim_compile_only.py.
+# is slow while smaller cases check the same computation: on sim and host_sim, pytest only compiles
+# them unless given --run-slow-model-sim, which the C model job gives only on a pull request with
+# the run-slow-model-sim label (not in the merge queue or on main). To run one locally:
+# pytest --run-slow-model-sim -k convnext_tiny. Their tests still pass, so they keep their
+# compile-time estimates on the dashboard. On hardware they run, compared with the framework
+# reference only (no_cmodel_run). See torq/testing/sim_compile_only.py.
 #
 # One pattern per line: test file name::test id, with * as the only wildcard. Write the runtime
 # as *, so that the line also matches the case on hardware, and the chip only if the case is slow
 # on that chip only. Their test functions must call compile_only_on_sim. Times: median of the
 # board runs (fixture torq_results_dir) in the C model jobs of 2026-12-08 to 12-11, unless noted.
 
-# YOLO detectors at 640x640 (260 to 290 s on both chips)
+# YOLO detectors at 640x640 (260 to 290 s on both chips; on main on 2026-12-11, yolo26s went past
+# its 500 s runtime timeout on sl2610-v1)
 test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8s-*-640]
 test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-640]
 # RT-DETR-L convolution layers (103 to 129 s)
@@ -19,9 +20,8 @@ test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_621-*-
 test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_688-*-sl2610-v1]
 test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_985-*-sl2610-v1]
 test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_1007-*-sl2610-v1]
-# Keras application models, only compiled on the C model since they were added (2026-11): then,
-# VGG16 and Xception didn't end in the 40 minutes of the job, and ConvNeXt-Tiny and
-# InceptionResNetV2 took 5 to 9 minutes
+# Keras application models (whole tests on main on 2026-12-11: 240 to 470 s, and ConvNeXt-Tiny
+# went past its 20-minute runtime timeout on sl2610-v1)
 test_keras_app.py::test_keras_app_tflite_torq[full_model_vgg16-*]
 test_keras_app.py::test_keras_app_tflite_torq[full_model_xception-*]
 test_keras_app.py::test_keras_app_tflite_torq[full_model_convnext_tiny-*]

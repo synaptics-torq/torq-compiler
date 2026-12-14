@@ -17,13 +17,16 @@ computation, one pattern per line: test file name::test id, where * is the only 
 contains the chip, so a case can be listed for one chip only. The runtime is written as *, so that
 the line also matches the case on hardware.
 
-On ``sim``, a listed case is only compiled, unless ``--run-slow-model-sim`` is given (the C
-model job gives it on pushes, and on pull requests with the ``run-slow-model-sim`` label). Its
-test function calls ``compile_only_on_sim``
-first, and gets its reference and its results with ``request.getfixturevalue`` only when that
-returns false. The test then passes, so the case keeps its name and its compile-time estimates
-on the dashboard. On hardware, a listed case has the ``no_cmodel_run`` marker: the C model job
-usually stores no outputs for it, so its outputs are compared with the framework reference only.
+On the C model (``sim`` and ``host_sim``), a listed case is only compiled, unless
+``--run-slow-model-sim`` is given: the C model job gives it only on pull requests with the
+``run-slow-model-sim`` label, not in the merge queue or on pushes. To run one case locally, select
+it with ``-k``: ``pytest --run-slow-model-sim -k convnext_tiny``.
+
+The test function of a listed case calls ``compile_only_on_sim`` first, and gets its reference
+and its results with ``request.getfixturevalue`` only when that returns false. The test then
+passes, so the case keeps its name and its compile-time estimates on the dashboard. On hardware,
+a listed case has the ``no_cmodel_run`` marker: the C model job usually stores no outputs for it,
+so its outputs are compared with the framework reference only.
 """
 
 import re
@@ -59,7 +62,8 @@ def pytest_addoption(parser):
         "--run-slow-model-sim",
         action="store_true",
         default=False,
-        help=f"Run on sim the cases of tests/{_LIST_NAME}, which are otherwise only compiled there",
+        help=f"Run on sim and host_sim the cases of tests/{_LIST_NAME}, which are otherwise only "
+             "compiled there (select one with -k)",
     )
 
 
@@ -82,13 +86,13 @@ def compile_only_on_sim(request) -> bool:
     if request.config.getoption("--run-slow-model-sim"):
         return False
     runtime_hw_type = request.getfixturevalue("runtime_hw_type").data
-    if runtime_hw_type != "sim":
+    if runtime_hw_type not in ("sim", "host_sim"):
         return False
     request.getfixturevalue("torq_compiled_model")
     # as torq_results does, so that the dashboard files the test as before
     record_property = request.getfixturevalue("record_property")
     record_property("runtime_hw_type", runtime_hw_type)
     record_property("runtime_target", request.getfixturevalue("chip_config").data.get("chip_name"))
-    print(f"Only compiled: its run on sim is too slow for CI (tests/{_LIST_NAME}). "
+    print(f"Only compiled: its run on the C model is too slow for CI (tests/{_LIST_NAME}). "
           "--run-slow-model-sim runs it.")
     return True

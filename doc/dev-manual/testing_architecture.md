@@ -474,11 +474,13 @@ duration matters. The framework has three tools for it:
   what the C model jobs compiled.
 - **Only compile the slowest runs on the C model.** On the emulated boards, the run of a large
   model takes minutes, and under load it can go past its runtime timeout, after which the board
-  stops answering. On a pull request, the C model jobs only compile the cases of
-  ``tests/sim-compile-only.txt`` (runs over 100 s, and slow cases that smaller ones cover) (``torq.testing.sim_compile_only``), unless it has the
-  ``run-slow-model-sim`` label; the merge queue and ``main`` run them. Their tests still pass, so
-  the dashboard keeps their compile-time estimates under the same test names. The FPGA and Astra
-  Machina jobs run them, compared with the framework reference only.
+  stops answering. On ``sim`` and ``host_sim``, pytest only compiles the cases of
+  ``tests/sim-compile-only.txt`` (runs over 100 s, and slow cases that smaller ones cover;
+  ``torq.testing.sim_compile_only``) unless given ``--run-slow-model-sim``. The C model jobs give
+  it only on a pull request with the ``run-slow-model-sim`` label, not in the merge queue or on
+  ``main``. Their tests still pass, so the dashboard keeps their compile-time estimates under the
+  same test names. The FPGA and Astra Machina jobs run them, compared with the framework reference
+  only.
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test
   plan usually share one function: every Keras op case is ``fpga_ci`` because
   ``test_keras_model_torq`` is. The ``not_fpga_ci`` marker removes one case from the FPGA job

@@ -391,11 +391,20 @@ whole test is slow while smaller cases check the same computation, add the case 
 ``tests/sim-compile-only.txt``, with the runtime as ``*`` and the chip only if the run is
 slow on that chip only. Its test function must call ``compile_only_on_sim(request)`` first, and get
 its reference and its results with ``request.getfixturevalue`` (see
-``tests/models/test_onnx_rtdetr.py``). On a pull request, the C model job then only compiles the
-case: the test passes, so the case keeps its compile-time estimates on the dashboard. To run it on
-the C model, add the ``run-slow-model-sim`` label to the pull request, or pass
-``--run-slow-model-sim``; the merge queue and ``main`` run it. The FPGA and Astra Machina jobs
-still run the case, and compare its outputs with the framework reference only (``no_cmodel_run``).
+``tests/models/test_onnx_rtdetr.py``). On ``sim`` and ``host_sim``, pytest then only compiles the
+case, also in the C model job in the merge queue and on ``main``: the test passes, so the case
+keeps its compile-time estimates on the dashboard. The FPGA and Astra Machina jobs still run the
+case, and compare its outputs with the framework reference only (``no_cmodel_run``).
+
+**Run a slow case on the C model.** Pass ``--run-slow-model-sim``, and select the case with
+``-k``, for example ConvNeXt-Tiny:
+
+```
+$ pytest tests/models/test_keras_app.py -m ci --run-slow-model-sim -k convnext_tiny
+```
+
+Without ``-k``, the option runs every case of ``tests/sim-compile-only.txt`` that the other options
+select. In CI, add the ``run-slow-model-sim`` label to the pull request.
 
 **A case that doesn't need the FPGA.** To keep one case of an ``fpga_ci`` test function off the
 FPGA job, give the case the ``not_fpga_ci`` marker. For Keras cases, add its name to
