@@ -230,9 +230,18 @@ CONFIG = {
     # Torq's own error, so the fp32 reference does not help (more elements over the default
     # tolerance than with the llvm-cpu reference).
     "matmul_dql_q8_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
-    "matmul_dql_q8_0_wide_n": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_q4_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_128x256_i4_zp": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    # The Gemma3 lm_head in small, which also lowers to mixed_quant_matmul when its weights are
+    # inlined (synaptics-torq/torq-compiler-dev#3385): this case checks its accuracy against fp32.
+    # Positive inputs, because with inputs centred on zero its error is that of the generic
+    # dequant path (--torq-disable-mixed-quant-raise), while with positive ones it is about 1.7
+    # times larger. It needs an fp_abs_tol_frac of 0.0024 on both chips (generic path: 0.0016).
+    "matmul_dql_q8_0_wide_n": {
+        "input_range": [0, 2],
+        "reference": "onnx_fp32_reference_results",
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.0035},
+    },
     "matmul_dql_q8_0_odd_tile": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_splat_tiled": {"reference": "onnx_fp32_reference_results"},
     "matmul_dql_q8_0_zp_zero_tiled": {"reference": "onnx_fp32_reference_results"},
