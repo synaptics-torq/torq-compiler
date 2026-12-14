@@ -56,7 +56,7 @@
 <text x="540" y="754" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="normal" fill="#475569" text-anchor="middle">store y3  20 cyc</text>
 <rect x="680" y="64" width="500" height="352" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
 <text x="694" y="88" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="bold" fill="#0f172a" text-anchor="start">A. Ready queues before this step</text>
-<text x="694" y="106" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#475569" text-anchor="start">FIFO per resource, oldest (input order) at the head, left</text>
+<text x="694" y="106" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#475569" text-anchor="start">head at the left: starts and waits oldest first, DMA needed first</text>
 <text x="694" y="144" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="bold" fill="#0f172a" text-anchor="start">Starts</text>
 <text x="694" y="160" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" font-weight="normal" fill="#64748b" text-anchor="start">start queue -&gt; a free slice</text>
 <text x="850" y="144" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="normal" fill="#94a3b8" text-anchor="start">(empty)</text>
@@ -87,7 +87,7 @@
 <text x="1678" y="196" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#b91c1c" text-anchor="end">skip</text>
 <text x="1230" y="212" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#b91c1c" text-anchor="start">slice 1 free, but the start queue is empty</text>
 <rect x="1208" y="234" width="482" height="66" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
-<text x="1218" y="252" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="bold" fill="#0f172a" text-anchor="start">3  DMA: oldest load/store that fits,</text>
+<text x="1218" y="252" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="bold" fill="#0f172a" text-anchor="start">3  DMA: load/store needed first that fits,</text>
 <text x="1218" y="268" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="bold" fill="#0f172a" text-anchor="start">    and starts before a slice ends?</text>
 <text x="1678" y="252" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#15803d" text-anchor="end">FIRES</text>
 <text x="1230" y="284" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#15803d" text-anchor="start">L2 heads the DMA queue; starts at 31 &lt;= P1&#x27;s end 130</text>

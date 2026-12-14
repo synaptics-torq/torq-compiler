@@ -294,14 +294,16 @@ has five parts:
 time, not backwards from the result. At `t = 0` the only ready nodes are the
 *sources*, the nodes with no predecessors: here the three loads. A node becomes ready
 the moment its last predecessor is emitted. Among ready nodes, the rules of section 5
-decide, and ties go to the oldest one in the input order.
+decide. Among starts and among waits, the oldest one in the input order goes first;
+among loads and stores, the one needed first (rule 3).
 
 **Step 0: the IR becomes a graph.** Each NSS op is a node. Its kind decides which
 resource runs it (DMA engine or slice). Edges are the orderings that must be kept.
 
 ![IR to DAG](../images/list-scheduler/00-ir-to-dag.svg)
 
-**Step 1:** no program is ready yet, so the DMA engine takes the oldest ready load.
+**Step 1:** no program is ready yet, so the DMA engine takes the ready load needed
+first: L1, for P1.
 
 ![step 1](../images/list-scheduler/01-step.svg)
 
