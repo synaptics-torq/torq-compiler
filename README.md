@@ -6,3 +6,4 @@ This repository hosts the Torq Compiler which enables the compilation of machine
 ## Documentation
 Comprehensive project documentation is available in the [Usage Guide](https://synaptics-torq.github.io/torq-compiler/v/latest/).
 
+White paper: [Gemma 3 270M on the Torq NPU: Up to 22 Tokens/s](doc/white-papers/gemma3-on-torq-npu.md), a detailed account of bringing Gemma 3 270M to the Synaptics Astra SL2610.

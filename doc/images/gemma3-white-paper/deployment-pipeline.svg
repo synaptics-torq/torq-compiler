@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="740" viewBox="0 0 1600 740" role="img" aria-labelledby="title description">
+  <title id="title">From Gemma 3 model to Torq inference</title>
+  <desc id="description">A left-to-right workflow from the official Gemma 3 model through static graph preparation and Torq compilation to separate transformer and LM-head VMFBs. Six numbered stages describe static conversion, hardware reshaping, quantization, activation lookup tables, compilation and runtime inference, where prefill runs the LM head on the last token only and decode runs both modules per token.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M1 1 L9 5 L1 9" fill="none" stroke="#59635f" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .sans { font-family: Inter, "Segoe UI", Arial, sans-serif; }
+      .serif { font-family: Georgia, "Times New Roman", serif; }
+      .ink { fill: #202c2a; }
+      .muted { fill: #66716c; }
+      .smallcaps { font-size: 13px; font-weight: 700; letter-spacing: 1.4px; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="740" fill="#f4f3ed"/>
+  <path d="M0 0H1600V12H0Z" fill="#167d73"/>
+
+  <text x="82" y="68" class="sans smallcaps" fill="#167d73">GEMMA 3  /  TORQ DEPLOYMENT</text>
+  <text x="80" y="126" class="serif ink" font-size="43" font-weight="700">Inside Gemma 3’s Torq NPU Pipeline</text>
+  <text x="84" y="159" class="sans muted" font-size="17">Six Gemma-specific steps, from static export to split-model edge inference.</text>
+
+  <text x="82" y="211" class="sans smallcaps muted">MODEL AND ARTIFACT PATH</text>
+
+  <g class="sans">
+    <rect x="80" y="238" width="214" height="142" rx="8" fill="#fffefa" stroke="#d6d9d1" stroke-width="1.5"/>
+    <rect x="80" y="238" width="7" height="142" rx="3.5" fill="#167d73"/>
+    <text x="105" y="274" class="smallcaps" fill="#167d73">SOURCE</text>
+    <text x="105" y="310" class="ink" font-size="21" font-weight="700">Hugging Face</text>
+    <text x="105" y="339" class="muted" font-size="16">Official Gemma 3 model</text>
+    <text x="105" y="362" class="muted" font-size="14">weights + tokenizer</text>
+
+    <rect x="343" y="238" width="214" height="142" rx="8" fill="#fffefa" stroke="#d6d9d1" stroke-width="1.5"/>
+    <rect x="343" y="238" width="7" height="142" rx="3.5" fill="#d47b45"/>
+    <text x="368" y="274" class="smallcaps" fill="#b45f31">PREPARE</text>
+    <text x="368" y="310" class="ink" font-size="21" font-weight="700">Torq model tools</text>
+    <text x="368" y="339" class="muted" font-size="16">Static export · graph edits</text>
+    <text x="368" y="362" class="muted" font-size="14">quantize · split LM head</text>
+
+    <rect x="606" y="238" width="214" height="142" rx="8" fill="#fffefa" stroke="#d6d9d1" stroke-width="1.5"/>
+    <rect x="606" y="238" width="7" height="142" rx="3.5" fill="#d47b45"/>
+    <text x="631" y="274" class="smallcaps" fill="#b45f31">GRAPH</text>
+    <text x="631" y="310" class="ink" font-size="21" font-weight="700">Optimized ONNX</text>
+    <text x="631" y="339" class="muted" font-size="16">Fixed-shape transformer</text>
+    <text x="631" y="362" class="muted" font-size="14">+ separate LM head graph</text>
+
+    <rect x="869" y="238" width="437" height="142" rx="8" fill="#fffefa" stroke="#d6d9d1" stroke-width="1.5"/>
+    <rect x="869" y="238" width="7" height="142" rx="3.5" fill="#3979a8"/>
+    <text x="894" y="274" class="smallcaps" fill="#3979a8">LOWER</text>
+    <text x="894" y="310" class="ink" font-size="21" font-weight="700">Torq compiler</text>
+    <text x="894" y="339" class="muted" font-size="16">Optimize + lower</text>
+    <text x="894" y="362" class="muted" font-size="14">for target hardware</text>
+    <path d="M1114 260V358" stroke="#d6d9d1" stroke-width="1.2"/>
+    <text x="1140" y="284" class="smallcaps" fill="#3979a8">OUTPUTS</text>
+    <text x="1140" y="315" class="ink" font-size="15" font-weight="700">transformer.vmfb</text>
+    <text x="1140" y="342" class="ink" font-size="15" font-weight="700">lm_head.vmfb</text>
+
+    <rect x="1355" y="238" width="190" height="142" rx="8" fill="#e3efea" stroke="#9dbdb1" stroke-width="1.5"/>
+    <rect x="1355" y="238" width="7" height="142" rx="3.5" fill="#167d73"/>
+    <text x="1380" y="274" class="smallcaps" fill="#167d73">RUN</text>
+    <text x="1380" y="310" class="ink" font-size="19" font-weight="700">Torq Examples</text>
+    <text x="1380" y="339" class="muted" font-size="15">Host + NPU runtime</text>
+    <text x="1380" y="362" class="muted" font-size="14">chat + token loop</text>
+  </g>
+
+  <g fill="none" stroke="#59635f" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M300 309H331"/><path d="M563 309H594"/><path d="M826 309H857"/><path d="M1312 309H1343"/>
+  </g>
+
+  <text x="82" y="431" class="sans smallcaps muted">THE WORK, IN SIX STAGES</text>
+  <path d="M82 453H1518" stroke="#d3d7cf" stroke-width="1.5"/>
+
+  <g class="sans">
+    <circle cx="96" cy="494" r="17" fill="#d47b45"/>
+    <text x="96" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">1</text>
+    <text x="126" y="500" class="ink" font-size="17" font-weight="700">Static conversion</text>
+    <text x="126" y="534" class="muted" font-size="15">Fixed context, preallocated KV,</text>
+    <text x="126" y="558" class="muted" font-size="15">causal attention masking.</text>
+    <path d="M80 634H304" stroke="#d9ddd5" stroke-width="1.5"/>
+
+    <circle cx="340" cy="494" r="17" fill="#d47b45"/>
+    <text x="340" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">2</text>
+    <text x="370" y="500" class="ink" font-size="17" font-weight="700">Hardware reshaping</text>
+    <text x="370" y="534" class="muted" font-size="15">Host-side embeddings;</text>
+    <text x="370" y="558" class="muted" font-size="15">trim vocabulary;</text>
+    <text x="370" y="582" class="muted" font-size="15">separate LM head.</text>
+    <path d="M324 634H548" stroke="#d9ddd5" stroke-width="1.5"/>
+
+    <circle cx="584" cy="494" r="17" fill="#d47b45"/>
+    <text x="584" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">3</text>
+    <text x="614" y="500" class="ink" font-size="17" font-weight="700">Quantization</text>
+    <text x="614" y="534" class="muted" font-size="15">Quantize MatMul weights and</text>
+    <text x="614" y="558" class="muted" font-size="15">activations; validate vs. FP32.</text>
+    <path d="M568 634H792" stroke="#d9ddd5" stroke-width="1.5"/>
+
+    <circle cx="828" cy="494" r="17" fill="#3979a8"/>
+    <text x="828" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">4</text>
+    <text x="858" y="500" class="ink" font-size="17" font-weight="700">GELU / Softmax LUTs</text>
+    <text x="858" y="534" class="muted" font-size="15">Lookup-table acceleration for</text>
+    <text x="858" y="558" class="muted" font-size="15">supported BF16 patterns.</text>
+    <path d="M812 634H1036" stroke="#d9ddd5" stroke-width="1.5"/>
+
+    <circle cx="1072" cy="494" r="17" fill="#3979a8"/>
+    <text x="1072" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">5</text>
+    <text x="1102" y="500" class="ink" font-size="17" font-weight="700">Torq compilation</text>
+    <text x="1102" y="534" class="muted" font-size="15">Lower transformer and LM head</text>
+    <text x="1102" y="558" class="muted" font-size="15">to separate VMFB artifacts.</text>
+    <path d="M1056 634H1280" stroke="#d9ddd5" stroke-width="1.5"/>
+
+    <circle cx="1316" cy="494" r="17" fill="#167d73"/>
+    <text x="1316" y="500" text-anchor="middle" fill="#fffefa" font-size="15" font-weight="700">6</text>
+    <text x="1346" y="500" class="ink" font-size="17" font-weight="700">Runtime inference</text>
+    <text x="1346" y="534" class="muted" font-size="15">Host control, NPU compute.</text>
+    <text x="1346" y="558" class="muted" font-size="15">Prefill: LM head on last</text>
+    <text x="1346" y="582" class="muted" font-size="15">token only. Decode: both</text>
+    <text x="1346" y="606" class="muted" font-size="15">modules for each token.</text>
+    <path d="M1300 634H1524" stroke="#d9ddd5" stroke-width="1.5"/>
+  </g>
+
+  <text x="82" y="694" class="sans muted" font-size="14">MODEL PREPARATION</text>
+  <path d="M237 689H818" stroke="#d47b45" stroke-width="3" stroke-linecap="round"/>
+  <text x="850" y="694" class="sans muted" font-size="14">TORQ COMPILATION</text>
+  <path d="M1005 689H1220" stroke="#3979a8" stroke-width="3" stroke-linecap="round"/>
+  <text x="1252" y="694" class="sans muted" font-size="14">RUNTIME</text>
+  <path d="M1322 689H1518" stroke="#167d73" stroke-width="3" stroke-linecap="round"/>
+</svg>
