@@ -15,19 +15,17 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 from zipfile import ZipFile
 
 import cv2
 import numpy as np
 import pytest
-from ultralytics import YOLO
-from ultralytics.data import utils as data_utils
-from ultralytics.utils import ROOT, YAML, checks
+from ultralytics.utils import ROOT, YAML
 from ultralytics.utils.downloads import safe_download
 
 from torq.testing.sim_compile_only import compile_only_on_sim
 from torq.testing.yolo import bbox_iou, fixture_data, letterbox
+from torq.testing.yolo_litert_export import export_int8_litert
 from torq.testing.versioned_fixtures import (
     content_hash,
     versioned_cached_data_fixture,
@@ -229,11 +227,8 @@ def yolo_ultra_int8_tflite(request, versioned_file, pt_filename, yolo_ultra_pt_f
             archive.extractall(export_dir)
         calib_yaml = export_dir / "coco8.yaml"
         YAML.save(calib_yaml, dict(yolo_ultra_calib_data, path=str(export_dir / "coco8")))
-        model = YOLO(str(pt))
-        with patch.object(checks, "AUTOINSTALL", False), patch.object(data_utils, "check_font"):
-            exported = Path(model.export(format="litert", quantize=8, data=str(calib_yaml),
-                                         imgsz=input_size))
-        shutil.copyfile(exported, versioned_file)
+        # in a child process on macOS (see yolo_litert_export)
+        export_int8_litert(pt, calib_yaml, input_size, versioned_file)
 
 
 def _rewrite_stablehlo_constants(mlir_text):
