@@ -426,7 +426,7 @@ FPGA job, give the case the ``not_fpga_ci`` marker. For Keras cases, add its nam
 |---|---|
 | A runtime profile of each test | ``--torq-runtime-profiling-output-dir DIR`` |
 | The time of each compiler pass | ``--torq-compile-time-profiling-output-dir DIR`` |
-| Where the time of each test goes (compile, reference, run) | ``--torq-step-timings FILE`` |
+| Where the time and the memory of each test go (compile, reference, run) | ``--torq-step-timings FILE`` |
 
 On an Astra Machina board, add ``--update-astra-runtime`` to the runtime profile to also get a
 summary at the end of the session:

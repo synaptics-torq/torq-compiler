@@ -89,7 +89,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--torq-runtime-runs N``, ``--torq-runtime-runs-timing median\|min`` | On a board (Astra Machina, emulated, or the FPGA), run each model N times (default 1): the first run is a warm-up, and each timing is the median (default) or the minimum of the other runs. The trace is the one of the fastest run. CI uses 10 runs and the median on Astra Machina, and 3 runs and the minimum on the FPGA, where a slow host stretches single runs |
 | ``--torq-runtime-profiling-output-dir DIR`` | Save a runtime profile of each test |
 | ``--torq-compile-time-profiling-output-dir DIR`` | Save the time of each compiler pass of each test |
-| ``--torq-step-timings FILE`` | Save where the time of each test goes, and print the slowest tests |
+| ``--torq-step-timings FILE`` | Save where the time of each test goes, and its peak memory (resident memory of the worker and of the processes it starts, per step and per test, with ``psutil``), and print the slowest tests and those with the highest memory |
 | ``--tflite-layer-test-generate-full-model-only`` | TFLite model tests: only the full models, not their layers |
 
 ## Files
