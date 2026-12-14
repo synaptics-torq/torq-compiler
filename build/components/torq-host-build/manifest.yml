@@ -1,0 +1,45 @@
+type: archive
+
+sccache: true
+
+secrets:
+  aws_access_key_id: AWS_ACCESS_KEY_ID
+  aws_secret_access_key: AWS_SECRET_ACCESS_KEY
+  aws_session_token: AWS_SESSION_TOKEN
+
+artifacts:
+  torq-host-build: .component-build/torq-host-build/torq-host-build.tgz
+  torq-rt-cm: .component-build/torq-host-build/torq-rt-cm.tgz
+  torq-compiler-wheel: .component-build/torq-host-build/package.tgz
+  torq-runtime-wheel: .component-build/torq-host-build/runtime-wheel/package.tgz
+
+docker_image:
+  type: component
+  name: docker-image-builder
+
+dependencies:
+  - mpact
+
+submodules:
+  - third_party/iree
+  - third_party/iree/third_party/benchmark
+  - third_party/iree/third_party/flatcc
+  - third_party/iree/third_party/googletest
+  - third_party/iree/third_party/llvm-project
+  - third_party/iree/third_party/stablehlo
+  - third_party/iree/third_party/torch-mlir
+  - third_party/iree/third_party/tracy
+
+sources:
+  - CMakeLists.txt
+  - iree_compiler_plugin.cmake
+  - iree_runtime_plugin.cmake
+  - compiler
+  - runtime
+  - python
+  - third_party
+  - third_party/iree/integrations/tensorflow/python_projects/iree_tf
+  - scripts/configure_build.sh
+  - scripts/build-wheel.sh
+  - scripts/format-code
+  - .clang-format

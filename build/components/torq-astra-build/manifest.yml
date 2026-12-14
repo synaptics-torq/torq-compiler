@@ -1,0 +1,45 @@
+type: archive
+
+secrets:
+  aws_access_key_id: AWS_ACCESS_KEY_ID
+  aws_secret_access_key: AWS_SECRET_ACCESS_KEY
+  aws_session_token: AWS_SESSION_TOKEN
+
+artifacts:
+  torq-astra-build: .component-build/torq-astra-build/torq-astra-build.tgz
+  torq-astra-release: .component-build/torq-astra-build/torq-astra-release.tgz
+  torq-astra-runtime-wheel: .component-build/torq-astra-build/package.tgz
+
+docker_image:
+  type: component
+  name: docker-image-builder-astra
+
+dependencies:
+  - iree-host-build-tools
+  - ko-dependencies
+
+submodules:
+  - third_party/iree
+  - third_party/iree/third_party/benchmark
+  - third_party/iree/third_party/flatcc
+  - third_party/iree/third_party/googletest
+  - third_party/iree/third_party/llvm-project
+  - third_party/iree/third_party/stablehlo
+  - third_party/iree/third_party/torch-mlir
+  - third_party/iree/third_party/tracy
+
+sources:
+  - CMakeLists.txt
+  - iree_compiler_plugin.cmake
+  - iree_runtime_plugin.cmake
+  - compiler
+  - runtime
+  - python
+  - third_party
+  - third_party/iree/runtime/bindings/python
+  - scripts/configure_soc_build.sh
+  - scripts/setup_soc_ko_build_deps.sh
+  - scripts/build-wheel.sh
+  - scripts/package_astra_release.sh
+  - scripts/kernel.gitlink
+  - scripts/driver.gitlink

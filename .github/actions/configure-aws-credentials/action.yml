@@ -1,50 +1,42 @@
-description: Select AWS role and configure AWS credentials
+description: Select Forge configuration and configure AWS credentials
 
 inputs:
-  aws_region:
-    description: AWS region for credentials configuration
+  forge_config_protected:
+    description: Protected Forge configuration JSON with role_arn and aws_region
     required: true
-  protected_role_arn:
-    description: IAM role ARN used for protected refs
-    required: true
-  non_protected_role_arn:
-    description: IAM role ARN used for non-protected refs
+  forge_config_wip:
+    description: WIP Forge configuration JSON with role_arn and aws_region
     required: true
 
 outputs:
-  protected_role:
-    description: Was the protected role selected (true/false)
-    value: ${{ steps.select-role.outputs.protected_role }}
+  forge_config:
+    description: Forge configuration for the selected role
+    value: ${{ steps.select-role.outputs.forge_config }}
 
 runs:
   using: composite
   steps:
-    - name: Select role to assume
+    - name: Select Forge configuration
       id: select-role
       shell: bash
+      env:
+        FORGE_CONFIG_PROTECTED: ${{ inputs.forge_config_protected }}
+        FORGE_CONFIG_WIP: ${{ inputs.forge_config_wip }}
       run: |
-        if [[ "${{ github.event_name }}" == "push" ]]; then
-          SELECTED_ROLE="${{ inputs.protected_role_arn }}"
-          PROTECTED_ROLE=true
-        elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-          if [[ "${{ github.ref }}" == "refs/heads/main" || "${{ github.ref }}" == refs/heads/v* || "${{ github.ref }}" == refs/tags/v* ]]; then
-            SELECTED_ROLE="${{ inputs.protected_role_arn }}"
-            PROTECTED_ROLE=true
-          else
-            SELECTED_ROLE="${{ inputs.non_protected_role_arn }}"
-            PROTECTED_ROLE=false
-          fi
+        if [[ "$GITHUB_EVENT_NAME" == "push" ||
+              ( "$GITHUB_EVENT_NAME" == "workflow_dispatch" &&
+                ( "$GITHUB_REF" == "refs/heads/main" || "$GITHUB_REF" == refs/heads/v* || "$GITHUB_REF" == refs/tags/v* ) ) ]]; then
+          FORGE_CONFIG="$FORGE_CONFIG_PROTECTED"
+          CONFIG_VARIABLE=FORGE_CONFIG_PROTECTED
         else
-          SELECTED_ROLE="${{ inputs.non_protected_role_arn }}"
-          PROTECTED_ROLE=false
+          FORGE_CONFIG="$FORGE_CONFIG_WIP"
+          CONFIG_VARIABLE=FORGE_CONFIG_WIP
         fi
 
-        echo "role_arn=${SELECTED_ROLE}" >> "$GITHUB_OUTPUT"
-        echo "protected_role=${PROTECTED_ROLE}" >> "$GITHUB_OUTPUT"
-        echo "Selected role ${SELECTED_ROLE} for event ${{ github.event_name }} on ref ${{ github.ref }}"
+        echo "forge_config=$FORGE_CONFIG" >> "$GITHUB_OUTPUT"
 
     - name: Configure AWS Credentials
       uses: aws-actions/configure-aws-credentials@v6
       with:
-        aws-region: ${{ inputs.aws_region }}
-        role-to-assume: ${{ steps.select-role.outputs.role_arn }}
+        aws-region: ${{ fromJSON(steps.select-role.outputs.forge_config).aws_region }}
+        role-to-assume: ${{ fromJSON(steps.select-role.outputs.forge_config).role_arn }}

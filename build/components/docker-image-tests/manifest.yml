@@ -1,0 +1,10 @@
+type: docker_image
+dockerfile: build/components/docker-image-tests/Dockerfile
+
+# staged in the build context as docker-artifacts/<component>.tar.gz
+dependencies:
+  - qemu
+  - astra-image
+
+sources:
+  - requirements.txt

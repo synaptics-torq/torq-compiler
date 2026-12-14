@@ -66,9 +66,30 @@ jobs:
           # so we need to clear the slot before running our tests to ensure a clean state
           fpga-clear-local-image -S 0
 
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Create Forge artifact manifest
+        id: forge_manifest
+        run: |
+          manifest_file=$(mktemp)
+          trap 'rm -f "$manifest_file"' EXIT
+          torq-forge check --artifact-manifest "$manifest_file" \
+            docker-image-tests torq-host-build torq-turbine-wheel torq-astra-build
+          echo "manifest=$(jq -c . "$manifest_file")" >> "$GITHUB_OUTPUT"
+
       - name: Setup testing environment
         uses: ./.github/actions/tests
         with:
+          manifest: ${{ steps.forge_manifest.outputs.manifest }}
           app_id: ${{ vars.CI_APP_ID }}
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}

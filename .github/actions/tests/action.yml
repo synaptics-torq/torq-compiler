@@ -2,14 +2,14 @@ description: Run Torq compiler tests
 
 inputs:
 
-  release_run_id:
-    description: 'Run ID of the artifact with the built release'
-    default: ${{ github.run_id }}
-    required: true
-
   hf_token:
     description: 'HuggingFace Token'
     required: true
+
+  manifest:
+    description: 'JSON manifest of the x86 artifacts exported by the build workflow'
+    required: false
+    default: ''
 
   pytest_args:
     description: 'Arguments to pass to pytest'
@@ -121,14 +121,6 @@ inputs:
     required: false
     default: "false"
 
-  wheels_stores:
-    description: >-
-      S3 prefixes, separated by spaces, where the build job copied the torq wheels of a run, under
-      <prefix>/<run id>/ (see build-torq.yml), tried in order. The wheels are downloaded from the
-      GitHub artifacts when none has them (or the AWS CLI is missing).
-    required: false
-    default: ''
-
 runs:
   using: "composite"
   steps:
@@ -201,67 +193,15 @@ runs:
 
         python -m pip install -r "$REQ_FILE"
 
-    - name: Download the wheels from S3
-      id: wheels_s3
-      if: ${{ inputs.release_run_id != 'none' && inputs.wheels_stores != '' }}
-      shell: bash
-      env:
-        WHEELS_STORES: ${{ inputs.wheels_stores }}
-        RUN_ID: ${{ inputs.release_run_id }}
-      run: |
-        # the same wheels as the GitHub artifacts below, in the AWS region of the runners: faster
-        command -v aws > /dev/null || { echo "No AWS CLI: the wheels come from the GitHub artifacts"; exit 0; }
-        for store in $WHEELS_STORES; do
-          rm -rf wheels
-          if aws s3 cp --recursive --only-show-errors "$store/$RUN_ID/" wheels/ &&
-             ls wheels/torq_compiler-*.whl wheels/torq_runtime-*.whl wheels/torq_turbine-*.whl > /dev/null 2>&1; then
-            echo "Wheels from $store/$RUN_ID:"; ls -l wheels
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-        done
-        rm -rf wheels
-        echo "The wheels of run $RUN_ID aren't in $WHEELS_STORES: they come from the GitHub artifacts"
-
-    - name: Download the host compiler wheel
-      uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
+    - name: Fetch the built wheels and torq_rt_cm
+      uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
       with:
-        run-id: ${{ inputs.release_run_id }}
-        name: host-compiler-wheel
-        path: wheels
-        github-token: ${{ steps.generate_token.outputs.token }}
-
-    - name: Download the host runtime wheel
-      uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
-      with:
-        run-id: ${{ inputs.release_run_id }}
-        name: host-runtime-wheel
-        path: wheels
-        github-token: ${{ steps.generate_token.outputs.token }}
-
-    - name: Download the host turbine wheel
-      uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' && steps.wheels_s3.outputs.found != 'true' }}
-      with:
-        run-id: ${{ inputs.release_run_id }}
-        name: host-turbine-wheel
-        path: wheels
-        github-token: ${{ steps.generate_token.outputs.token }}
-
-    - name: Download torq-cm-rt
-      uses: actions/download-artifact@v8
-      if: ${{ inputs.release_run_id != 'none' }}
-      with:
-        run-id: ${{ inputs.release_run_id }}
-        name: torq-rt-cm
-        path: ${{ github.workspace }}
-
-    - name: Restoring permissions for torq-rt-cm
-      shell: bash
-      run: |
-        chmod +x torq_rt_cm
+        manifest: ${{ inputs.manifest }}
+        artifacts: |
+          torq-host-build:torq-compiler-wheel wheels extract
+          torq-host-build:torq-runtime-wheel wheels extract
+          torq-turbine-wheel wheels extract
+          torq-host-build:torq-rt-cm . extract
 
     - name: Setup python virtualenv with release files
       shell: bash
@@ -275,12 +215,13 @@ runs:
         $(pwd)/extras/python
         EOF
 
-    - name: Download astra release
+    - name: Fetch astra release
       if: ${{ inputs.use_bench == 'true' && inputs.bench_backend != 'sr-cli' }}
-      uses: actions/download-artifact@v8
+      uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
       with:
-        run-id: ${{ inputs.release_run_id }}
-        name: astra-sl-release
+        manifest: ${{ inputs.manifest }}
+        artifacts: |
+          torq-astra-build:torq-astra-release . name=astra-release.tar.gz
 
     - name: Extract astra release
       if: ${{ inputs.use_bench == 'true' && inputs.bench_backend != 'sr-cli' }}
@@ -320,6 +261,7 @@ runs:
         cat "$RUNNER_TEMP/emulators.out" >> "$GITHUB_OUTPUT"
 
     - name: Setup bench
+      id: setup_bench
       if: ${{ inputs.use_bench == 'true' }}
       shell: bash
       env:
@@ -367,7 +309,6 @@ runs:
         TORQ_PERF_BATCH_NAME: ${{ inputs.batch_name }}
         S3_HF_CACHE_BUCKET_NAME: ${{ inputs.s3_hf_cache_bucket }}
         S3_HF_CACHE_DIR: ${{ inputs.s3_hf_cache_dir }}
-        TORQ_RT_CM: ${{ github.workspace }}/torq_rt_cm
         TORQ_TEST_AWS_FPGA_EMULATED: ${{ inputs.start_emulators == 'true' && inputs.aws_fpga_chip != '' && '1' || '' }}
         JENKINS_USER: ${{ inputs.jenkins_user }}
         JENKINS_API_TOKEN: ${{ inputs.jenkins_api_token }}
@@ -376,6 +317,12 @@ runs:
       run: |            
 
         set -x        
+
+        export TORQ_RT_CM="$GITHUB_WORKSPACE/torq_rt_cm"
+        if [[ ! -x "$TORQ_RT_CM" ]]; then
+          echo "::error::C model runtime not found or not executable: $TORQ_RT_CM"
+          exit 1
+        fi
 
         if [[ ${{ inputs.use_bench }} == 'true' ]]; then
           CONTROL_PARAMS="--torq-bench-control-file bench-control.json"
@@ -407,7 +354,7 @@ runs:
         fi
 
     - name: Release bench
-      if: ${{ inputs.use_bench == 'true'  && always() }}
+      if: ${{ always() && inputs.use_bench == 'true' && (steps.setup_bench.outcome == 'success' || steps.setup_bench.outcome == 'failure' || steps.setup_bench.outcome == 'cancelled') }}
       shell: bash
       env:
         PYTHONUNBUFFERED: 1

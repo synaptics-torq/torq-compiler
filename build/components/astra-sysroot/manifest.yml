@@ -1,0 +1,10 @@
+type: archive
+artifact: .component-build/astra-sysroot/astra-sysroot.tgz
+
+docker_image:
+  type: component
+  name: astra-image-image
+
+sources:
+  - scripts/astra_toolchain.env
+  - scripts/setup_astra_sysroot.sh

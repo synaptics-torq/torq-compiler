@@ -1,0 +1,18 @@
+type: archive
+secrets:
+  linux_kernel_ssh_key: LINUX_KERNEL_SSH_KEY
+passthrough_environment:
+  - LINUX_REPO_URL
+  - LINUX_DRIVER_REPO_URL
+  - LINUX_KERNEL_SSH_OPTIONS
+  - LINUX_KERNEL_SSH_HOST_KEY
+artifact: .component-build/ko-dependencies/syna-kernel-artifacts.tgz
+
+docker_image:
+  type: component
+  name: ko-dependencies-image
+
+sources:
+  - scripts/setup_soc_ko_build_deps.sh
+  - scripts/kernel.gitlink
+  - scripts/driver.gitlink

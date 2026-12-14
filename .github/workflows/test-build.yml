@@ -4,10 +4,8 @@ on:
   
   workflow_call:
     inputs:
-      docker_image_tests_name:
-        required: true
-        type: string
-      docker_image_fpga_tests_name:
+      manifest:
+        description: JSON manifest of the x86 artifacts exported by the build workflow
         required: true
         type: string
       test_cmodel:
@@ -42,8 +40,6 @@ on:
 permissions:
   id-token: write # used to assume AWS roles
   contents: read  
-  packages: write
-  attestations: write
   
 defaults:
   run:
@@ -53,10 +49,11 @@ jobs:
 
   test_cmodel:
     name: Test with C model
-    if: ${{ inputs.test_cmodel }}
+    if: ${{ !failure() && !cancelled() && inputs.test_cmodel }}
     uses: ./.github/workflows/test-cmodel.yml
     with:
-      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
+      image_name: ${{ fromJSON(inputs.manifest)['docker-image-tests'].image }}
+      manifest: ${{ inputs.manifest }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -68,7 +65,8 @@ jobs:
     if: ${{ !failure() && !cancelled() && inputs.test_aws_fpga }}
     uses: ./.github/workflows/test-aws-fpga.yml
     with:
-      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
+      image_name: ${{ fromJSON(inputs.manifest)['docker-image-tests'].image }}
+      manifest: ${{ inputs.manifest }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -80,7 +78,8 @@ jobs:
     if: ${{ !failure() && !cancelled() && inputs.test_astra_machina_sl }}
     uses: ./.github/workflows/test-astra-machina-sl.yml
     with:
-      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
+      image_name: ${{ fromJSON(inputs.manifest)['docker-image-tests'].image }}
+      manifest: ${{ inputs.manifest }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -93,7 +92,8 @@ jobs:
     if: ${{ !failure() && !cancelled() && inputs.test_astra_machina_sr }}
     uses: ./.github/workflows/test-astra-machina-sr.yml
     with:
-      docker_image_tests_name: ${{ inputs.docker_image_tests_name }}
+      image_name: ${{ fromJSON(inputs.manifest)['docker-image-tests'].image }}
+      manifest: ${{ inputs.manifest }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -105,6 +105,8 @@ jobs:
     name: Test torq-lab
     if: ${{ inputs.test_torq_lab }}
     uses: ./.github/workflows/test-torq-lab.yml
+    with:
+      manifest: ${{ inputs.manifest }}
 
   mark-complete:
     name: Notify dashboard

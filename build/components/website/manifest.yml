@@ -1,0 +1,9 @@
+type: archive
+artifact: .component-build/website/website.tgz
+
+docker_image:
+  type: hub
+  tag: ghcr.io/syna-astra-dev/synaptics-sphinx-theme/builder:latest
+
+sources:
+  - doc

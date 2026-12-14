@@ -6,9 +6,15 @@ name: Test torq-lab
 
 on:
   workflow_call:
+    inputs:
+      manifest:
+        description: JSON manifest of the x86 artifacts exported by the build workflow
+        required: true
+        type: string
 
 permissions:
   contents: read
+  id-token: write
 
 defaults:
   run:
@@ -29,13 +35,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Download compiler wheel
-        # Same-run artifact uploaded by the build job; download by name (no token
-        # or actions:read scope required).
-        uses: actions/download-artifact@v8
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
         with:
-          name: host-compiler-wheel
-          path: wheels
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Fetch cached artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ inputs.manifest }}
+          artifacts: |
+            torq-host-build:torq-compiler-wheel wheels extract
 
       - name: Verify wheel packaging (torq.lab + torq.gen_config, testing/utils excluded)
         run: |

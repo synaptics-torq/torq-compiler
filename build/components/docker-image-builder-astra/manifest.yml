@@ -1,0 +1,9 @@
+type: docker_image
+dockerfile: build/components/docker-image-builder-astra/Dockerfile
+
+sources:
+  - scripts/astra_toolchain.env
+  - scripts/install_astra_dependencies.sh
+  - scripts/install_toolchain.sh
+  - scripts/configure_astra_python.sh
+  - requirements_astra.txt

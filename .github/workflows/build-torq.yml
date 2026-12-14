@@ -3,469 +3,346 @@ name: Build compiler and runtime
 on:
   workflow_call:
     inputs:
-      push:
-        description: Push the built docker images to the registry
-        required: false
-        default: 'false'
-        type: string
-
+      release:
+        description: Whether the build is for a release
+        type: boolean
+        default: false
     outputs:
-      docker_image_tests_name:
-        description: Docker image for C model and Astra tests
-        value: ${{ jobs.docker_image_tests.outputs.image_name }}
-      docker_image_fpga_tests_name:
-        description: Docker image for FPGA tests
-        value: ${{ jobs.docker_image_fpga_tests.outputs.image_name }}
-
+      x86:
+        description: >-
+          JSON object mapping each x86 component to its source hash, artifact
+          hashes and, for Docker images, the ECR reference ("image")
+        value: ${{ jobs.build_x86.outputs.x86 || jobs.detect.outputs.x86 }}
+      macos:
+        description: JSON object mapping each macOS component to its source and artifact hashes
+        value: ${{ jobs.build_macos.outputs.macos || jobs.detect.outputs.macos }}
     secrets:
-      HF_TOKEN:
-        required: true
       LINUX_KERNEL_SSH_KEY:
         required: true
 
 permissions:
   contents: read
-  id-token: write  
-  packages: write
-  attestations: write
+  id-token: write
 
-defaults:
-  run:
-    shell: bash
+env:
+  PYTHONUNBUFFERED: "1"
 
 jobs:
 
-  docker_image_builder:
-    name: Create Builder docker
-    uses: ./.github/workflows/build-docker-image-builder.yml
-    with:
-      push: ${{ inputs.push }}
-
-  build_mpact:
-    name: Build Mpact
-    uses: ./.github/workflows/build-mpact.yml
-    needs: [docker_image_builder]
-    with:
-      target: ubuntu-24.04
-      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
-
-  build_qemu:
-    name: Build QEMU
-    needs: [docker_image_builder, build_mpact]
-    uses: ./.github/workflows/build-qemu.yml
-    with:
-      target: ubuntu-24.04
-      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
-      mpact_key: ${{ needs.build_mpact.outputs.cache_key }}
-      mpact_path: ${{ needs.build_mpact.outputs.path }}
-  
-  build_mpact_macos:
-    name: Build Mpact for macOS
-    #if: ${{ inputs.push == 'true' }}
-    uses: ./.github/workflows/build-mpact.yml
-    with:
-      target: macos-26
-
-  build_qemu_macos:
-    name: Build QEMU for ARM macOS
-    needs: build_mpact_macos
-    #if: ${{ inputs.push == 'true' }}
-    uses: ./.github/workflows/build-qemu.yml
-    with:
-      target: macos-26
-      mpact_key: ${{ needs.build_mpact_macos.outputs.cache_key }}
-      mpact_path: ${{ needs.build_mpact_macos.outputs.path }}
-   
-  build_ko_dependencies:
-    name: Build KO dependencies
-    uses: ./.github/workflows/build-ko-dependencies.yml
-    needs: [docker_image_builder]
-    with:
-      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
-    secrets:
-      LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
-
-  build_astra_sysroot:
-    name: Build Astra sysroot
-    uses: ./.github/workflows/build-astra-sysroot.yml
-    with:
-      retention-days: ${{ inputs.push == 'true' && 30 || 1 }}
-
-  build_astra_image:
-    name: Build Astra SL qemu image
-    uses: ./.github/workflows/build-astra-image.yml
-    needs: [docker_image_builder]
-    with:
-      image_name: ${{ needs.docker_image_builder.outputs.image_name }}
-    secrets:
-      LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
-
-  docker_image_tests:
-    name: Build test docker
-    needs: [build_qemu, build_astra_image]
-    uses: ./.github/workflows/build-docker-image-tests.yml
-    with:
-      push: ${{ inputs.push }}
-      qemu_key: ${{ needs.build_qemu.outputs.cache_key }}
-      qemu_path: ${{ needs.build_qemu.outputs.path }}
-      astra_image_key: ${{ needs.build_astra_image.outputs.cache_key }}
-      astra_image_path: ${{ needs.build_astra_image.outputs.path }}
-
-  docker_image_fpga_tests:
-    name: Build FPGA test docker
-    needs: [build_qemu, build_astra_image]
-    uses: ./.github/workflows/build-docker-image-fpga-tests.yml
-    with:
-      push: ${{ inputs.push }}
-      qemu_key: ${{ needs.build_qemu.outputs.cache_key }}
-      qemu_path: ${{ needs.build_qemu.outputs.path }}
-      astra_image_key: ${{ needs.build_astra_image.outputs.cache_key }}
-      astra_image_path: ${{ needs.build_astra_image.outputs.path }}
-
-  build_docs:
-    name: Build documentation
-    uses: ./.github/workflows/build-docs.yml
-
-  upload_macos_libs:
-    name: Upload macOS libs
-    #if: ${{ inputs.push == 'true' }}
-    needs: [build_mpact_macos, build_qemu_macos]
+  detect:
+    name: Detect artifacts to rebuild
     runs-on: ubuntu-24.04
-
+    outputs:
+      x86: ${{ steps.detect.outputs.x86 }}
+      macos: ${{ steps.detect.outputs.macos }}
+      x86_misses: ${{ steps.detect.outputs.x86_misses }}
+      macos_misses: ${{ steps.detect.outputs.macos_misses }}
     steps:
-      - name: Download mpact simulation library from cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ needs.build_mpact_macos.outputs.path }}
-          key: ${{ needs.build_mpact_macos.outputs.cache_key }}
-          fail-on-cache-miss: true
-          enableCrossOsArchive: true
-
-      - name: Upload mpact
-        uses: actions/upload-artifact@v7
-        with:
-          name: mpact-macos
-          path: ${{ needs.build_mpact_macos.outputs.path }}
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-      - name: Download qemu for macOS from cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ needs.build_qemu_macos.outputs.path }}
-          key: ${{ needs.build_qemu_macos.outputs.cache_key }}
-          fail-on-cache-miss: true
-          enableCrossOsArchive: true
-
-      - name: Upload qemu for macOS
-        uses: actions/upload-artifact@v7
-        with:
-          name: qemu-macos
-          path: ${{ needs.build_qemu_macos.outputs.path }}
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-  build:
-    name: Build compiler and runtime
-    needs: [docker_image_builder, build_mpact, build_qemu, build_astra_image]
-
-    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
-
-    container:
-      image: ${{ needs.docker_image_builder.outputs.image_name }}
-
-    env:
-      SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-      SCCACHE_REGION: ${{ vars.AWS_REGION }}
-      SCCACHE_S3_KEY_PREFIX: clang-build
-
-    timeout-minutes: 50
-
-    steps:
-
-      - name: Make cached checkout visible to workflow
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # actions/checkout and uses keyword can only access files within the current workflow workspace
-          ln -s /workspace/code .
-
-          # ensure the github token is used by the checkout action for all operations (the action cannot handle this
-          # because it assumes the checkout is not a symlink in the way it sets up authentication)
-          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          git config --global "http.https://github.com/.extraheader" "AUTHORIZATION: basic $AUTH"
-
-      - name: Update checkout
+      - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          path: code
-          lfs: true
-
-      # local actions are resolved by the runner on the host, where the "code" symlink is dangling
-      - name: Make local actions visible to workflow
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/.github"
-          cp -r /workspace/code/.github/actions "$GITHUB_WORKSPACE/.github/actions"
-
-      - name: Update required submodules
-        working-directory: /workspace/code
-        run: |
-          bash scripts/checkout_submodules.sh
-
-      - name: Download Astra SL image from cache        
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ needs.build_astra_image.outputs.path }}
-          key: ${{ needs.build_astra_image.outputs.cache_key }}
-          fail-on-cache-miss: true
-
-      - name: Upload Astra SL image
-        uses: actions/upload-artifact@v7
-        with:
-          name: astra-sl-image
-          path: ${{ needs.build_astra_image.outputs.path }}
-          compression-level: 0
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
 
       - name: Configure AWS credentials
+        id: forge
         uses: ./.github/actions/configure-aws-credentials
-        id: configure-aws-credentials
         with:
-          aws_region: ${{ vars.AWS_REGION }}
-          protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
-          non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
 
-      - name: Download mpact simulation library from cache
-        uses: actions/cache/restore@v5
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
         with:
-          path: ${{ needs.build_mpact.outputs.path }}
-          key: ${{ needs.build_mpact.outputs.cache_key }}
-          fail-on-cache-miss: true
-          enableCrossOsArchive: true
+          config: ${{ steps.forge.outputs.forge_config }}
 
-      - name: Uncompress mpact simulation library
-        run: |
-          mkdir -p /workspace/code/third_party/coralnpu-mpact/x86_64-Linux
-          tar -xzf ${{ needs.build_mpact.outputs.path }} --strip-components=1 -C /workspace/code/third_party/coralnpu-mpact/x86_64-Linux
-
-      - name: Download qemu from cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ needs.build_qemu.outputs.path }}
-          key: ${{ needs.build_qemu.outputs.cache_key }}
-          fail-on-cache-miss: true
-
-      - name: Uncompress qemu
-        run: |
-          tar -xzf "${{ needs.build_qemu.outputs.path }}" -C /workspace
-          echo "/workspace/qemu/bin" >> "$GITHUB_PATH"
-
-      - name: Configure build for host
-        working-directory: /workspace/code
-        run: |
-          ./scripts/configure_build.sh /workspace/build
-
-      - name: Build for host
-        working-directory: /workspace/build
+      - name: Detect cache misses
+        id: detect
         env:
-          SCCACHE_SERVER_UDS: ${{github.workspace}}/sccache.sock
+          DISABLE_TESTS: ${{ vars.DISABLE_TESTS }}
         run: |
-          sccache --start-server
-          cmake --build . --target torq
-          sccache --show-stats
+          components=(torq-host-build torq-astra-build torq-turbine-wheel user-manual website mpact qemu astra-image astra-sysroot ko-dependencies)
+          if [[ "$DISABLE_TESTS" != true ]]; then
+            components+=(docker-image-tests docker-image-fpga-tests)
+          fi
+          macos_components=(mpact-macos qemu-macos)
 
-      - name: Compute wheel version variable
-        id: vars
-        uses: ./.github/actions/wheel-version
-        with:
-          workdir: /workspace/code
+          echo "Checking Forge cache for all components..."
+          results_file=$(mktemp)
+          summary_file=$(mktemp)
+          trap 'rm -f "$results_file" "$summary_file"' EXIT
+          if ! torq-forge check \
+            --artifact-manifest "$results_file" \
+            --pretty-summary "$summary_file" \
+            "${components[@]}" "${macos_components[@]}"; then
+            echo "::error::Forge cache lookup failed"
+            exit 1
+          fi
+          results=$(<"$results_file")
 
-      - name: Build runtime wheels
-        working-directory: /workspace/code
-        env:
-          TORQ_WHEEL_VERSION: ${{ steps.vars.outputs.wheel_version }}
-        run: |          
-          source /workspace/venv/bin/activate
-          ./scripts/build_runtime_wheel.sh /workspace/build
+          # Split the results by platform and verify every requested component was reported.
+          x86=$(jq -c --argjson names "$(printf '%s\n' "${components[@]}" | jq -R . | jq -sc .)" \
+            'with_entries(select(.key as $k | $names | index($k)))' <<< "$results")
+          macos=$(jq -c --argjson names "$(printf '%s\n' "${macos_components[@]}" | jq -R . | jq -sc .)" \
+            'with_entries(select(.key as $k | $names | index($k)))' <<< "$results")
+          if [[ $(jq length <<< "$x86") != ${#components[@]} ||
+                $(jq length <<< "$macos") != ${#macos_components[@]} ]]; then
+            echo "::error::Unexpected or incomplete Forge cache lookup results"
+            exit 1
+          fi
 
-      - name: Upload runtime wheels
-        id: upload_runtime_wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: host-runtime-wheel
-          path: /workspace/code/dist/torq_runtime-*.whl
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
+          x86_misses=$(jq -r 'to_entries | map(select(.value.hit | not) | .key) | join(" ")' <<< "$x86")
+          macos_misses=$(jq -r 'to_entries | map(select(.value.hit | not) | .key) | join(" ")' <<< "$macos")
+          echo "Forge cache misses (x86): ${x86_misses:-none}"
+          echo "Forge cache misses (macOS): ${macos_misses:-none}"
 
-      - name: Build compiler wheel
-        working-directory: /workspace/code
-        env:
-          TORQ_WHEEL_VERSION: ${{ steps.vars.outputs.wheel_version }}
-        run: |          
-          source /workspace/venv/bin/activate
-          ./scripts/build_compiler_wheel.sh /workspace/build
+          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload compiler wheel
-        id: upload_compiler_wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: host-compiler-wheel
-          path: /workspace/code/dist/torq_compiler-*.whl
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
+          {
+            echo "x86=$x86"
+            echo "macos=$macos"
+            echo "x86_misses=$x86_misses"
+            echo "macos_misses=$macos_misses"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Build torq-turbine wheel
-        working-directory: /workspace/code
-        env:
-          TORQ_WHEEL_VERSION: ${{ steps.vars.outputs.wheel_version }}
-        run: |
-          source /workspace/venv/bin/activate
-          ./scripts/build_turbine_wheel.sh
-
-      - name: Upload torq-turbine wheel
-        id: upload_turbine_wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: host-turbine-wheel
-          path: /workspace/code/dist/torq_turbine-*.whl
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-      # the test jobs download the wheels from S3, in the AWS region of the runners, faster than the
-      # GitHub artifacts above (87 MB of compiler wheel took them 37 to 45 s); they fall back to the
-      # artifacts (wheels_stores of .github/actions/tests). Pushes to main write to ARTIFACT_BUCKET,
-      # the others to WIP_ARTIFACT_BUCKET; both expire their objects after 7 days. A re-run of this
-      # job in the same workflow run (same run_id) builds wheels with another version: remove the
-      # wheels of the earlier attempt first, or the test jobs get two versions and pip fails
-      - name: Copy the wheels to S3
-        continue-on-error: true
-        working-directory: /workspace/code/dist
-        env:
-          WHEELS_URL: s3://${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET }}/ci-wheels/${{ github.run_id }}
-        run: |
-          aws s3 rm --recursive --only-show-errors "$WHEELS_URL/"
-          for wheel in torq_runtime-*.whl torq_compiler-*.whl torq_turbine-*.whl; do
-            aws s3 cp --only-show-errors "$wheel" "$WHEELS_URL/$wheel"
-          done
-
-      - name: Upload mpact simulation library
-        uses: actions/upload-artifact@v7
-        with:
-          name: mpact-libs
-          path: ${{ needs.build_mpact.outputs.path }}
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-      - name: Upload qemu
-        uses: actions/upload-artifact@v7
-        with:
-          name: qemu
-          path: ${{ needs.build_qemu.outputs.path }}
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-      - name: Upload torq_rt_cm
-        uses: actions/upload-artifact@v7
-        with:
-          name: torq-rt-cm
-          path: /workspace/build/third_party/torq-hw/rt/torq_rt_cm
-          retention-days: ${{ inputs.push == 'true' && 30 || 2 }}
-
-      - name: Upload mpact
-        uses: actions/upload-artifact@v7
-        if: ${{ inputs.push }}
-        with:
-          name: mpact
-          path: ${{ needs.build_mpact.outputs.path }}
-          retention-days: 10
-
-  docker_image_builder_astra:
-    name: Create Astra Builder docker
-    uses: ./.github/workflows/build-docker-image-builder-astra.yml
-    with:
-      push: ${{ inputs.push }}
-
-  build_astra:
-    name: Build Astra machina
-    needs: [docker_image_builder_astra, build_ko_dependencies]
-
+  build_x86:
+    name: Build x86 artifacts
+    needs: detect
+    if: needs.detect.outputs.x86_misses != ''
     runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
-
-    container:
-      image: ${{ needs.docker_image_builder_astra.outputs.image_name }}
-
+    timeout-minutes: 50
+    outputs:
+      x86: ${{ steps.manifest.outputs.x86 }}
     steps:
-
-      - name: Make cached checkout visible to workflow
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ln -s /workspace/code .
-
-          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          git config --global "http.https://github.com/.extraheader" "AUTHORIZATION: basic $AUTH"
-
-      - name: Update checkout
+      - name: Checkout repository
         uses: actions/checkout@v6
         with:
-          path: code
           lfs: true
 
-      # local actions are resolved by the runner on the host, where the "code" symlink is dangling
-      - name: Make local actions visible to workflow
+      - name: Setup Python virtual environment
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.github"
-          cp -r /workspace/code/.github/actions "$GITHUB_WORKSPACE/.github/actions"
+          python3 -m venv "$RUNNER_TEMP/torq-forge-venv"
+          source "$RUNNER_TEMP/torq-forge-venv/bin/activate"
+          echo "VIRTUAL_ENV=$VIRTUAL_ENV" >> "$GITHUB_ENV"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
 
-      - name: Download ko dependencies from cache
-        uses: actions/cache/restore@v5
+      - name: Use a clean Docker config (no credential helper)
+        run: |
+          mkdir -p "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
         with:
-          path: ${{ needs.build_ko_dependencies.outputs.path }}
-          key: ${{ needs.build_ko_dependencies.outputs.cache_key }}
-          fail-on-cache-miss: true
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
 
-      - name: Configure build for Astra machina
-        working-directory: /workspace/code
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build cache misses
+        id: build
+        env:
+          GITHUB_ACTIONS: true
+          COMPONENTS: ${{ needs.detect.outputs.x86_misses }}
+          LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+          LINUX_REPO_URL: ${{ vars.LINUX_REPO_URL }}
+          LINUX_DRIVER_REPO_URL: ${{ vars.LINUX_DRIVER_REPO_URL }}
+          LINUX_KERNEL_SSH_OPTIONS: ${{ vars.LINUX_KERNEL_SSH_OPTIONS }}
+          LINUX_KERNEL_SSH_HOST_KEY: ${{ vars.LINUX_KERNEL_SSH_HOST_KEY }}
+          ASTRA_SDK_BASE_URL: ${{ vars.ASTRA_SDK_BASE_URL }}
+          ASTRA_SDK_IMAGE_SUBDIR: ${{ vars.ASTRA_SDK_IMAGE_SUBDIR }}
         run: |
-          ./scripts/configure_soc_build.sh /workspace/build-astra-sl /workspace/build astra_machina poky
+          read -ra components <<< "$COMPONENTS"
+          built_file=$(mktemp)
+          trap 'rm -f "$built_file"' EXIT
+          torq-forge --debug build --artifact-manifest "$built_file" "${components[@]}"
+          built=$(<"$built_file")
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo "<details>"
+            echo "<summary>Build details</summary>"
+            echo
+            echo "| Component | Source hash | Artifact hashes |"
+            echo "| --- | --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | `\(.value.source_hash)` | `\(.value.artifact_hashes | to_entries | map("\(.key)=\(.value)") | join(", "))` |"' <<< "$built"
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build for Astra machina
-        working-directory: /workspace/build-astra-sl
+      - name: Complete manifest with built artifacts
+        id: manifest
+        env:
+          X86: ${{ needs.detect.outputs.x86 }}
+          BUILT: ${{ steps.build.outputs.built }}
         run: |
-          cmake --build . --target torq-run-module torq_kernel_module
+          x86=$(jq -c --argjson built "$BUILT" '. * $built' <<< "$X86")
+          echo "x86=$x86" >> "$GITHUB_OUTPUT"
 
-      - name: Package Astra build artifacts
-        working-directory: /workspace
+  build_macos:
+    name: Build macOS artifacts
+    needs: detect
+    if: needs.detect.outputs.macos_misses != ''
+    runs-on: macos-26
+    outputs:
+      macos: ${{ steps.manifest.outputs.macos }}
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Build cache misses
+        id: build
+        env:
+          COMPONENTS: ${{ needs.detect.outputs.macos_misses }}
         run: |
-          bash /workspace/code/scripts/package_astra_release.sh /workspace/build-astra-sl /workspace/release-astra
-          tar -C /workspace/release-astra -czf astra-release.tar.gz .
+          read -ra components <<< "$COMPONENTS"
+          built_file=$(mktemp)
+          trap 'rm -f "$built_file"' EXIT
+          torq-forge --debug build --artifact-manifest "$built_file" "${components[@]}"
+          built=$(<"$built_file")
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo "<details>"
+            echo "<summary>Build details</summary>"
+            echo "| Component | Source hash | Artifact hashes |"
+            echo "| --- | --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | `\(.value.source_hash)` | `\(.value.artifact_hashes | to_entries | map("\(.key)=\(.value)") | join(", "))` |"' <<< "$built"
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Astra build artifacts
+      - name: Complete manifest with built artifacts
+        id: manifest
+        env:
+          MACOS: ${{ needs.detect.outputs.macos }}
+          BUILT: ${{ steps.build.outputs.built }}
+        run: |
+          macos=$(jq -c --argjson built "$BUILT" '. * $built' <<< "$MACOS")
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
+  publish_compatibility_artifacts:
+    name: Publish compatibility run artifacts
+    needs: [detect, build_x86, build_macos]
+    if: ${{ always() && !cancelled() && needs.detect.result == 'success' && (needs.build_x86.result == 'success' || needs.build_x86.result == 'skipped') && (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            .github/actions
+            scripts
+
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Determine Astra image build ID
+        id: image
+        run: echo "build_id=$(tr -d '[:space:]' < scripts/astra_build_version.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Forge artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ needs.build_x86.outputs.x86 || needs.detect.outputs.x86 }}
+          artifacts: |
+            torq-astra-build:torq-astra-release compatibility name=astra-release.tar.gz
+            qemu compatibility name=qemu-ubuntu-forge.tar.gz
+            astra-image compatibility name=astra-sl-image-${{ steps.image.outputs.build_id }}.tar.gz
+            ko-dependencies compatibility name=syna-kernel-artifacts.tgz
+            mpact compatibility name=coralnpu-mpact-simulator-ubuntu-forge.tar.gz
+
+      - name: Fetch macOS Forge artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ needs.build_macos.outputs.macos || needs.detect.outputs.macos }}
+          artifacts: |
+            qemu-macos compatibility name=qemu-macos-forge.tar.gz
+            mpact-macos compatibility name=coralnpu-mpact-simulator-macos-forge.tar.gz
+
+      - name: Upload compatibility astra release
         uses: actions/upload-artifact@v7
         with:
           name: astra-sl-release
-          path: /workspace/astra-release.tar.gz
+          path: compatibility/astra-release.tar.gz
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Compute wheel version variable
-        id: vars
-        uses: ./.github/actions/wheel-version
-        with:
-          workdir: /workspace/code
-
-      - name: Build runtime wheel for Astra machina
-        working-directory: /workspace/code
-        env:
-          TORQ_WHEEL_VERSION: ${{ steps.vars.outputs.wheel_version }}
-          PYTHONPATH: /workspace/code/python
-        run: |          
-          source /workspace/venv/bin/activate          
-          ./scripts/build_runtime_wheel.sh /workspace/build /workspace/build-astra-sl astra_machina poky
-
-      - name: Upload runtime wheel for Astra machina
-        id: upload_runtime_wheel_astra
+      - name: Upload compatibility QEMU artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: astra-sl-runtime-wheel
-          path: /workspace/code/dist/torq_runtime-*.whl
-          retention-days: 30
+          name: qemu
+          path: compatibility/qemu-ubuntu-forge.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 30 || 2 }}
 
-      - name: Upload KO dependencies as artifact
+      - name: Upload compatibility macOS QEMU artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-macos
+          path: compatibility/qemu-macos-forge.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 30 || 2 }}
+
+      - name: Upload compatibility Astra image
+        uses: actions/upload-artifact@v7
+        with:
+          name: astra-sl-image
+          path: compatibility/astra-sl-image-${{ steps.image.outputs.build_id }}.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 30 || 2 }}
+
+      - name: Upload compatibility kernel dependencies
         uses: actions/upload-artifact@v7
         with:
           name: ko-dependencies
-          path: ${{ needs.build_ko_dependencies.outputs.path }}
-          retention-days: ${{ inputs.push == 'true' && 30 || 1 }}
+          path: compatibility/syna-kernel-artifacts.tgz
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 30 || 1 }}
+
+      - name: Upload compatibility MPACT artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mpact
+          path: compatibility/coralnpu-mpact-simulator-ubuntu-forge.tar.gz
+          if-no-files-found: error
+          retention-days: 10
+
+      - name: Upload compatibility macOS MPACT artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mpact-macos
+          path: compatibility/coralnpu-mpact-simulator-macos-forge.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 30 || 2 }}

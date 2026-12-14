@@ -1,0 +1,2 @@
+type: docker_image
+dockerfile: build/components/mpact-image/Dockerfile

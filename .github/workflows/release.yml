@@ -30,9 +30,8 @@ jobs:
     name: Build release
     uses: ./.github/workflows/build-torq.yml
     with:
-      push: true
+      release: true
     secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
   test:
@@ -41,127 +40,121 @@ jobs:
     if: ${{ vars.DISABLE_TESTS != 'true' }}
     uses: ./.github/workflows/test-build.yml
     with:
-      docker_image_tests_name: ${{ needs.build.outputs.docker_image_tests_name }}
-      docker_image_fpga_tests_name: ${{ needs.build.outputs.docker_image_fpga_tests_name }}
+      manifest: ${{ needs.build.outputs.x86 }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
 
-  release_assets:
-    name: Publish release assets
+  prepare_wheels:
+    name: Prepare release wheels
     needs: build
     runs-on: ubuntu-24.04
-    
-    permissions:
-      contents: write
-      packages: write
-      attestations: write
-      id-token: write
-    
-    outputs:
-      tag_name: ${{ steps.upload_assets.outputs.tag_name }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Download user documentation
-        uses: actions/download-artifact@v8
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
         with:
-          name: user-manual
-          path: dist/user_manual
-
-      - name: Download full documentation
-        uses: actions/download-artifact@v8
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
         with:
-          name: website
-          path: dist/website
+          config: ${{ steps.forge.outputs.forge_config }}
 
-      - name: Download host runtime wheel
-        uses: actions/download-artifact@v8
+      - name: Determine wheel version
+        uses: ./.github/actions/wheel-version
+        id: version
+
+      - name: Fetch cached artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
         with:
-          name: host-runtime-wheel
-          path: dist
+          manifest: ${{ needs.build.outputs.x86 }}
+          artifacts: |
+            torq-host-build:torq-compiler-wheel wheels/compiler extract
+            torq-host-build:torq-runtime-wheel wheels/runtime extract
+            torq-turbine-wheel wheels/turbine extract
+            torq-astra-build:torq-astra-runtime-wheel wheels/astra-runtime extract
 
-      - name: Download Astra SL runtime wheel
-        uses: actions/download-artifact@v8
+      - name: Set the wheel version
+        env:
+          WHEEL_VERSION: ${{ steps.version.outputs.wheel_version }}
+        run: |
+          dependency_wheels=()
+          while IFS= read -r wheel; do
+            dependency_wheels+=(--dependency-wheel "$wheel")
+          done < <(find wheels -name '*.whl' -print)
+          for wheel in wheels/*/*.whl; do
+            python3 scripts/prepare_forge_wheel.py "$wheel" \
+              "release-wheels/$(basename "$(dirname "$wheel")")" "$WHEEL_VERSION" \
+              "${dependency_wheels[@]}"
+          done
+
+      - name: Upload the compiler wheel
+        uses: actions/upload-artifact@v7
         with:
-          name: astra-sl-runtime-wheel
-          path: dist
+          name: wheel-compiler
+          path: release-wheels/compiler
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Download host turbine wheel
-        uses: actions/download-artifact@v8
+      - name: Upload the runtime wheel
+        uses: actions/upload-artifact@v7
         with:
-          name: host-turbine-wheel
-          path: dist
+          name: wheel-runtime
+          path: release-wheels/runtime
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Download compiler wheel
-        uses: actions/download-artifact@v8
+      - name: Upload the turbine wheel
+        uses: actions/upload-artifact@v7
         with:
-          name: host-compiler-wheel
-          path: dist
+          name: wheel-turbine
+          path: release-wheels/turbine
+          if-no-files-found: error
+          retention-days: 30
 
-      - name: Download astra release package        
-        uses: actions/download-artifact@v8
-        with:          
-          name: astra-sl-release
-          path: dist
-
-      - name: Download mpact simulation library
-        uses: actions/download-artifact@v8
+      - name: Upload the Astra runtime wheel
+        uses: actions/upload-artifact@v7
         with:
-          name: mpact
-          path: dist
+          name: astra-wheel-runtime
+          path: release-wheels/astra-runtime
+          if-no-files-found: error
+          retention-days: 30
 
-      # uploaded by build-torq.yml on push, so that scripts/setup_mpact.sh also works on macOS
-      - name: Download mpact simulation library for macOS
-        uses: actions/download-artifact@v8
-        with:
-          name: mpact-macos
-          path: dist
+  release_image:
+    name: Build and push release Docker image
+    needs: [build, prepare_wheels]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      - name: Download qemu for macOS
-        uses: actions/download-artifact@v8
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
         with:
-          name: qemu-macos
-          path: dist
-
-      - name: Download qemu for Linux
-        uses: actions/download-artifact@v8
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
         with:
-          name: qemu
-          path: dist
-
-      - name: Download Astra SL qemu image
-        uses: actions/download-artifact@v8
-        with:
-          name: astra-sl-image
-          path: dist
+          config: ${{ steps.forge.outputs.forge_config }}
 
       - name: Docker meta (generate tags & labels)
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}/compiler          
+          images: ghcr.io/${{ github.repository }}/compiler
           tags: |
             type=ref,event=branch
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
-
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-
-      - name: Prepare release docker build context
-        run: |
-          mkdir -p docker/dist
-          cp dist/*x86_64.whl docker/dist/
-          cp scripts/apt-packages.txt docker/
-          cp requirements.txt docker/
-          cp scripts/Dockerfile.release docker/Dockerfile
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
 
       - name: Log in to Docker Registry
         uses: docker/login-action@v4
@@ -169,16 +162,94 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.github_token }}
-      
-      - name: Build and push release docker
+
+      - name: Prepare image context
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-image"
+          cp scripts/apt-packages.txt requirements.txt "$RUNNER_TEMP/release-image/"
+          cp scripts/Dockerfile.release "$RUNNER_TEMP/release-image/Dockerfile"
+
+      - name: Download the release wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-image/dist
+
+      - name: Build and push
         uses: docker/build-push-action@v7
         with:
-          context: docker
+          context: ${{ runner.temp }}/release-image
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/compiler:latest
-          cache-to: type=inline
+
+  release_assets:
+    name: Publish release assets
+    needs: [build, prepare_wheels]
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+      packages: write
+      attestations: write
+      id-token: write
+
+    outputs:
+      tag_name: ${{ steps.upload_assets.outputs.tag_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Determine mpact revision
+        id: mpact
+        run: echo "ref=$(git rev-parse HEAD:third_party/coralnpu/mpact)" >> "$GITHUB_OUTPUT"
+
+      - name: Determine qemu revision and Astra SL image build
+        id: emulator
+        run: |
+          echo "qemu_ref=$(git rev-parse HEAD:third_party/qemu)" >> "$GITHUB_OUTPUT"
+          echo "astra_build_id=$(tr -d '[:space:]' < scripts/astra_build_version.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch cached artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ needs.build.outputs.x86 }}
+          artifacts: |
+            user-manual dist/user_manual extract
+            website dist/website extract
+            torq-astra-build:torq-astra-release dist name=astra-release.tar.gz
+            mpact dist name=coralnpu-mpact-simulator-ubuntu-24.04-${{ steps.mpact.outputs.ref }}.tar.gz
+            qemu dist name=qemu-ubuntu-24.04-${{ steps.emulator.outputs.qemu_ref }}.tar.gz
+            astra-image dist name=astra-sl-image-${{ steps.emulator.outputs.astra_build_id }}.tar.gz
+            astra-sysroot dist name=astra-sysroot.tgz
+
+      - name: Fetch cached macOS artifacts
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ needs.build.outputs.macos }}
+          artifacts: |
+            mpact-macos dist name=coralnpu-mpact-simulator-macos-26-${{ steps.mpact.outputs.ref }}.tar.gz
+            qemu-macos dist name=qemu-macos-26-${{ steps.emulator.outputs.qemu_ref }}.tar.gz
+
+      - name: Download the release wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*wheel-*'
+          merge-multiple: true
+          path: dist
 
       - name: Compress the user manual as a zip
         run: |
@@ -269,7 +340,7 @@ jobs:
   # (unset): disable publishing
   publish_compiler:
     name: Publish compiler wheel to ${{ vars.PYPI_TARGET }}
-    needs: build   # we release on build because we don't test on public sites
+    needs: [build, prepare_wheels] # we release on build because we don't test on public sites
     if: github.ref_type == 'tag' && vars.PYPI_TARGET
     runs-on: ubuntu-24.04
 
@@ -283,10 +354,11 @@ jobs:
       attestations: write  # PEP 740 attestations (uploaded by the action by default)
 
     steps:
-      - name: Download compiler wheel
+      - name: Download the release wheels
         uses: actions/download-artifact@v8
         with:
-          name: host-compiler-wheel
+          pattern: wheel-compiler
+          merge-multiple: true
           path: dist
 
       - name: Publish to ${{ vars.PYPI_TARGET }}
@@ -297,7 +369,7 @@ jobs:
 
   publish_runtime:
     name: Publish runtime wheels to ${{ vars.PYPI_TARGET }}
-    needs: build   # we release on build because we don't test on public sites
+    needs: [build, prepare_wheels] # we release on build because we don't test on public sites
     if: github.ref_type == 'tag' && vars.PYPI_TARGET
     runs-on: ubuntu-24.04
 
@@ -311,16 +383,11 @@ jobs:
       attestations: write  # PEP 740 attestations (uploaded by the action by default)
 
     steps:
-      - name: Download host runtime wheel
+      - name: Download the release wheels
         uses: actions/download-artifact@v8
         with:
-          name: host-runtime-wheel
-          path: dist
-
-      - name: Download Astra SL runtime wheel
-        uses: actions/download-artifact@v8
-        with:
-          name: astra-sl-runtime-wheel
+          pattern: '*wheel-runtime'
+          merge-multiple: true
           path: dist
 
       - name: Publish to ${{ vars.PYPI_TARGET }}

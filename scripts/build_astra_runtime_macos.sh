@@ -3,11 +3,11 @@
 # Build the torq runtime for the Astra SL boards (torq-run-module) on macOS, to test it on the
 # Astra SL emulator or a board. CI builds it with the Astra SDK (configure_soc_build.sh ... poky),
 # whose tools only run on x86-64 Linux; here clang and lld build it against the SDK's target
-# sysroot (astra-sysroot.tgz, made by setup_astra_sysroot.sh, or the astra-sysroot artifact of a
-# CI run), with scripts/toolchain.aarch64-astra.cmake.
+# sysroot (astra-sysroot.tgz, made by setup_astra_sysroot.sh), with
+# scripts/toolchain.aarch64-astra.cmake.
 #
 # Needs: LLVM and lld (brew install llvm lld), ninja, a host build of this checkout (for its host
-# tools, e.g. iree-flatcc-cli), and gh for --from-ci.
+# tools, e.g. iree-flatcc-cli).
 
 set -euo pipefail
 
@@ -21,8 +21,7 @@ usage() {
   cat <<EOF
 Usage: $0 --host-build-dir <dir> [--from-ci] [--package-path <tgz>] [--build-dir <dir>]
   --host-build-dir <dir>  Host build of this checkout, for its host tools.
-  --from-ci               Download the astra-sysroot artifact of the last successful Release run
-                          of main (needs gh), instead of using --package-path.
+  --from-ci               Download the Astra sysroot from the snapshot GitHub release.
   --package-path <tgz>    Astra sysroot package (default: ${PACKAGE_PATH}; make it with
                           scripts/setup_astra_sysroot.sh).
   --build-dir <dir>       Where the sysroot is unpacked and the runtime built
@@ -56,17 +55,12 @@ mkdir -p "${BUILD_DIR}"
 BUILD_DIR=$(cd "${BUILD_DIR}" && pwd)
 
 if [[ ${FROM_CI} -eq 1 ]]; then
-  RUN_ID=$(gh run list -R synaptics-torq/torq-compiler-dev --workflow release.yml --branch main \
-             --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-  echo "Downloading astra-sysroot from Release run ${RUN_ID}"
-  rm -rf "${BUILD_DIR}/astra-sysroot-download"
-  gh run download "${RUN_ID}" -R synaptics-torq/torq-compiler-dev -n astra-sysroot \
-    -D "${BUILD_DIR}/astra-sysroot-download"
-  PACKAGE_PATH=${BUILD_DIR}/astra-sysroot-download/astra-sysroot.tgz
+  bash "${BASE_DIR}/scripts/setup_astra_sysroot.sh" \
+    --from-ci --package-path "${PACKAGE_PATH}"
 fi
 
 if [[ ! -f ${PACKAGE_PATH} ]]; then
-  echo "Astra sysroot package not found: ${PACKAGE_PATH} (use --from-ci or --package-path)" >&2
+  echo "Astra sysroot package not found: ${PACKAGE_PATH} (use --package-path)" >&2
   exit 1
 fi
 

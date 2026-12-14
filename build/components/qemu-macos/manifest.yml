@@ -1,0 +1,17 @@
+type: archive
+artifact: .component-build/qemu-macos/qemu.tgz
+runner: macos-26
+
+dependencies:
+  - mpact-macos
+
+submodules:
+  - third_party/qemu
+
+sources:
+  - build/components/qemu/build.sh
+  - scripts/configure_qemu.sh
+  - scripts/build_qemu.sh
+  - scripts/install_dependencies_qemu_macos.sh
+  - third_party/torq-hw
+  - third_party/qemu

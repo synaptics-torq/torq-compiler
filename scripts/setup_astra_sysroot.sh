@@ -18,10 +18,12 @@ source "${BASE_DIR}/scripts/astra_toolchain.env"
 PACKAGE_PATH=${BASE_DIR}/third_party/runtimes-prebuilt/astra-sysroot/astra-sysroot.tgz
 INSTALLER=""
 WORK_DIR=""
+FROM_CI=0
 
 usage() {
   cat <<EOF
-Usage: $0 [--package-path <tgz>] [--installer <file>] [--work-dir <dir>]
+Usage: $0 [--from-ci] [--package-path <tgz>] [--installer <file>] [--work-dir <dir>]
+  --from-ci             Download astra-sysroot.tgz from the snapshot GitHub release (needs gh).
   --package-path <tgz>  Package to write (default: ${PACKAGE_PATH}).
   --installer <file>    SDK installer already downloaded (${ASTRA_TOOLCHAIN_FILE}); by default it
                         is downloaded from ${ASTRA_TOOLCHAIN_URL}.
@@ -31,6 +33,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --from-ci) FROM_CI=1; shift ;;
     --package-path) PACKAGE_PATH=$2; shift 2 ;;
     --installer) INSTALLER=$2; shift 2 ;;
     --work-dir) WORK_DIR=$2; shift 2 ;;
@@ -38,6 +41,27 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1"; usage; exit 1 ;;
   esac
 done
+
+if [[ ${FROM_CI} -eq 1 ]]; then
+  if ! command -v gh > /dev/null; then
+    echo "gh is required to download the Astra sysroot from the snapshot release" >&2
+    exit 1
+  fi
+
+  DOWNLOAD_DIR=$(mktemp -d)
+  trap 'rm -rf "${DOWNLOAD_DIR}"' EXIT
+  mkdir -p "$(dirname "${PACKAGE_PATH}")"
+  echo "Downloading astra-sysroot.tgz from the snapshot release"
+  (cd "${BASE_DIR}" && gh release download snapshot \
+    --pattern astra-sysroot.tgz --dir "${DOWNLOAD_DIR}")
+  if [[ ! -f ${DOWNLOAD_DIR}/astra-sysroot.tgz ]]; then
+    echo "The snapshot release did not contain astra-sysroot.tgz" >&2
+    exit 1
+  fi
+  mv "${DOWNLOAD_DIR}/astra-sysroot.tgz" "${PACKAGE_PATH}"
+  echo "Downloaded Astra sysroot to ${PACKAGE_PATH}"
+  exit 0
+fi
 
 if [[ -f ${PACKAGE_PATH} ]]; then
   echo "Astra sysroot already packed. To rebuild, remove ${PACKAGE_PATH}"

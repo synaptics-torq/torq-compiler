@@ -3,9 +3,14 @@ name: AWS FPGA
 on:
   workflow_call:
     inputs:
-      docker_image_tests_name:
-        type: string
+      manifest:
+        description: JSON manifest of the x86 artifacts exported by the build workflow
         required: true
+        type: string
+      image_name:
+        description: ECR reference of the test image exported by the build workflow
+        required: true
+        type: string
     secrets:
       CI_APP_PRIVATE_KEY:
         required: true
@@ -33,7 +38,7 @@ jobs:
     runs-on: torq-fpga
 
     container:
-      image: ${{ inputs.docker_image_tests_name }}
+      image: ${{ inputs.image_name }}
       options: >-
         --privileged --cap-add=SYS_ADMIN
         --volume=/usr/local/bin:/host-fpga-bin:ro
@@ -66,6 +71,10 @@ jobs:
           lfs: true
           submodules: false
 
+      - name: Mark the workspace as safe for git
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Expose host FPGA management tools
         run: |
           tools_dir=$GITHUB_WORKSPACE/fpga-tools
@@ -78,12 +87,41 @@ jobs:
           echo "LD_LIBRARY_PATH=$tools_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials
+        id: forge
         uses: ./.github/actions/configure-aws-credentials
-        id: configure-aws-credentials
         with:
-          aws_region: ${{ vars.AWS_REGION }}
-          protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
-          non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Select test cache buckets
+        id: cache-buckets
+        env:
+          SELECTED_CONFIG: ${{ steps.forge.outputs.forge_config }}
+          PROTECTED_CONFIG: ${{ vars.FORGE_CONFIG_PROTECTED }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          def bucket_from_config(name):
+              config = json.loads(os.environ[name])
+              caches = config.get("s3_caches") if isinstance(config, dict) else None
+              if not isinstance(caches, list) or not caches or not isinstance(caches[0], str):
+                  raise SystemExit(f"{name} must contain an S3 cache URI")
+              match = re.match(r"^rw:s3://([^/]+)/", caches[0])
+              if match is None:
+                  raise SystemExit(f"{name}.s3_caches[0] must be a writable S3 URI")
+              return match.group(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"selected={bucket_from_config('SELECTED_CONFIG')}", file=output)
+              print(f"protected={bucket_from_config('PROTECTED_CONFIG')}", file=output)
+          PY
 
       - name: Run AWS FPGA model tests
         uses: ./.github/actions/tests
@@ -92,13 +130,12 @@ jobs:
           # models the C model jobs compiled: they have the same compile options. On a tag, only the
           # store of the C model job of this run (see test-cmodel.yml). This job doesn't write to
           # it: what it computes stays local, and its runs measure the hardware
-          TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (startsWith(github.ref, 'refs/tags/') && format('s3://{0}/torq-test-cache/runs/{1}', steps.configure-aws-credentials.outputs.protected_role == 'true' && vars.ARTIFACT_BUCKET || vars.WIP_ARTIFACT_BUCKET, github.run_id) || steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/torq-test-cache', vars.ARTIFACT_BUCKET) || format('s3://{0}/torq-test-cache,s3://{1}/torq-test-cache', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET)) || '' }}
+          TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (startsWith(github.ref, 'refs/tags/') && format('s3://{0}/torq-test-cache/runs/{1}', steps.cache-buckets.outputs.selected, github.run_id) || steps.cache-buckets.outputs.selected == steps.cache-buckets.outputs.protected && format('s3://{0}/torq-test-cache', steps.cache-buckets.outputs.selected) || format('s3://{0}/torq-test-cache,s3://{1}/torq-test-cache', steps.cache-buckets.outputs.selected, steps.cache-buckets.outputs.protected)) || '' }}
           # with the store, run only what the C model job compiled and ran: a test whose compile
           # or C model outputs aren't in it fails (without the store, it compiles and compares nothing)
           TORQ_TEST_CACHE_REQUIRE: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && 'torq_compiled_model_dir,torq_cmodel_outputs' || '' }}
         with:
-          # where the build job copied the wheels (see build-torq.yml)
-          wheels_stores: ${{ steps.configure-aws-credentials.outputs.protected_role == 'true' && format('s3://{0}/ci-wheels', vars.ARTIFACT_BUCKET) || format('s3://{0}/ci-wheels s3://{1}/ci-wheels', vars.WIP_ARTIFACT_BUCKET, vars.ARTIFACT_BUCKET) }}
+          manifest: ${{ inputs.manifest }}
           app_id: ${{ vars.CI_APP_ID }}
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}
@@ -125,7 +162,7 @@ jobs:
           ignore_failures: ${{ env.GENERATE_STATUS_REPORT }}
           torq_perf_server: ${{ env.DASHBOARD_SERVER }}
           batch_name: fpga-${{ matrix.chip }}
-          s3_hf_cache_bucket: ${{ vars.SCCACHE_BUCKET }}
+          s3_hf_cache_bucket: ${{ fromJSON(vars.FORGE_CONFIG_PROTECTED).sccache.SCCACHE_BUCKET }}
           s3_hf_cache_dir: hf_cache
       
       - name: Stop emulated boards

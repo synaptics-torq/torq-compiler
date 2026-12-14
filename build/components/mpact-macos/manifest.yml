@@ -1,0 +1,14 @@
+type: archive
+artifact: .component-build/mpact-macos/mpact.tgz
+runner: macos-26
+
+submodules:
+  - third_party/coralnpu/mpact
+
+sources:
+  - build/components/mpact/build.sh
+  - third_party/coralnpu/mpact/.bazelrc
+  - third_party/coralnpu/mpact/.bazelversion
+  - third_party/coralnpu/mpact/BUILD
+  - third_party/coralnpu/mpact/WORKSPACE
+  - third_party/coralnpu/mpact/sim

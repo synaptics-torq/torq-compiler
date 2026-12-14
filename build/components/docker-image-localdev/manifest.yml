@@ -1,0 +1,6 @@
+type: docker_image
+
+dockerfile: build/components/docker-image-localdev/Dockerfile
+
+sources:
+  - scripts/install_dependencies.sh

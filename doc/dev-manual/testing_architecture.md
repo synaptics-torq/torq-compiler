@@ -393,10 +393,18 @@ version of its model: the key of ``lazy_onnx_layer_cases`` (the etags of the Hug
 else the content of the file it was generated from, else the content of the model, so a new
 version of a model computes its results again.
 
+The CI AWS credentials action selects the ``FORGE_CONFIG_PROTECTED`` JSON repository variable
+for push events and manual runs on ``main`` or ``v*`` branches/tags; other runs select
+``FORGE_CONFIG_WIP``. It assumes the selected configuration's ``role_arn`` in its ``aws_region``
+and outputs the complete configuration as ``forge_config`` for Forge setup and cache consumers.
+Each configuration lists its writable S3 cache first in ``s3_caches`` using ``rw:s3://bucket/prefix``;
+the WIP configuration can also list read-only protected S3 and ECR caches.
+
 The C-model CI jobs use the store when the ``TEST_CACHE`` repository variable is ``true``. Pushes
-to ``main`` write their results to the artifact bucket (``ARTIFACT_BUCKET``). Pull requests and
-the merge queue write theirs to the bucket of work in progress (``WIP_ARTIFACT_BUCKET``), which
-only they can read, and read both. The buckets keep their objects for 7 days. Runs on tags
+to ``main`` write their results to the first S3 cache bucket in ``FORGE_CONFIG_PROTECTED``.
+Pull requests and the merge queue write theirs to the first S3 cache bucket in
+``FORGE_CONFIG_WIP``, which only they can read, and read both. The buckets keep their objects for
+7 days. Runs on tags
 (releases) and pull requests with the ``no-test-cache`` label compute everything. A run on a tag
 still shares its compiles and C model outputs with its FPGA and Astra Machina jobs: its C model
 jobs write them to a store of the run (``torq-test-cache/runs/<run id>``), which they and the

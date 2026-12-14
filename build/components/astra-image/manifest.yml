@@ -1,0 +1,27 @@
+type: archive
+secrets:
+  linux_kernel_ssh_key: LINUX_KERNEL_SSH_KEY
+passthrough_environment:
+  - LINUX_REPO_URL
+  - LINUX_DRIVER_REPO_URL
+  - LINUX_KERNEL_SSH_OPTIONS
+  - LINUX_KERNEL_SSH_HOST_KEY
+  - ASTRA_SDK_BASE_URL
+  - ASTRA_SDK_IMAGE_SUBDIR
+artifact: .component-build/astra-image/astra-sl-image.tgz
+
+docker_image:
+  type: component
+  name: astra-image-image
+
+submodules:
+  - third_party/qemu
+
+# the image is prepared by the scripts of the qemu submodule
+sources:
+  - scripts/build_astra_image.sh
+  - scripts/astra_build_version.txt
+  - scripts/astra_sdk_version.txt
+  - scripts/kernel.gitlink
+  - scripts/driver.gitlink
+  - third_party/qemu/tests/astra_sl_linux

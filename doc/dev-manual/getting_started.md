@@ -345,8 +345,14 @@ bindings.
 
 1. Get the package, in either way:
 
-   - Download it from the `astra-sysroot` artifact of the last Release run of `main`: pass
-     `--from-ci` to the build script below (needs `gh`).
+   - Download the sysroot from the latest `snapshot` release (requires the GitHub CLI and access
+     to the repository):
+
+     ```shell
+     $ scripts/setup_astra_sysroot.sh --from-ci
+     ```
+
+     To save it elsewhere, add `--package-path <tgz>`.
    - Make it from the Astra toolchain installer, without installing the toolchain. The script
      downloads the installer (about 2.3 GB, or pass it with `--installer`), checks its MD5,
      unpacks the parts of the target sysroot that the build uses (about 170 MB) and packs them
@@ -356,15 +362,15 @@ bindings.
      $ scripts/setup_astra_sysroot.sh
      ```
 
-     CI makes the package the same way (`.github/workflows/build-astra-sysroot.yml`). The
-     toolchain release is set in `scripts/astra_toolchain.env`, for this script and for
-     `scripts/install_toolchain.sh`.
+     CI builds the package with the `astra-sysroot` component and attaches it to snapshot and
+     version releases. The toolchain release is set in `scripts/astra_toolchain.env`, for this
+     script and for `scripts/install_toolchain.sh`.
 
 2. Build the target runtime (needs `brew install llvm lld` and the host tools of a host build,
    see Flow B step 3):
 
    ```shell
-   $ scripts/build_astra_runtime_macos.sh --host-build-dir ../iree-build --from-ci
+   $ scripts/build_astra_runtime_macos.sh --host-build-dir ../iree-build
    ```
 
    The script configures a build with `scripts/toolchain.aarch64-astra.cmake` in

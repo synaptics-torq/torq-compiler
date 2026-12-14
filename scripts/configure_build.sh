@@ -9,7 +9,8 @@ fi
 
 BASE_DIR=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..
 
-BUILD_DIR=$(readlink -f $1)
+mkdir -p "$1"
+BUILD_DIR=$(readlink -f "$1")
 
 cd $BASE_DIR
 

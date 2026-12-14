@@ -32,7 +32,8 @@ elif command -v apt-get >/dev/null 2>&1; then
                              meson python3 pkgconf patchelf libglib2.0-dev libpixman-1-dev \
                              libcap-dev libcap-ng-dev libslirp-dev libfdt-dev \
                              e2fsprogs android-sdk-libsparse-utils lz4 cpio \
-                             libattr1-dev libusb-1.0-0-dev
+                             libattr1-dev libusb-1.0-0-dev \
+                             unzip zstd
 else
     echo "Unsupported platform: install dependencies manually." >&2
     exit 1

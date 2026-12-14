@@ -1,0 +1,21 @@
+type: archive
+artifact: .component-build/iree-flatcc-cli/iree-flatcc-cli.tgz
+
+sccache: true
+
+docker_image:
+  type: component
+  name: docker-image-builder
+
+submodules:
+  - third_party/iree
+  - third_party/iree/third_party/flatcc
+
+sources:
+  - CMakeLists.txt
+  - iree_compiler_plugin.cmake
+  - iree_runtime_plugin.cmake
+  - compiler
+  - runtime
+  - python
+  - third_party

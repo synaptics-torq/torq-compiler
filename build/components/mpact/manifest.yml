@@ -1,0 +1,16 @@
+type: archive
+artifact: .component-build/mpact/mpact.tgz
+
+docker_image:
+  type: component
+  name: mpact-image
+
+submodules:
+  - third_party/coralnpu/mpact
+
+sources:
+  - third_party/coralnpu/mpact/.bazelrc
+  - third_party/coralnpu/mpact/.bazelversion
+  - third_party/coralnpu/mpact/BUILD
+  - third_party/coralnpu/mpact/WORKSPACE
+  - third_party/coralnpu/mpact/sim

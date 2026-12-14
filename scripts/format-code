@@ -5,4 +5,18 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 
 cd $DIR/..
 
-find compiler -name "*.hpp" -or -name "*.cpp" -or -name "*.h" -or -name "*.c" | xargs clang-format-18 -i
+case "${1:-}" in
+    "")
+        format_args=(-i)
+        ;;
+    --check)
+        format_args=(--dry-run --Werror)
+        ;;
+    *)
+        echo "Usage: $0 [--check]" >&2
+        exit 2
+        ;;
+esac
+
+find compiler -name "*.hpp" -or -name "*.cpp" -or -name "*.h" -or -name "*.c" |
+    xargs clang-format-18 "${format_args[@]}"

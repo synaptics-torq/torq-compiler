@@ -11,35 +11,64 @@ permissions:
     contents: read
     id-token: write # required to assume the role in AWS
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
 
-  build:
-    name: Build compiler and emulator
-    permissions:
-      contents: read
-      id-token: write
-      packages: write
-      attestations: write
-    uses: ./.github/workflows/build-torq.yml
-    secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+  find_image:
+    name: Find test image
+    runs-on: ubuntu-24.04
+    outputs:
+      image_name: ${{ steps.image.outputs.name }}
+      manifest: ${{ steps.image.outputs.manifest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            .github/actions
+            build
+
+      - name: Configure AWS credentials
+        id: forge
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
+      - name: Find image
+        id: image
+        shell: bash
+        env:
+          COMPONENT: docker-image-tests
+        run: |
+          manifest_file=$(mktemp)
+          trap 'rm -f "$manifest_file"' EXIT
+          torq-forge check --artifact-manifest "$manifest_file" \
+            "$COMPONENT" torq-host-build torq-turbine-wheel
+          image=$(torq-forge get-docker-image --artifact-manifest "$manifest_file" "$COMPONENT")
+          if [[ "$image" != */* ]]; then
+            echo "::error::$COMPONENT is not available in ECR (got $image)"
+            exit 1
+          fi
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "manifest=$(jq -c . "$manifest_file")" >> "$GITHUB_OUTPUT"
 
   test:    
     name: Test with external engines
 
     timeout-minutes: 50
 
-    needs: build
+    needs: find_image
 
     runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
 
+    # the test image is pulled by the job itself instead of by a dedicated CodeBuild image
     container:
-      image: ${{ needs.build.outputs.docker_image_tests_name }}
+      image: ${{ needs.find_image.outputs.image_name }}
 
     steps:
       
@@ -49,18 +78,22 @@ jobs:
           lfs: false
           submodules: false
 
-      # this is required to be able to download artifacts from S3
+      # also configures the AWS credentials needed to download artifacts from S3
       - name: Configure AWS credentials
+        id: forge
         uses: ./.github/actions/configure-aws-credentials
-        id: configure-aws-credentials
         with:
-          aws_region: ${{ vars.AWS_REGION }}
-          protected_role_arn: ${{ vars.MAIN_BRANCH_ROLE_ARN }}
-          non_protected_role_arn: ${{ vars.PULL_REQUEST_ROLE_ARN }}
-    
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+      - name: Setup Forge
+        uses: synaptics-torq/forge/.github/actions/setup-forge@main
+        with:
+          config: ${{ steps.forge.outputs.forge_config }}
+
       - name: Run tests with alternative engines
         uses: ./.github/actions/tests
         with:
+          manifest: ${{ needs.find_image.outputs.manifest }}
           app_id: ${{ vars.CI_APP_ID }}
           app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           extra_repo: ${{ vars.EXTRAS_REPO }}
@@ -69,7 +102,7 @@ jobs:
           pytest_args: -m alternative_engines -n auto --tflite-layer-test-generate-full-model-only --test-plan alt
           torq_perf_server: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
           batch_name: alternative-engines
-          s3_hf_cache_bucket: ${{ vars.SCCACHE_BUCKET }}
+          s3_hf_cache_bucket: ${{ fromJSON(vars.FORGE_CONFIG_PROTECTED).sccache.SCCACHE_BUCKET }}
           s3_hf_cache_dir: hf_cache    
 
       - name: Notify dashboard

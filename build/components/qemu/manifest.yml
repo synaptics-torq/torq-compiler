@@ -1,0 +1,20 @@
+type: archive
+artifact: .component-build/qemu/qemu.tgz
+
+docker_image:
+  type: component
+  name: docker-image-builder
+
+dependencies:
+  - mpact
+
+submodules:
+  - third_party/qemu
+
+sources:
+  - build/components/qemu/build.sh
+  - scripts/build_fpga_lib.sh
+  - scripts/configure_qemu.sh
+  - scripts/build_qemu.sh
+  - third_party/torq-hw
+  - third_party/qemu

@@ -59,6 +59,24 @@ def resolve_cmake_build_dir(setuppy_dir, source_dir, env_var):
     return None, os.path.join(setuppy_dir, "build", "cmake")
 
 
+def restore_prebuilt_install(install_dir: str) -> bool:
+    """Restore a relocatable component install tree instead of invoking CMake."""
+    prebuilt_dir = os.getenv("TORQ_PREBUILT_INSTALL_DIR")
+    if prebuilt_dir is None:
+        return False
+    prebuilt_dir = os.path.realpath(prebuilt_dir)
+    if not os.path.isdir(os.path.join(prebuilt_dir, "python_packages")):
+        raise FileNotFoundError(
+            f"TORQ_PREBUILT_INSTALL_DIR has no python_packages directory: {prebuilt_dir}"
+        )
+    if prebuilt_dir == os.path.realpath(install_dir):
+        raise ValueError("TORQ_PREBUILT_INSTALL_DIR must differ from the staging directory")
+    if os.path.exists(install_dir):
+        shutil.rmtree(install_dir)
+    shutil.copytree(prebuilt_dir, install_dir, symlinks=False)
+    return True
+
+
 def cmake_configure_if_needed(source_dir, build_dir, cmake_args):
     """Run cmake configure when the build directory has no cache yet."""
     subprocess.check_call(["cmake", "--version"])

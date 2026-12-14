@@ -1,0 +1,13 @@
+type: docker_image
+
+dockerfile: build/components/docker-image-builder/Dockerfile
+
+submodules:
+  - third_party/iree
+
+sources:
+  - third_party/iree/integrations/tensorflow/python_projects/iree_tf
+  - third_party/iree/integrations/tensorflow/python_projects/iree_tflite
+  - scripts/install_dependencies.sh
+  - scripts/configure_python.sh
+  - requirements.txt

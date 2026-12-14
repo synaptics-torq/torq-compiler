@@ -1,3 +1,4 @@
+name: Compute wheel version
 description: Compute wheel version
 
 inputs:

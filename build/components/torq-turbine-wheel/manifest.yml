@@ -1,0 +1,23 @@
+type: archive
+artifact: .component-build/torq-turbine-wheel/package.tgz
+
+docker_image:
+  type: component
+  name: docker-image-builder
+
+dependencies:
+  - torq-host-build:torq-compiler-wheel
+
+submodules:
+  - third_party/iree-turbine
+
+sources:
+  - third_party/iree-turbine/setup.py
+  - third_party/iree-turbine/setup.cfg
+  - third_party/iree-turbine/pyproject.toml
+  - third_party/iree-turbine/version.json
+  - third_party/iree-turbine/requirements.txt
+  - third_party/iree-turbine/README.md
+  - third_party/iree-turbine/LICENSE
+  - third_party/iree-turbine/iree
+  - scripts/build-wheel.sh

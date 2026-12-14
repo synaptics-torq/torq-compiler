@@ -18,8 +18,6 @@ concurrency:
 permissions:
   id-token: write # used to assume AWS roles
   contents: read  
-  packages: write
-  attestations: write
   
 defaults:
   run:
@@ -27,26 +25,11 @@ defaults:
 
 jobs:
 
-  check_format:
-    name: Check code formatting
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Run format check
-        run: |
-          scripts/format-code
-          git diff --exit-code
-
   build:
     name: Build
-    needs: check_format
     if: ${{ ( vars.CODEBUILD_PROJECT_CODEBASE != '' || vars.SELF_HOSTED_RUNNER_LABEL != '' ) && github.event_name != 'workflow_call' }}
     uses: ./.github/workflows/build-torq.yml    
     secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
 
   test:
@@ -54,8 +37,7 @@ jobs:
     needs: build
     uses: ./.github/workflows/test-build.yml
     with:
-      docker_image_tests_name: ${{ needs.build.outputs.docker_image_tests_name }}
-      docker_image_fpga_tests_name: ${{ needs.build.outputs.docker_image_fpga_tests_name }}
+      manifest: ${{ needs.build.outputs.x86 }}
       test_cmodel: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-cmodel')) }}
       test_torq_lab: ${{ !(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-test-torq-lab')) }}
       test_astra_machina_sl: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sl')) }}

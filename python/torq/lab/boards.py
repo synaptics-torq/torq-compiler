@@ -1858,6 +1858,10 @@ def main(argv, prog="torq-lab boards"):
 
     args = parser.parse_args(argv)
 
+    if args.command == "clear-jenkins-queue":
+        clear_jenkins_queue()
+        return
+
     backend = args.backend or _detect_control_backend(getattr(args, "control_file", None))
     if args.command == "setup-for-ci" and backend != "sr-cli" and not args.local_runner_path:
         parser.error("--local-runner-path is required for the Jenkins and ADB backends")
@@ -2006,9 +2010,6 @@ def main(argv, prog="torq-lab boards"):
         if not isinstance(control, JenkinsBoardsControl):
             raise Exception("force-release is only supported for the Jenkins backend")
         control.force_release_build(args.build_id)
-
-    elif args.command == "clear-jenkins-queue":
-        clear_jenkins_queue()
 
     else:
         raise Exception(f"Unknown command {args.command}")

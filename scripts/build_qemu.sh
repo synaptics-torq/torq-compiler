@@ -27,6 +27,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     codesign --force --sign - "$QEMU_DIR/bin/torq-device-model-server"
 else
     cp "$REPO_ROOT/aws-fpga/sdk/userspace/lib/so/libfpga_mgmt.so.1.0.0" "$QEMU_DIR/lib/libfpga_mgmt.so.1"
+    chmod u+w "$QEMU_DIR/bin/qemu-system-aarch64" "$QEMU_DIR/bin/torq-device-model-server"
     patchelf --set-rpath '$ORIGIN/../lib' "$QEMU_DIR/bin/qemu-system-aarch64"
     patchelf --set-rpath '$ORIGIN/../lib' "$QEMU_DIR/bin/torq-device-model-server"
 fi

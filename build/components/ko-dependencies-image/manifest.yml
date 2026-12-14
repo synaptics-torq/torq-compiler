@@ -1,0 +1,2 @@
+type: docker_image
+dockerfile: build/components/ko-dependencies-image/Dockerfile
