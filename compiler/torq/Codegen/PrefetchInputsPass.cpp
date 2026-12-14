@@ -22,7 +22,9 @@
 //
 // A schedule the real allocator places without swaps is kept. If none does (the
 // input order itself is over LRAM), every schedule is priced after allocation, swaps
-// included, and the fastest is kept if it beats the input order.
+// included, and the fastest is kept if it beats the input order. A schedule that needs
+// swaps is built again with the safe-prefetch test: a load goes early only if the rest
+// of the input order, played on a copy of the LRAM addresses, still places as well.
 //
 // See doc/dev-manual/prefetch_list_scheduler.md.
 
@@ -66,6 +68,13 @@ static llvm::cl::opt<int> clListPrefetchPercent(
     llvm::cl::desc("percent of the list scheduler's cap that loads for programs beyond the next "
                    "few may use"),
     llvm::cl::init(40)
+);
+
+static llvm::cl::opt<bool> clListSafePrefetch(
+    "torq-list-safe-prefetch",
+    llvm::cl::desc("when a schedule needs swaps, schedule again and load a buffer early only if "
+                   "the rest of the input order still gets as many LRAM addresses"),
+    llvm::cl::init(true)
 );
 
 static llvm::cl::opt<int> clListUrgentStarts(
@@ -151,6 +160,7 @@ struct ListScheduleParams {
     int64_t prefetchCap;  // live bytes a load for a far program may push it to
     int64_t urgentStarts; // how many upcoming programs count as near
     unsigned sliceCount;  // slices of the target that can run a program
+    bool safePrefetch;    // an early load must keep the rest of the input order placeable
 };
 
 /// The block as a dependency graph. Pure ops (allocs, views, invocations, program
@@ -476,6 +486,12 @@ StreamGraph::StreamGraph(
     }
 }
 
+/// The bytes the allocator reserves for alloc `a`: its size rounded up to 8. Must match
+/// LramBuffer::alignedSize in AssignAddressesPass.cpp.
+int64_t alignedAllocBytes(const StreamGraph &g, unsigned a) {
+    return static_cast<int64_t>(align_ceil((uint32_t)g.allocBytes_[a], 8u));
+}
+
 /// Makespan of `order` under the scheduler's own timing model (loads and stores
 /// block the stream, a program runs from its start until its wait), with the
 /// executor ids the IR has now. Used to price the input order.
@@ -521,6 +537,112 @@ unsigned dmaPriority(const StreamGraph &g, unsigned i) {
         return static_cast<unsigned>(g.firstConsumer_[i]);
     }
     return i;
+}
+
+/// The LRAM state of a schedule under construction that a test run of the rest of the input
+/// order starts from.
+struct EmittedState {
+    const StreamGraph &g;
+    const LramAddressSpace &space;                     // the addresses of the live buffers
+    const llvm::DenseMap<unsigned, int64_t> &offsetOf; // alloc -> its address in `space`
+    ArrayRef<bool> appended;                           // node -> emitted
+    ArrayRef<unsigned> remainingUsers;                 // alloc -> users not emitted
+    unsigned firstPending;                             // the lowest action not emitted
+};
+
+/// The programs a test run plays at most, so that its cost does not grow with the function.
+constexpr unsigned kTestRunPrograms = 256;
+
+/// A test run: plays nodes of the rest of the input order on a copy of the address space and
+/// counts the bytes that get no address there.
+class RestOfInputOrder {
+  public:
+    explicit RestOfInputOrder(const EmittedState &state) : state_(state), copy_(state.space) {}
+
+    /// Places the buffers that node `j` creates and frees those it uses last.
+    void play(unsigned j) {
+        const StreamGraph &g = state_.g;
+        for (unsigned p : g.pureClosure_[j]) {
+            if (state_.appended[p] || copyOffset_.count(p)) {
+                continue;
+            }
+            int64_t offset = g.allocBytes_[p] > 0 ? copy_.allocate(alignedAllocBytes(g, p)) : 0;
+            copyOffset_[p] = offset;
+            if (offset < 0) {
+                unplaced_ += g.allocBytes_[p];
+            }
+            else if (g.allocBytes_[p] > 0) {
+                ++held_;
+            }
+        }
+        for (unsigned a : g.userAllocs_[j]) {
+            if (state_.remainingUsers[a] != ++usesPlayed_[a]) {
+                continue;
+            }
+            auto emitted = state_.offsetOf.find(a);
+            auto played = copyOffset_.find(a);
+            if (emitted != state_.offsetOf.end()) {
+                copy_.release(emitted->second, alignedAllocBytes(g, a));
+            }
+            else if (played != copyOffset_.end() && played->second >= 0 && g.allocBytes_[a] > 0) {
+                copy_.release(played->second, alignedAllocBytes(g, a));
+                --held_;
+            }
+        }
+    }
+
+    /// Buffers this run placed and has not freed.
+    int64_t held() const { return held_; }
+    /// Bytes this run could not place.
+    int64_t unplaced() const { return unplaced_; }
+
+  private:
+    const EmittedState &state_;
+    LramAddressSpace copy_;
+    llvm::DenseMap<unsigned, int64_t> copyOffset_; // -1: no address in the copy
+    llvm::DenseMap<unsigned, unsigned> usesPlayed_;
+    int64_t held_ = 0;
+    int64_t unplaced_ = 0;
+};
+
+/// Plays `first` (unless UINT_MAX), then the nodes not emitted in input order: up to `stop`,
+/// then on until no buffer placed by this run is live, but not past `limit` or kTestRunPrograms
+/// programs. Returns the bytes that get no address; `last` is the last node played.
+int64_t unplacedBytesOfRest(
+    const EmittedState &state, unsigned first, unsigned stop, unsigned limit, unsigned &last
+) {
+    const StreamGraph &g = state.g;
+    RestOfInputOrder run(state);
+    if (first != UINT_MAX) {
+        run.play(first);
+    }
+    last = state.firstPending;
+    unsigned programs = 0;
+    for (unsigned j = state.firstPending;
+         j < g.size() && j <= limit && (j <= stop || run.held() > 0); ++j) {
+        if (state.appended[j] || j == first || g.kind_[j] == NodeKind::Pure) {
+            continue;
+        }
+        if (g.kind_[j] == NodeKind::Start && ++programs > kTestRunPrograms) {
+            break;
+        }
+        run.play(j);
+        last = j;
+    }
+    return run.unplaced();
+}
+
+/// True if load `i` now, before the program that reads its buffer, leaves no more bytes without
+/// an address in the rest of the input order than not loading it now. When the rest gets every
+/// address without the load, the load must keep it so: a way to finish without swaps is kept.
+bool loadKeepsRestPlaceable(const EmittedState &state, unsigned i) {
+    unsigned last = 0, baseLast = 0;
+    int64_t withLoad = unplacedBytesOfRest(
+        state, i, static_cast<unsigned>(state.g.firstConsumer_[i]),
+        static_cast<unsigned>(state.g.size()), last
+    );
+    // withLoad == 0 passes anyway (the run without the load is >= 0); it only skips that run.
+    return withLoad == 0 || withLoad <= unplacedBytesOfRest(state, UINT_MAX, last, last, baseLast);
 }
 
 /// Schedule the graph. Returns the new order of the block (terminator last) and
@@ -598,9 +720,10 @@ SmallVector<Operation *> listSchedule(
     // but not in contiguous ranges is not admitted.
     LramAddressSpace space(params.cap);
     llvm::DenseMap<unsigned, int64_t> offsetOf;
-    auto alignedBytes = [&](unsigned a) {
-        return static_cast<int64_t>(align_ceil((uint32_t)g.allocBytes_[a], 8u));
-    };
+    // For the safe-prefetch test: the lowest action not emitted. A pure op can wait long for
+    // its first user (a constant or binding at the top of the function); a test run plays it
+    // with that action, so the run starts after it.
+    unsigned firstPending = 0;
     auto birthBytes = [&](unsigned i) {
         int64_t bytes = 0;
         for (unsigned p : g.pureClosure_[i]) {
@@ -622,7 +745,7 @@ SmallVector<Operation *> listSchedule(
             if (appended[p] || g.allocBytes_[p] == 0) {
                 continue;
             }
-            int64_t size = alignedBytes(p);
+            int64_t size = alignedAllocBytes(g, p);
             int64_t offset = space.allocate(size);
             if (offset < 0) {
                 ok = false;
@@ -642,7 +765,7 @@ SmallVector<Operation *> listSchedule(
                 out.push_back(g.ops_[p]);
                 live += g.allocBytes_[p];
                 if (g.allocBytes_[p] > 0) {
-                    int64_t offset = space.allocate(alignedBytes(p));
+                    int64_t offset = space.allocate(alignedAllocBytes(g, p));
                     if (offset >= 0) {
                         offsetOf[p] = offset;
                     }
@@ -664,7 +787,7 @@ SmallVector<Operation *> listSchedule(
                 live -= g.allocBytes_[a];
                 auto it = offsetOf.find(a);
                 if (it != offsetOf.end()) {
-                    space.release(it->second, alignedBytes(a));
+                    space.release(it->second, alignedAllocBytes(g, a));
                     offsetOf.erase(it);
                 }
             }
@@ -737,8 +860,9 @@ SmallVector<Operation *> listSchedule(
         }
 
         // (2) The DMA engine takes the ready transfer that fits and is needed first
-        // (dmaPriority), if it would start before any running program ends. If none
-        // fits, the one needed first is the forced pick.
+        // (dmaPriority), if it would start before any running program ends. With the
+        // safe-prefetch test, a load must also keep the rest of the input order placeable
+        // (loadKeepsRestPlaceable). If none fits, the one needed first is the forced pick.
         llvm::DenseSet<Value> urgent;
         {
             int64_t k = 0;
@@ -790,6 +914,17 @@ SmallVector<Operation *> listSchedule(
                 }
             }
             if (g.kind_[i] == NodeKind::Store || fits(i, limit, reserve)) {
+                if (params.safePrefetch && g.kind_[i] == NodeKind::Load &&
+                    g.firstConsumer_[i] >= 0) {
+                    while (firstPending < n &&
+                           (appended[firstPending] || g.kind_[firstPending] == NodeKind::Pure)) {
+                        ++firstPending;
+                    }
+                    EmittedState state{g, space, offsetOf, appended, remainingUsers, firstPending};
+                    if (!loadKeepsRestPlaceable(state, i)) {
+                        continue;
+                    }
+                }
                 dma = i;
                 break;
             }
@@ -908,6 +1043,7 @@ struct ScheduleCandidate {
     llvm::DenseMap<Operation *, unsigned> sliceOfStart;
     int64_t predicted = 0;
     int64_t peak = 0;
+    bool needsSwaps = false; // after allocation, set when it is priced
 };
 
 bool sameSchedule(const ScheduleCandidate &a, const ScheduleCandidate &b) {
@@ -917,12 +1053,14 @@ bool sameSchedule(const ScheduleCandidate &a, const ScheduleCandidate &b) {
 /// Runs listSchedule for `capPercent` of the `usable` LRAM and returns the schedule when it
 /// has all `numOps` ops of the block and a prediction below `inputBar`.
 std::optional<ScheduleCandidate> buildScheduleCandidate(
-    const StreamGraph &graph, size_t numOps, int64_t usable, int64_t capPercent, int64_t inputBar
+    const StreamGraph &graph, size_t numOps, int64_t usable, int64_t capPercent, int64_t inputBar,
+    bool safe
 ) {
     ListScheduleParams params;
     params.cap = usable * capPercent / 100;
     params.prefetchCap = params.cap * clListPrefetchPercent / 100;
     params.urgentStarts = clListUrgentStarts;
+    params.safePrefetch = safe;
     params.sliceCount = TorqHw::get().getSliceCount();
     ScheduleCandidate candidate;
     candidate.capPercent = capPercent;
@@ -930,8 +1068,9 @@ std::optional<ScheduleCandidate> buildScheduleCandidate(
         listSchedule(graph, params, candidate.sliceOfStart, candidate.predicted, candidate.peak);
     if (candidate.order.size() != numOps || candidate.predicted >= inputBar) {
         LLVM_DEBUG(
-            llvm::dbgs() << "[prefetch] cap " << capPercent << "%: predicted "
-                         << candidate.predicted << " cyc, input " << inputBar << " cyc; skipped\n"
+            llvm::dbgs() << "[prefetch] cap " << capPercent << "%" << (safe ? " safe" : "")
+                         << ": predicted " << candidate.predicted << " cyc, input " << inputBar
+                         << " cyc; skipped\n"
         );
         return std::nullopt;
     }
@@ -939,10 +1078,13 @@ std::optional<ScheduleCandidate> buildScheduleCandidate(
 }
 
 /// Builds and prices the schedule of each cap (100%, 85% and 70% of --torq-list-cap-percent of
-/// the `usable` LRAM) in turn; a smaller cap leaves the allocator more room. Returns the first
-/// schedule that places without swaps and beats `input` after allocation (a placed schedule
-/// that does not beat it is dropped). If none does, returns the fastest schedule with swaps
-/// that beats `input`, else nothing. `price` prices a schedule after allocation and leaves
+/// the `usable` LRAM) in turn; a smaller cap leaves the allocator more room. When a schedule
+/// needs swaps, the cap is scheduled again with the safe-prefetch test (--torq-list-safe-prefetch),
+/// which loads a buffer early only if the rest of the input order stays placeable. Returns the
+/// first schedule that places without swaps and beats `input` after allocation (a placed schedule
+/// that does not beat it is dropped), or the fastest schedule with swaps priced before it when
+/// that one is faster. If none places, returns the fastest schedule with swaps that beats
+/// `input`, else nothing. `price` prices a schedule after allocation and leaves
 /// the input order in the block.
 std::optional<ScheduleCandidate> chooseSchedule(
     const StreamGraph &graph, size_t numOps, int64_t usable, int64_t inputBar,
@@ -956,39 +1098,57 @@ std::optional<ScheduleCandidate> chooseSchedule(
     int64_t bestSwappedMakespan = 0;
 
     for (int64_t capPercent : capPercents) {
-        std::optional<ScheduleCandidate> candidate =
-            buildScheduleCandidate(graph, numOps, usable, capPercent, inputBar);
-        if (!candidate) {
-            continue;
-        }
-        if (llvm::any_of(tried, [&](const ScheduleCandidate &prev) {
-                return sameSchedule(prev, *candidate);
-            })) {
-            LLVM_DEBUG(
-                llvm::dbgs() << "[prefetch] cap " << capPercent
-                             << "%: duplicate schedule; skipped\n"
-            );
-            continue;
-        }
-        AllocOutcome outcome = price(*candidate);
-        LLVM_DEBUG(
-            llvm::dbgs() << "[prefetch] cap " << candidate->capPercent << "%: predicted "
-                         << candidate->predicted << " cyc, peak " << candidate->peak << " B, "
-                         << (outcome.noSwaps ? "placed" : "needs swaps")
-                         << ", after allocation: " << cyclesText(outcome) << " cyc, input "
-                         << cyclesText(input.best) << " cyc\n"
-        );
-        if (outcome.noSwaps) {
-            if (beatsOutcome(outcome, input.best)) {
-                return candidate;
+        // The schedule of the cap, then the same cap with the safe-prefetch test when that
+        // schedule needs swaps.
+        bool needsSwaps = false;
+        for (bool safe : {false, true}) {
+            if (safe && (!clListSafePrefetch || !needsSwaps)) {
+                break;
             }
+            std::optional<ScheduleCandidate> candidate =
+                buildScheduleCandidate(graph, numOps, usable, capPercent, inputBar, safe);
+            if (!candidate) {
+                continue;
+            }
+            auto prev = llvm::find_if(tried, [&](const ScheduleCandidate &earlier) {
+                return sameSchedule(earlier, *candidate);
+            });
+            if (prev != tried.end()) {
+                LLVM_DEBUG(
+                    llvm::dbgs() << "[prefetch] cap " << capPercent << "%" << (safe ? " safe" : "")
+                                 << ": duplicate schedule; skipped\n"
+                );
+                // The safe-prefetch schedule of this cap can still differ: its test uses this cap.
+                needsSwaps = prev->needsSwaps;
+                continue;
+            }
+            AllocOutcome outcome = price(*candidate);
+            LLVM_DEBUG(
+                llvm::dbgs() << "[prefetch] cap " << candidate->capPercent << "%"
+                             << (safe ? " safe" : "") << ": predicted " << candidate->predicted
+                             << " cyc, peak " << candidate->peak << " B, "
+                             << (outcome.noSwaps ? "placed" : "needs swaps")
+                             << ", after allocation: " << cyclesText(outcome) << " cyc, input "
+                             << cyclesText(input.best) << " cyc\n"
+            );
+            needsSwaps = !outcome.noSwaps;
+            candidate->needsSwaps = needsSwaps;
+            if (outcome.noSwaps) {
+                if (beatsOutcome(outcome, input.best)) {
+                    // A schedule with swaps priced before can still be faster after allocation.
+                    if (bestSwapped && bestSwappedMakespan < outcome.simulatedMakespan) {
+                        return bestSwapped;
+                    }
+                    return candidate;
+                }
+            }
+            else if (beatsOutcome(outcome, input.best) &&
+                     (!bestSwapped || outcome.simulatedMakespan < bestSwappedMakespan)) {
+                bestSwapped = *candidate;
+                bestSwappedMakespan = outcome.simulatedMakespan;
+            }
+            tried.push_back(std::move(*candidate));
         }
-        else if (beatsOutcome(outcome, input.best) &&
-                 (!bestSwapped || outcome.simulatedMakespan < bestSwappedMakespan)) {
-            bestSwapped = *candidate;
-            bestSwappedMakespan = outcome.simulatedMakespan;
-        }
-        tried.push_back(std::move(*candidate));
     }
     return bestSwapped;
 }

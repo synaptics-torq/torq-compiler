@@ -86,14 +86,14 @@ def load_of(name, size):
   torq_hl.load %w{name} : memref<{size}xi8> to %{name} : memref<{size}xi8, #lram> {{element_size_bytes = {size} : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = 100 : i64}}"""
 
 
-def program_run_args(name, args, cycles, code_cycles=1):
-    """A slice program that reads the LRAM buffers args (name, size) for cycles cycles, its
-    code load, its start_program and its wait_program."""
+def program_run_args(name, args, cycles, code_cycles=1, writes=()):
+    """A slice program that reads the LRAM buffers args (name, size) for cycles cycles (and
+    writes those named in writes), its code load, its start_program and its wait_program."""
     types = ", ".join(f"memref<{size}xi8, #lram>" for _, size in args)
     block_args = ", ".join(
         f"%arg{i}: memref<{size}xi8, #lram>" for i, (_, size) in enumerate(args))
     values = ", ".join(f"%{arg}" for arg, _ in args)
-    accesses = ", ".join("1 : i32" for _ in args)
+    accesses = ", ".join("2 : i32" if arg in writes else "1 : i32" for arg, _ in args)
     return f"""
   %{name} = torq_hl.program "{name}" : !torq_hl.program<slice> {{
   ^bb0({block_args}):
@@ -139,6 +139,13 @@ def check_one_program_per_slice(lines, programs):
             running[slice_of[inv]] = inv
         else:
             del running[slice_of[inv]]
+
+
+def wait_line(lines, name):
+    """The index of the wait_program of the program name in lines."""
+    inv = next(re.search(r"(%\w+), %\w+ = torq_hl.create_invocation", line).group(1)
+               for line in lines if f'create_invocation "{name}"' in line)
+    return first_line(lines, f"torq_hl.wait_program {inv} ")
 
 
 def program_wait(name):
@@ -386,6 +393,44 @@ def test_program_over_the_cap_with_both_slices_busy(torq_compiler, tmp_path):
         torq_compiler, tmp_path, mlir, "SL2610", ["--torq-list-cap-percent=30"]
     )
     check_one_program_per_slice(lines, 4)
+
+
+# Four programs in a row on SR200 (LRAM 256 KB). pk reads the weights wk and the output ak-1 of
+# the program before it, and writes ak; a3 is 104 KB. Each weight load fits next to the program
+# that runs, but w3 loaded while p2 runs splits the free LRAM so that a3 then finds no range in
+# one piece: the allocator has to swap.
+_BLOCK = 26000
+_WEIGHTS = {1: 2 * _BLOCK + 8, 2: _BLOCK + 16, 3: 2 * _BLOCK + 24, 4: 2 * _BLOCK + 32}
+_OUTPUTS = {1: 2 * _BLOCK, 2: 2 * _BLOCK, 3: 4 * _BLOCK, 4: 2 * _BLOCK}
+
+
+def _four_programs():
+    body = "".join(f"\n  %a{k} = memref.alloc() : memref<{size}xi8, #lram>"
+                   for k, size in _OUTPUTS.items())
+    for k in range(1, 5):
+        args = [(f"w{k}", _WEIGHTS[k])] + ([(f"a{k - 1}", _OUTPUTS[k - 1])] if k > 1 else [])
+        body += load_of(f"w{k}", _WEIGHTS[k]) + program_run_args(
+            f"p{k}", args + [(f"a{k}", _OUTPUTS[k])], 3000, writes=[f"a{k}"])
+    return func_of([(f"w{k}", size) for k, size in _WEIGHTS.items()], body)
+
+
+@pytest.mark.ci
+def test_early_load_waits_when_it_would_split_lram(torq_compiler, tmp_path):
+    """Every schedule that loads w3 while p2 runs needs swaps, so without the safe-prefetch test
+    the pass keeps the input order. With it, the scheduler loads w3 after p2 and still loads w2
+    while p1 runs: that schedule places without swaps and is kept."""
+    mlir = _four_programs()
+    lines = run_prefetch_inputs(torq_compiler, tmp_path, mlir, "SR200")
+    load_w2 = first_line(lines, f"memref<{_WEIGHTS[2]}xi8> to")
+    load_w3 = first_line(lines, f"memref<{_WEIGHTS[3]}xi8> to")
+    assert load_w2 < wait_line(lines, "p1"), "w2 is not loaded while p1 runs"
+    assert load_w3 > wait_line(lines, "p2"), "w3 is loaded while p2 runs"
+
+    lines = run_prefetch_inputs(
+        torq_compiler, tmp_path, mlir, "SR200", ["--torq-list-safe-prefetch=false"]
+    )
+    assert first_line(lines, f"memref<{_WEIGHTS[2]}xi8> to") > wait_line(lines, "p1"), \
+        "without the safe-prefetch test, a schedule that needs swaps was kept"
 
 
 @pytest.mark.ci

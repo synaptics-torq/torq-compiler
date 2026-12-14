@@ -171,7 +171,7 @@ flowchart TD
     C1 -- found --> C2[start it on the first free slice\nsliceEnd = t + compute; t += 1]
     C1 -- none, and no slice running\nor no ready wait and no\nready load/store --> C3[force the oldest ready start\non the first free slice]
     C1 -- none, and a wait or a\nload/store can go first --> D
-    C -- no --> D{ready load/store that fits,\nneeded first?}
+    C -- no --> D{ready load/store that fits,\nneeded first? in the safe-prefetch\nschedule a load must also pass\nthe safe-prefetch test}
     D -- found, and it can start\nbefore the first running\nprogram ends --> D1[emit it\nt = max t,dmaFree + dur]
     D -- otherwise --> E{a program running?}
     E -- yes --> E1[emit the wait of the slice\nthat ends first\nt = max t, sliceEnd; slice free]
@@ -199,7 +199,10 @@ In words:
      to `prefetchCap` (40% of `cap`);
    - every load also leaves a **reserve**: room for the largest program that starts
      before the load's consumer. The loaded buffer stays alive across those
-     programs, so they must still fit next to it.
+     programs, so they must still fit next to it;
+   - in the safe-prefetch schedule (section 8), a load must also pass the
+     safe-prefetch test: the rest of the input order must still get as many LRAM
+     addresses with the load as without it.
 
    Emit the transfer only if it can start **before the first running program ends**
    (`max(t, dmaFree) <= earliestEnd`). Otherwise the stream would sit in a
@@ -374,6 +377,9 @@ the next program, so L3 is urgent and may use the full `cap`.
 Without these limits the scheduler would greedily load weights for programs far
 ahead and fill LRAM. The near programs would then not fit, and the allocator would
 have to insert swaps (spill and reload DMA), which costs more than the overlap gains.
+These limits count bytes only. When the free bytes are enough but no free range is in
+one piece, the allocator still has to swap; the safe-prefetch schedule (section 8)
+holds back the early loads that cause this.
 
 ## 8. Step 3: choosing a schedule (`runOnOperation`, `chooseSchedule`)
 
@@ -385,18 +391,20 @@ flowchart TD
     G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is\nand with the constant-load moves] --> L
     subgraph L [chooseSchedule: one run over the caps]
       direction TB
-      a1[for cap in 100%, 85%, 70% of usable LRAM] --> a2[listSchedule]
+      a1[for cap in 100%, 85%, 70% of usable LRAM:\nthe plain schedule, then the safe-prefetch\nschedule if the plain one needs swaps] --> a2[listSchedule]
       a2 --> a3{predicted < input bar?\nmax of the prediction and\nthe real cost of the input order}
       a3 -- no --> a1
-      a3 -- yes --> a4{same schedule as\nan earlier cap?}
-      a4 -- yes --> a1
+      a3 -- yes --> a4{same schedule as\nan earlier one?}
+      a4 -- yes: take its\nneeds-swaps answer --> a1
       a4 -- no --> a5[real allocator on a clone:\nmeasureRealAllocation\nmakespan, swaps or no swaps]
       a5 --> a6{faster than the input order\nafter allocation, as it is and\nwith the constant-load moves?}
       a6 -- no --> a1
       a6 -- yes, with swaps --> b1[keep the fastest: bestSwapped]
       b1 --> a1
     end
-    a6 -- yes, no swaps --> DONE[commit order + slice ids]
+    a6 -- yes, no swaps --> F{bestSwapped kept\nand faster?}
+    F -- yes --> K2[commit bestSwapped]
+    F -- no --> DONE[commit order + slice ids]
     L -- no cap placed and won --> LO{bestSwapped?}
     LO -- yes --> K[commit bestSwapped]
     LO -- no --> IN[keep the input order,\nwith the constant-load moves if they are faster]
@@ -405,7 +413,9 @@ flowchart TD
 - The pass takes the first schedule that the allocator places without a single swap and
   that is faster than the input order after allocation. A smaller `cap` leaves the
   allocator slack the model cannot see: alignment, fragmentation, NSS program slots. On
-  most functions the first cap places, and the pass stops there.
+  most functions the first cap places, and the pass stops there. If a schedule with swaps
+  that the pass priced before is faster after allocation, the pass takes that one instead;
+  it is already priced, so this costs nothing.
 - `measureRealAllocation` runs the allocation tail of the real pipeline on a clone. It
   gives the makespan after allocation, and it tells if the allocator added swaps: a swap
   adds DMA loads or stores, so it compares the count of top-level loads and stores before
@@ -416,12 +426,14 @@ flowchart TD
   1686.0 us (the time of `constant-loads`) with this check. A placed schedule that does
   not beat it is dropped.
 - A schedule that needs swaps does not stop the run. The pass keeps the fastest one that
-  beats the input order, and applies it only when no cap places without swaps and wins.
+  beats the input order, and applies it when no cap places without swaps and wins, or when
+  it is faster than the placed schedule that stops the run.
   This occurs mostly when the **input order itself** needs more LRAM than exists, so the
   allocator swaps whatever the order. A schedule with a few swaps can also beat an input
   order that places without swaps, when its overlap gains more than the swaps cost.
 - When two caps give the same schedule (same order and same slices), the pass prices it
-  only once.
+  only once. The safe-prefetch schedule of the second cap is still built when the earlier
+  schedule needed swaps, because its test uses the LRAM of this cap.
 - A schedule must beat the input order. Before the pass prices a schedule after
   allocation, its prediction must be lower than the higher of two prices of the input
   order: the prediction, and the real cost after allocation (with the constant-load moves
@@ -440,11 +452,52 @@ flowchart TD
   cycles with the moves. When the moves are faster, the input order gets them
   (inceptionresnetv2 conv2d_173 on SR200: 3238991 cycles, 3721596 without).
 
+### The safe-prefetch test
+
+When the schedule of a cap needs swaps, `chooseSchedule` builds the same cap again with
+the safe-prefetch test (`--torq-list-safe-prefetch`) and prices that schedule too.
+
+Why the swaps occur: the scheduler and the allocator place buffers with the same
+policy, but the scheduler sees only the present step. It loads a weight early into the
+free range it sees now. Some steps later, a program needs a large buffer: the free bytes
+are enough, but no free range is in one piece. Nothing else can go first, so the
+scheduler starts the program anyway (rule 2, the forced start), and the allocator must
+compact LRAM: it copies buffers out to XRAM and back.
+
+The test: before step (2) takes a load, `loadKeepsRestPlaceable` plays the rest of the
+input order on a copy of `space`, from the first action not emitted:
+
+1. Put the load in the copy.
+2. Play the actions not emitted in input order, each load at its place in the input
+   order, up to the program that reads the load's buffer. Then play on until no buffer
+   placed by the run is live, at most 256 programs.
+3. Count the bytes that get no address in the copy. Do the same without the load, over
+   the same nodes.
+
+The load goes now only if it leaves no more bytes without an address than without it.
+When the input order fits, this means: no byte without an address over the next programs
+(at most 256), so the input order can still finish without swaps at that point. Program
+starts are not tested.
+
+The test costs time on large functions, so the pass runs it only for a cap whose
+schedule needs swaps. A function whose schedule places without swaps pays nothing.
+
+Effect:
+
+- When the input order fits LRAM, the schedule with the test keeps most of the overlap of
+  the schedule without it and needs fewer swaps or none, so it is often kept where the
+  schedule without the test was dropped.
+- When the input order itself needs swaps, the test can only stop early loads from adding
+  swaps. The schedule with the test then often still loses to the input order.
+- A schedule can get slower: when the safe-prefetch schedule of a cap places without
+  swaps, the search stops there, although a schedule with swaps of a smaller cap, not
+  built yet, can be faster after allocation.
+
 Every attempt runs the real allocator on a clone. A block pays 1 allocator run for the
 input order as it is, 1 more for the input order with the constant-load moves when the
 moves change the order, and 1 for each cap whose schedule passes the bar and is not a
-duplicate: at most 5 runs. The pass throws the clones away,
-so it runs them without the MLIR verifier.
+duplicate, plus 1 for its safe-prefetch schedule when it needs swaps: at most 8 runs.
+The pass throws the clones away, so it runs them without the MLIR verifier.
 
 ## 9. The tile budgets
 
@@ -492,7 +545,11 @@ TileAndFuse first looks at the whole function:
 - **No swaps in the model.** The scheduler assumes everything it schedules stays in
   LRAM. When the input order itself is over LRAM, no schedule places without swaps, and
   on some models the schedule is predicted slower than the input order and is dropped.
-  This occurs on convolution models whose tiles fill LRAM (section 9).
+  This occurs on convolution models whose tiles fill LRAM (section 9). The safe-prefetch
+  test (section 8) checks each early load against the input order, so it reduces the swaps
+  that the scheduler's own early loads cause, but not those that the input order already
+  has. It does not guarantee zero: program starts are not tested, and each test looks at
+  most 256 programs ahead.
 - **FIFO policy.** "Oldest ready first" is simple and keeps the order close to the
   input, but it is not critical-path aware. A long chain is not started earlier than
   its position says.
@@ -519,3 +576,4 @@ algorithm flag itself.
 | `--torq-list-cap-percent` | 100 | first cap, in % of usable LRAM (then x0.85 and x0.70) |
 | `--torq-list-prefetch-percent` | 40 | `prefetchCap`, in % of `cap`, for loads of far programs |
 | `--torq-list-urgent-starts` | 4 | how many upcoming programs count as near |
+| `--torq-list-safe-prefetch` | true | when a schedule needs swaps, build it again with the safe-prefetch test (section 8) |
