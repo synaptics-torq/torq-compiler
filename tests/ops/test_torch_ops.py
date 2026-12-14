@@ -20,6 +20,7 @@ from .torch_ops_models import (
 from torq.testing.comparison import compare_test_results
 from torq.testing.numpy import _run_ort_fp32
 from torq.testing.versioned_fixtures import (
+    versioned_cached_data_fixture,
     versioned_generated_file_fixture,
     versioned_unhashable_object_fixture,
 )
@@ -75,8 +76,8 @@ def torch_ops_torch_mlir_model_file(request, versioned_file, torch_ops_torch_mod
         f.write(str(importer.module))
 
 
-@versioned_unhashable_object_fixture
-def onnx_fp32_reference_results(torch_ops_onnx_model, input_data):
+@versioned_cached_data_fixture
+def onnx_fp32_reference_results(request, torch_ops_onnx_model, input_data):
     """The outputs of onnxruntime, which has no bf16 kernels, on the ONNX model of the case cast to
     fp32, rounded to bf16. For bf16 cases whose llvm-cpu reference is wrong, or less accurate than
     Torq: it accumulates bf16 convs, matmuls and reductions in bf16, while Torq accumulates them in

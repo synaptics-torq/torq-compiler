@@ -547,29 +547,54 @@ def runtime_hw_type(request):
     return request.param
 
 
+# a module with one dispatch, compiled for the host CPU by _host_cpu
+_HOST_CPU_PROBE = """func.func @f(%a: tensor<4xf32>) -> tensor<4xf32> {
+  %0 = arith.addf %a, %a : tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+"""
+
+
 @functools.cache
 def _host_cpu():
-    """The model and features of the CPU of this host, as the OS reports them."""
-    if sys.platform == 'darwin':
-        return subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True, text=True,
-                              check=True).stdout.strip()
-
-    # the first processor; x86 lists its features as flags, arm64 as Features
-    first_cpu = Path('/proc/cpuinfo').read_text().split('\n\n')[0]
-    fields = dict((key.strip(), value) for key, value in
-                  (line.split(':', 1) for line in first_cpu.splitlines() if ':' in line))
-    keys = ('model name', 'flags', 'CPU implementer', 'CPU part', 'Features')
-    return {key: fields[key].strip() for key in keys if key in fields}
+    """
+    The CPU of this host as LLVM resolves it for --iree-llvmcpu-target-cpu=host: its target triple,
+    CPU name and CPU features, from the executable target that iree-compile makes. Not the OS
+    description of the CPU (/proc/cpuinfo), which also lists features that depend on the kernel or
+    the hypervisor, so that hosts of the same CPU type, e.g. the CI runners of one type, share it.
+    """
+    cmd = [_find_iree_tool('IREE_COMPILE', 'iree-compile'), '--iree-hal-target-backends=llvm-cpu',
+           '--iree-llvmcpu-target-cpu=host', '--compile-to=executable-sources', '-']
+    ir = subprocess.run(cmd, input=_HOST_CPU_PROBE, capture_output=True, text=True, check=True).stdout
+    cpu = {}
+    for key in ('target_triple', 'cpu', 'cpu_features'):
+        match = re.search(rf'\b{key} = "([^"]*)"', ir)
+        if not match:
+            raise RuntimeError(f"No {key} in the executable target of {' '.join(cmd)}")
+        cpu[key] = match.group(1)
+    return cpu
 
 
 @versioned_hashable_object_fixture
 def host_cpu():
     """
-    The CPU of this host. Part of the version of the results that depend on it: the code compiled
-    for the host CPU, which may not run on another CPU, and the LLVM-CPU references, which can
-    differ slightly between CPUs.
+    The CPU type of this host (see _host_cpu). Part of the version of the results that depend on
+    it: the code compiled for the host CPU, which may not run on another CPU, and the LLVM-CPU
+    references, which can differ slightly between CPUs.
     """
     return _host_cpu()
+
+
+def pytest_report_header(config):
+    # the CPU type in the version of the results compiled for the host CPU: hosts that print the
+    # same share them (see host_cpu)
+    try:
+        cpu = _host_cpu()
+    except Exception as e:
+        return f"host CPU (LLVM): unknown ({e})"
+    features = cpu["cpu_features"]
+    return [f"host CPU (LLVM): {cpu['cpu']}, {cpu['target_triple']}, features {_hash_data(features)[:12]}",
+            f"host CPU features: {features}"]
 
 
 @pytest.fixture

@@ -29,5 +29,5 @@ test_keras_app.py::test_keras_app_tflite_torq[full_model_inceptionresnetv2-*]
 # Gemma3 decoder head of the int4/int8 model (C model job: compile 51 s on sl2610-v1 and 116 s on
 # sr200-v1, run 64 s): matmul_dql_q8_0* (tests/testdata/torch_ops/matmul.py) check its int8
 # block-dequantized matmul (matmul_dql_q8_0_wide_n with weights larger than LRAM), and
-# lm_head_full_model the same 640x162577 matmul in bf16
+# lm_head_layer_MatMul_0 the same 640x162577 matmul in bf16
 test_onnx_gemma3.py::test_onnx_model_torq[hybrid_lm_head-*]

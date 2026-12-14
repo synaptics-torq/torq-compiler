@@ -294,6 +294,13 @@ reuse its results.
 A fixture that takes a plain value, such as a ``request.param``, needs a version for it: wrap it
 in a ``versioned_hashable_object_fixture`` first.
 
+A cached fixture must take as parameters all the fixtures whose value it uses: a fixture it gets
+with ``request.getfixturevalue`` is not part of its version, so a change of that fixture would
+reuse a stale result. A result with a fallback, such as a reference that falls back to the
+LLVM-CPU one when ONNX Runtime and NumPy can't run the model, is split in two: a cached fixture
+for the first choice, which returns ``None`` when it fails, and an uncached one that returns it or
+gets the fallback, itself cached (see ``numpy_reference_results``).
+
 ```python
 @versioned_hashable_object_fixture
 def versioned_myparameter(myparameter):
@@ -398,7 +405,9 @@ jobs on hardware read, and no other run does.
 A session only gets the results it would compute itself, so a developer gets the compiles of
 the CI store only with the same options (CI passes ``--no-phases-dump``), on the same OS (the
 Python version and packages are in the salt) and, for the code compiled for the host CPU (sim
-compiles and LLVM-CPU references), on the same CPU.
+compiles and LLVM-CPU references), on a CPU of the same type: the ``host_cpu`` fixture is the
+CPU name and features that LLVM finds on the host, so CI runners of the same type share these
+results.
 
 ## Cases from models
 

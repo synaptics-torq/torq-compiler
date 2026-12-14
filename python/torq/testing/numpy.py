@@ -7,7 +7,7 @@ import onnx
 import onnxruntime
 from onnx import numpy_helper, TensorProto
 
-from .versioned_fixtures import versioned_unhashable_object_fixture
+from .versioned_fixtures import versioned_cached_data_fixture, versioned_unhashable_object_fixture
 
 # The pure numpy/ONNX reference implementations live in torq.lab.verification.reference.
 # They are imported here so the pytest fixtures below can delegate to them and so
@@ -27,8 +27,8 @@ from torq.lab.verification.reference import (  # noqa: F401
 )
 
 
-@versioned_unhashable_object_fixture
-def numpy_gelu_reference_results(input_data, mlir_io_spec):
+@versioned_cached_data_fixture
+def numpy_gelu_reference_results(request, input_data, mlir_io_spec):
     assert len(input_data) == 1
     assert len(mlir_io_spec.outputs) == 1
 
@@ -38,8 +38,8 @@ def numpy_gelu_reference_results(input_data, mlir_io_spec):
     return [torch_tanh_gelu_numpy(input_data[0], output_dtype)]
 
 
-@versioned_unhashable_object_fixture
-def numpy_matmul_reference_results(input_data, mlir_io_spec):
+@versioned_cached_data_fixture
+def numpy_matmul_reference_results(request, input_data, mlir_io_spec):
     """Compute matmul reference in float32 then cast back to output dtype."""
     assert len(input_data) == 2
     assert len(mlir_io_spec.outputs) == 1
@@ -90,7 +90,7 @@ def _parse_uniform_bf16_constant_onnx(onnx_model_file):
     raise ValueError(f"no uniform bf16 constant in {onnx_model_file.file_path}")
 
 
-@versioned_unhashable_object_fixture
+@versioned_cached_data_fixture
 def numpy_matmul_const_weight_reference_results(request, input_data, mlir_io_spec, mlir_model_file):
     """Compute a uniform-const-weight matmul reference in fp32, round once to bf16.
 
@@ -112,6 +112,8 @@ def numpy_matmul_const_weight_reference_results(request, input_data, mlir_io_spe
     try:
         value, shape = _parse_uniform_bf16_constant(mlir_model_file)
     except ValueError:
+        # the MLIR model is generated from this ONNX model: its version, part of the version of
+        # this result, covers the ONNX model
         value, shape = _parse_uniform_bf16_constant_onnx(
             request.getfixturevalue("onnx_model_file"))
     weight = np.full(shape, value, dtype=np.float32)
@@ -119,8 +121,8 @@ def numpy_matmul_const_weight_reference_results(request, input_data, mlir_io_spe
     return [result.astype(output_dtype)]
 
 
-@versioned_unhashable_object_fixture
-def numpy_conv_reference_results(input_data, mlir_io_spec, mlir_model_file):
+@versioned_cached_data_fixture
+def numpy_conv_reference_results(request, input_data, mlir_io_spec, mlir_model_file):
     """Reference for linalg.conv_1d/conv_2d computed in numpy with fp32 accumulation.
 
     Bypasses the llvm-cpu reference, which accumulates the bf16 conv in bf16
@@ -141,8 +143,8 @@ def numpy_conv_reference_results(input_data, mlir_io_spec, mlir_model_file):
     return [result.astype(output_dtype)]
 
 
-@versioned_unhashable_object_fixture
-def numpy_global_average_pool_reference_results(input_data):
+@versioned_cached_data_fixture
+def numpy_global_average_pool_reference_results(request, input_data):
     """Compute GlobalAveragePool reference in numpy with FP32 accumulation.
 
     For bf16 inputs, numpy promotes to float32 for accumulation
@@ -153,8 +155,8 @@ def numpy_global_average_pool_reference_results(input_data):
     return [numpy_global_average_pool(data[0])]
 
 
-@versioned_unhashable_object_fixture
-def numpy_instancenorm_reference_results(input_data, mlir_io_spec, mlir_model_file):
+@versioned_cached_data_fixture
+def numpy_instancenorm_reference_results(request, input_data, mlir_io_spec, mlir_model_file):
     """InstanceNormalization reference computed in numpy with fp32 accumulation.
 
     Bypasses the llvm-cpu reference, whose bf16-accumulated mean/variance is wildly
@@ -171,8 +173,8 @@ def numpy_instancenorm_reference_results(input_data, mlir_io_spec, mlir_model_fi
     return [numpy_instance_norm(data[0], scale, bias, eps, output_dtype)]
 
 
-@versioned_unhashable_object_fixture
-def numpy_reducemean_reference_results(input_data, mlir_io_spec, mlir_model_file):
+@versioned_cached_data_fixture
+def numpy_reducemean_reference_results(request, input_data, mlir_io_spec, mlir_model_file):
     """ReduceMean reference computed in numpy with fp32 accumulation.
 
     Bypasses the llvm-cpu reference, whose bf16-accumulated mean is wildly
@@ -242,10 +244,9 @@ def has_bf16_einsum(model):
     return False
 
 
-@versioned_unhashable_object_fixture
-def numpy_reference_results(request, onnx_model_file, input_data):
-    """Generate reference using numpy for bf16 MatMul (onnxruntime doesn't support it).
-    Falls back to llvmcpu if numpy cannot handle an operation."""
+def run_onnxruntime_or_numpy(onnx_model_file, input_data):
+    """The outputs of the ONNX model on input_data: from onnxruntime, else (e.g. for a bf16 MatMul,
+    which onnxruntime doesn't support) from the numpy executor. None if neither can run it."""
     onnx_model = onnx.load(str(onnx_model_file))
 
     if not has_bf16_matmul(onnx_model) or not has_bf16_einsum(onnx_model):
@@ -258,10 +259,24 @@ def numpy_reference_results(request, onnx_model_file, input_data):
     try:
         return execute_onnx_model_numpy(onnx_model, input_data)
     except Exception as e:
-        # Fall back to llvmcpu if numpy cannot handle the operation
-        llvmcpu_reference_results = request.getfixturevalue("llvmcpu_reference_results").data
-        print(f"Warning: Numpy reference failed, falling back to llvmcpu: {e}")
-        return llvmcpu_reference_results
+        print(f"Warning: Numpy reference failed: {e}")
+        return None
+
+
+@versioned_cached_data_fixture
+def onnxruntime_or_numpy_reference_results(request, onnx_model_file, input_data):
+    """run_onnxruntime_or_numpy on the ONNX model of the case, cached: None if neither can run it."""
+    return run_onnxruntime_or_numpy(onnx_model_file, input_data)
+
+
+@versioned_unhashable_object_fixture
+def numpy_reference_results(request, onnxruntime_or_numpy_reference_results):
+    """Generate reference using numpy for bf16 MatMul (onnxruntime doesn't support it).
+    Falls back to llvmcpu if numpy cannot handle an operation. Both are cached."""
+    if onnxruntime_or_numpy_reference_results is not None:
+        return onnxruntime_or_numpy_reference_results
+    print("Warning: falling back to the llvmcpu reference")
+    return request.getfixturevalue("llvmcpu_reference_results").data
 
 
 def _cast_bf16_model_to_fp32(model):

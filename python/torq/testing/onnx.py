@@ -337,9 +337,8 @@ def _prepare_onnxruntime_feed_value(data):
 def onnx_params(case_config):
     return {"opset": case_config.get("opset", 20)}
 
-@versioned_unhashable_object_fixture
-def onnx_reference_results(request, onnx_ref_data, convert_io_dtypes_policy):
-    onnx_model_file = request.getfixturevalue("onnx_model_file").file_path
+@versioned_cached_data_fixture
+def onnx_reference_results(request, onnx_model_file, onnx_ref_data, convert_io_dtypes_policy):
     onnx_model = onnx.load(str(onnx_model_file))
     onnx.checker.check_model(onnx_model)
     ort_session = onnxruntime.InferenceSession(str(onnx_model_file))
@@ -400,11 +399,27 @@ from .numpy import (
     execute_onnx_model_numpy,
     numpy_gelu_reference_results,
     numpy_reference_results,
+    run_onnxruntime_or_numpy,
 )
 
 
+@pytest.fixture
+def composite_onnx_model_file(request, onnx_quant_config):
+    """The ONNX model of composite_reference_results: the quantized one when quantization is
+    enabled (via --quantize or by overriding the ``onnx_quant_config`` fixture)."""
+    quantize = onnx_quant_config.data["quantize"]
+    return request.getfixturevalue("onnx_quantized_model_file" if quantize else "onnx_model_file")
+
+
+@versioned_cached_data_fixture
+def composite_onnx_reference_results(request, composite_onnx_model_file, input_data):
+    """The ONNXRuntime, else numpy, outputs of composite_reference_results: None if neither can run
+    the model."""
+    return run_onnxruntime_or_numpy(composite_onnx_model_file, input_data)
+
+
 @versioned_unhashable_object_fixture
-def composite_reference_results(request, input_data, onnx_quant_config):
+def composite_reference_results(request):
     """
     Generate reference using a chained fallback strategy:
     1. ONNXRuntime (fastest, most accurate for f32)
@@ -417,30 +432,14 @@ def composite_reference_results(request, input_data, onnx_quant_config):
     ONNX model (via onnx_quantized_model_file) so the TORQ compiled output is
     compared against the same quantized integer graph instead of the original
     FP32 model.
+
+    Each of them is cached (1 and 2 by composite_onnx_reference_results).
     """
-    # Try ONNX-based paths first if an ONNX model is available.
+    # 1-2. ONNXRuntime, else numpy, if an ONNX model is available
     try:
-        use_quantize = onnx_quant_config["quantize"]
-        if use_quantize:
-            onnx_model_file = request.getfixturevalue("onnx_quantized_model_file").file_path
-        else:
-            onnx_model_file = request.getfixturevalue("onnx_model_file").file_path
-        onnx_model = onnx.load(str(onnx_model_file))
-
-        # 1. Try ONNXRuntime first
-        if not has_bf16_matmul(onnx_model) or not has_bf16_einsum(onnx_model):
-            try:
-                ort_session = onnxruntime.InferenceSession(str(onnx_model_file))
-                ort_inputs = {inp.name: input_data[i] for i, inp in enumerate(ort_session.get_inputs())}
-                return ort_session.run(None, ort_inputs)
-            except Exception:
-                pass
-
-        # 2. Try numpy fallback
-        try:
-            return execute_onnx_model_numpy(onnx_model, input_data)
-        except Exception:
-            pass
+        results = request.getfixturevalue("composite_onnx_reference_results").data
+        if results is not None:
+            return results
     except Exception:
         pass
 

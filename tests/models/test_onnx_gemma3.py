@@ -236,6 +236,14 @@ def _generate_cases(cache):
     return cases
 
 
+def _ci_marks(name):
+    """The CI markers of a case. The full models of the components of the source (fp32) model are
+    left out: only the hybrid model is used in production. They still run without -m ci."""
+    if name.endswith("_full_model") and not name.startswith("hybrid_"):
+        return ()
+    return (pytest.mark.ci, pytest.mark.fpga_ci)
+
+
 def pytest_generate_tests(metafunc):
     cache = metafunc.config.cache
     # The models (about 1 GB) are downloaded and split into components only when a test needs
@@ -248,11 +256,11 @@ def pytest_generate_tests(metafunc):
     # on pushes, and on pull requests only with the run-release-only label (release_only marker).
     # The hybrid full model is also the only one that runs on the Astra Machina board.
     marks = {
-        "source_full_model": pytest.mark.skip(
-            reason="too long, hybrid_int4_int8_full_model covers it"),
+        "source_full_model": (pytest.mark.skip(
+            reason="too long, hybrid_int4_int8_full_model covers it"),),
         "hybrid_int4_int8_full_model": (pytest.mark.release_only, pytest.mark.astra_machina_sl_ci),
     }
-    params = [pytest.param(c, marks=marks[c.name]) if c.name in marks else c for c in cases]
+    params = [pytest.param(c, marks=_ci_marks(c.name) + marks.get(c.name, ())) for c in cases]
     metafunc.parametrize("onnx_layer_model", params, indirect=True)
 
 
@@ -282,8 +290,7 @@ def reference_results(request, onnx_layer_model):
     return request.getfixturevalue("onnx_reference_results")
 
 
-@pytest.mark.ci
-@pytest.mark.fpga_ci
+# ci and fpga_ci per case: see _ci_marks
 def test_onnx_model_torq(request, case_config, onnx_layer_model):
     # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
     if compile_only_on_sim(request):
