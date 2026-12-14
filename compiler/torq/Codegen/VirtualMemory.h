@@ -21,9 +21,9 @@ struct Swap {
     bool transfers = true;
     // the swap-in repeats the buffer's fill instead of loading the swap copy
     bool fill = false;
-    // the swap-out evicts a filled buffer nothing has read since its fill ran: the fill
-    // moves to the next swap-in
-    bool cancelsFill = false;
+    // the swap-out evicts a buffer nothing has read since its last load (a fill or a
+    // swap-copy load) ran: that load moves to the next swap-in
+    bool cancelsLoad = false;
 };
 
 // The swaps to perform just before the op at each index into the function's op list, in

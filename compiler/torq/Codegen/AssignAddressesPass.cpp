@@ -603,8 +603,8 @@ class PlacementSimulation {
     Occupancy occupancy_;
     SwapSchedule schedule_;
     PlacementFailure failure_;
-    // per buffer, the op after its latest transfer to or from a copy outside LRAM: a store,
-    // its fill, or a swap-in repeating the fill
+    // per buffer, the op from which an outside copy holds its contents: fill + 1 for the
+    // original fill, or the swap op itself for a storing swap-out or loading swap-in
     SmallVector<std::optional<OpIdx>> copyHoldsFrom_;
     // filled buffers deferred at their birth, waiting for free space before their first use
     SmallVector<BufferIdx> deferredFills_;
@@ -657,6 +657,8 @@ class PlacementSimulation {
     }
 
   private:
+    // Whether a copy outside LRAM holds the contents of `idx` at `opIdx`.
+    bool copyHolds(BufferIdx idx, OpIdx opIdx) const;
     // Release the resident `idx` and schedule its swap-out at `opIdx`.
     void swapOut(BufferIdx idx, OpIdx opIdx);
     // Schedule the swap-in of `idx` at `opIdx`, at the offset it is placed at.
@@ -678,8 +680,10 @@ class PlacementSimulation {
     bool repackBeforeOperation(BufferIdx idx, OpIdx opIdx);
     // Record that `idx` cannot be placed at `opIdx`: every resident buffer is pinned there.
     void recordFailure(BufferIdx idx, OpIdx opIdx, PlacementFailure::Cause cause);
-    // Whether nothing has read `idx` since its latest fill ran, as of `opIdx`.
-    bool fillUnread(BufferIdx idx, OpIdx opIdx) const;
+    // Whether `idx` has an unread load (a fill or a swap-copy load) as of `opIdx`. Must be
+    // checked before swapOut updates copyHoldsFrom_ for a new store: copyHoldsFrom_ also
+    // records storing swap-outs, which leave the buffer non-resident until a swap-in loads it.
+    bool loadUnread(BufferIdx idx, OpIdx opIdx) const;
     // Among the resident buffers not pinned at `opIdx`; -1 if there is none.
     BufferIdx farthestNextUseBuffer(OpIdx opIdx) const;
     // Spill the buffer needed last to make room for `idx`: a victim costs one reload at its
@@ -693,17 +697,22 @@ class PlacementSimulation {
 
 } // namespace
 
+bool PlacementSimulation::copyHolds(BufferIdx idx, OpIdx opIdx) const {
+    return copyHoldsFrom_[idx] && !buffers_[idx].writtenBetween(*copyHoldsFrom_[idx], opIdx);
+}
+
 void PlacementSimulation::swapOut(BufferIdx idx, OpIdx opIdx) {
     occupancy_.release(idx);
     const LramBuffer &buffer = buffers_[idx];
-    bool held = copyHoldsFrom_[idx] && !buffer.writtenBetween(*copyHoldsFrom_[idx], opIdx);
-    bool store = buffer.contentsLiveAt(opIdx) && !held;
+    bool store = buffer.contentsLiveAt(opIdx) && !copyHolds(idx, opIdx);
+    // check before updating copyHoldsFrom_ for a new store: a storing swap-out has no unread
+    // load to cancel
+    bool cancelsLoad = loadUnread(idx, opIdx);
     if (store) {
         copyHoldsFrom_[idx] = opIdx;
     }
-    bool cancelsFill = fillUnread(idx, opIdx);
     schedule_[opIdx].push_back(
-        {Swap::Kind::Out, buffer.value, -1, store, /*fill=*/false, cancelsFill}
+        {Swap::Kind::Out, buffer.value, -1, store, /*fill=*/false, cancelsLoad}
     );
 }
 
@@ -712,7 +721,7 @@ void PlacementSimulation::scheduleSwapIn(BufferIdx idx, OpIdx opIdx) {
     bool load = buffer.contentsLiveAt(opIdx);
     // a filled buffer is never written after its fill, so its only copy is the source
     bool fill = load && buffer.fill;
-    if (fill) {
+    if (load) {
         copyHoldsFrom_[idx] = opIdx;
     }
     schedule_[opIdx].push_back({Swap::Kind::In, buffer.value, occupancy_.offset(idx), load, fill});
@@ -854,11 +863,9 @@ void PlacementSimulation::recordFailure(BufferIdx idx, OpIdx opIdx, PlacementFai
     });
 }
 
-bool PlacementSimulation::fillUnread(BufferIdx idx, OpIdx opIdx) const {
-    const LramBuffer &buffer = buffers_[idx];
-    // the fill has run once the source holds the contents
-    return buffer.fill && *copyHoldsFrom_[idx] <= opIdx &&
-           !buffer.readBetween(*copyHoldsFrom_[idx], opIdx);
+bool PlacementSimulation::loadUnread(BufferIdx idx, OpIdx opIdx) const {
+    return copyHolds(idx, opIdx) && *copyHoldsFrom_[idx] <= opIdx &&
+           !buffers_[idx].readBetween(*copyHoldsFrom_[idx], opIdx);
 }
 
 BufferIdx PlacementSimulation::farthestNextUseBuffer(OpIdx opIdx) const {
@@ -892,7 +899,7 @@ void PlacementSimulation::deferFill(BufferIdx idx) {
     // at the alloc: convertVirtualToPhysicalMemRefs registers the buffer swapped out
     schedule_[buffer.birth].push_back(
         {Swap::Kind::Out, buffer.value, -1, /*transfers=*/false, /*fill=*/false,
-         /*cancelsFill=*/true}
+         /*cancelsLoad=*/true}
     );
     deferredFills_.push_back(idx);
     scheduleReload(idx, buffer.fill->opIdx);
@@ -940,18 +947,20 @@ bool PlacementSimulation::sweep(
     llvm::function_ref<void(const PlacementSimulation &)> atOp
 ) {
     while (!events_.empty()) {
-        if (atOp && events_.top().opIdx != lastOpIdx_) {
-            atOp(*this);
-        }
-        Event event = events_.top();
-        events_.pop();
-        if (event.opIdx != lastOpIdx_) {
+        bool runForced =
+            !forcedCompactions.empty() && forcedCompactions.front().opIdx <= events_.top().opIdx;
+        OpIdx opIdx = runForced ? forcedCompactions.front().opIdx : events_.top().opIdx;
+        if (opIdx != lastOpIdx_) {
+            if (atOp) {
+                atOp(*this);
+            }
             // the space the earlier ops released is free from here
-            placeDeferredFills(event.opIdx);
-            lastOpIdx_ = event.opIdx;
+            placeDeferredFills(opIdx);
+            lastOpIdx_ = opIdx;
         }
-        // a forced compaction precedes the events of the op it applies at
-        while (!forcedCompactions.empty() && forcedCompactions.front().opIdx <= event.opIdx) {
+        // a forced compaction precedes the events of the op it applies at, and runs before
+        // popping a later event so any reload it queues for an op in between runs first
+        if (runForced) {
             const ForcedCompaction &forced = forcedCompactions.front();
             BufferIdx placeFirst = forced.placeFirst;
             // an earlier compaction for the same op may have placed it already; at its alloc
@@ -966,7 +975,10 @@ bool PlacementSimulation::sweep(
             }
             compact(forced.opIdx, forced.failingOpIdx, placeFirst);
             forcedCompactions = forcedCompactions.drop_front();
+            continue;
         }
+        Event event = events_.top();
+        events_.pop();
         if (event.kind == EventKind::UseEnd) {
             // not resident when pressure spilled it during the use
             if (occupancy_.isResident(event.buffer)) {
@@ -1288,11 +1300,11 @@ struct SwapTraffic {
 // moved to a later op rather than duplicated.
 static SwapTraffic swapTraffic(const SwapSchedule &schedule) {
     SwapTraffic traffic;
-    llvm::SmallDenseSet<Value> cancelledFills;
+    llvm::SmallDenseSet<Value> cancelledLoads;
     // SwapSchedule is a DenseMap, whose iteration order is not chronological. Visit its
-    // keys in op order so cancelledFills sees a cancelled load before its deferred fill:
-    // that first fill moves the original load and adds no traffic. Visiting it first
-    // would count it as an extra transfer and could select a more expensive spill plan.
+    // keys in op order so cancelledLoads sees a cancelled load before the swap-in that
+    // moves it: that swap-in adds no traffic. Visiting it first would count it as an extra
+    // transfer and could select a more expensive spill plan.
     SmallVector<OpIdx> opIndices;
     for (const auto &[opIdx, swaps] : schedule) {
         opIndices.push_back(opIdx);
@@ -1304,11 +1316,13 @@ static SwapTraffic swapTraffic(const SwapSchedule &schedule) {
         llvm::SmallDenseSet<Value> swappedOut;
         for (const Swap &swap : swaps) {
             int64_t bytes = swap.transfers ? getEncodedTotalSizeBytes(swap.buffer.getType()) : 0;
-            if (swap.cancelsFill) {
-                cancelledFills.insert(swap.buffer);
+            if (swap.cancelsLoad) {
+                cancelledLoads.insert(swap.buffer);
             }
-            else if (swap.fill && cancelledFills.erase(swap.buffer)) {
-                // the rewrite moves the cancelled load here; later swap-ins clone it
+            else if (swap.kind == Swap::Kind::In && swap.transfers &&
+                     cancelledLoads.erase(swap.buffer)) {
+                // the rewrite moves the cancelled load here; later swap-ins clone or
+                // create a new load
                 bytes = 0;
             }
             traffic.transferred += bytes;

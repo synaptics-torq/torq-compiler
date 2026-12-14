@@ -82,17 +82,13 @@ class VirtualBuffer : public VirtualObject {
     // The copy of the contents in the swap space, allocated by the first storing swap-out
     // and kept until the buffer dies; the plan says which swaps move the contents.
     Value swappedOutValue_;
-    Operation *fill_;
+    // The load that last loaded the buffer: a swap-copy load or a repeated fill, or else its
+    // only torq_hl.load writer, found at registration before operand rewrites. The plan
+    // cancels that writer only when it is the buffer's fill.
+    Operation *load_ = nullptr;
 
     // Every residency change goes through here to keep VirtualMemory::residentBytes.
     void setPhysical(Value physical);
-
-    // The load that last filled the buffer. The original is its only torq_hl.load user,
-    // since a fill is the buffer's only write; a repeated one writes the physical alloc.
-    Operation *fill() {
-        assert(fill_ && "a filled buffer has exactly one load");
-        return fill_;
-    }
 
   public:
     VirtualBuffer(VirtualMemory &vm, Value value);
@@ -101,7 +97,7 @@ class VirtualBuffer : public VirtualObject {
 
     int64_t size() const { return size_; }
 
-    void cancelFill();
+    void cancelLoad();
 
     // Start swapped out, with the fill cancelled: the plan found no room at the alloc.
     void deferFromBirth();
@@ -186,7 +182,7 @@ struct SwapStatistics {
     int storesSkipped = 0;
     int loadsSkipped = 0;
     int reloads = 0;
-    int fillsCancelled = 0;
+    int loadsCancelled = 0;
     int64_t storedBytes = 0;
     int64_t loadedBytes = 0;
 };
@@ -203,8 +199,9 @@ class VirtualMemory {
     SwapStatistics stats;
     // the bytes of the buffers resident now
     int64_t residentBytes = 0;
-    // Fills the plan cancelled, until the rewrite moves or erases them.
-    llvm::SmallPtrSet<Operation *, 8> cancelledFills;
+    // Loads (fills or swap-copy loads) the plan cancelled, until the rewrite moves or erases
+    // them.
+    llvm::SmallPtrSet<Operation *, 8> cancelledLoads;
     // Buffers the plan leaves out from their alloc, their fill cancelled there.
     llvm::DenseSet<Value> deferredAtBirth;
 
@@ -250,27 +247,27 @@ class VirtualMemory {
     }
 };
 
-// The only torq_hl.load user of `buffer`, or null if it has none or several. Looked up when
-// the buffer is registered, before any op is rewritten: processing the load points it at the
-// physical alloc, which is a new one when the buffer moved before its fill.
-static Operation *findOriginalFill(Value buffer) {
-    Operation *fill = nullptr;
+// Return the buffer's single torq_hl.load writer before any operand rewrite moves its
+// output to a physical alloc, or nullptr when there is zero or more than one.
+static Operation *findUniqueLoadWriter(Value buffer) {
+    Operation *load = nullptr;
     for (Operation *user : buffer.getUsers()) {
-        if (!isa<torq_hl::LoadOp>(user)) {
+        auto loadOp = dyn_cast<torq_hl::LoadOp>(user);
+        if (!loadOp || loadOp.getOutput() != buffer) {
             continue;
         }
-        if (fill) {
+        if (load) {
             return nullptr;
         }
-        fill = user;
+        load = loadOp;
     }
-    return fill;
+    return load;
 }
 
 VirtualBuffer::VirtualBuffer(VirtualMemory &vm, Value value)
     : VirtualObject(vm, value, /*physical=*/value),
       size_(getEncodedTotalSizeBytes(cast<MemRefType>(value.getType()))),
-      fill_(findOriginalFill(value)) {
+      load_(findUniqueLoadWriter(value)) {
     vm.residentBytes += size_;
 }
 
@@ -279,14 +276,18 @@ void VirtualBuffer::setPhysical(Value physical) {
     VirtualObject::setPhysical(physical);
 }
 
-void VirtualBuffer::cancelFill() {
-    vm().cancelledFills.insert(fill());
-    vm().stats.fillsCancelled++;
+void VirtualBuffer::cancelLoad() {
+    assert(load_ && "a cancelled load must exist");
+    // a fill that nothing reads stays cancelled until the buffer dies, and each later move
+    // cancels it again
+    if (vm().cancelledLoads.insert(load_).second) {
+        vm().stats.loadsCancelled++;
+    }
 }
 
 void VirtualBuffer::deferFromBirth() {
     setPhysical(nullptr);
-    cancelFill();
+    cancelLoad();
 }
 
 void VirtualBuffer::swapIn(IRRewriter &rewriter, Location loc, const Swap &swap) {
@@ -298,29 +299,29 @@ void VirtualBuffer::swapIn(IRRewriter &rewriter, Location loc, const Swap &swap)
         llvm::report_fatal_error("LRAM plan: a swapped-in buffer cannot carry an address");
     }
 
-    if (swap.fill) {
-        Operation *reload = fill();
-        if (vm().cancelledFills.erase(reload)) {
-            reload->moveBefore(rewriter.getInsertionBlock(), rewriter.getInsertionPoint());
+    if (swap.transfers) {
+        if (vm().cancelledLoads.erase(load_)) {
+            load_->moveBefore(rewriter.getInsertionBlock(), rewriter.getInsertionPoint());
+            cast<torq_hl::LoadOp>(load_).getOutputMutable().set(physicalAlloc);
         }
-        else {
-            reload = rewriter.clone(*reload);
+        else if (swap.fill) {
+            assert(load_ && "a filled buffer has a load");
+            load_ = rewriter.clone(*load_);
+            cast<torq_hl::LoadOp>(load_).getOutputMutable().set(physicalAlloc);
             vm().stats.reloads++;
             vm().stats.loadedBytes += size();
         }
-        cast<torq_hl::LoadOp>(reload).getOutputMutable().set(physicalAlloc);
-        fill_ = reload;
-    }
-    else if (swap.transfers) {
-        if (!swappedOutValue_) {
-            llvm::report_fatal_error("LRAM plan: a swap-in loads contents never stored");
+        else {
+            if (!swappedOutValue_) {
+                llvm::report_fatal_error("LRAM plan: a swap-in loads contents never stored");
+            }
+            // overwriting the alignment bytes of the new buffer as well
+            load_ = torq_hl::LoadOp::create(
+                rewriter, loc, physicalAlloc, swappedOutValue_, SmallVector<int64_t>{},
+                SmallVector<int64_t>{}, getEncodedTotalSizeBytes(physicalAlloc.getType()), true
+            );
+            vm().stats.loadedBytes += size();
         }
-        // overwriting the alignment bytes of the new buffer as well
-        torq_hl::LoadOp::create(
-            rewriter, loc, physicalAlloc, swappedOutValue_, SmallVector<int64_t>{},
-            SmallVector<int64_t>{}, getEncodedTotalSizeBytes(physicalAlloc.getType()), true
-        );
-        vm().stats.loadedBytes += size();
     }
     else {
         vm().stats.loadsSkipped++;
@@ -364,8 +365,8 @@ void VirtualBuffer::swapOut(IRRewriter &rewriter, Location loc, const Swap &swap
     else {
         vm().stats.storesSkipped++;
     }
-    if (swap.cancelsFill) {
-        cancelFill();
+    if (swap.cancelsLoad) {
+        cancelLoad();
     }
 
     invalidateAliases();
@@ -375,9 +376,9 @@ void VirtualBuffer::swapOut(IRRewriter &rewriter, Location loc, const Swap &swap
 }
 
 void VirtualBuffer::deallocate(memref::DeallocOp deallocOp, IRRewriter &rewriter) {
-    if (fill_ && vm().cancelledFills.erase(fill_)) {
+    if (vm().cancelledLoads.erase(load_)) {
         // cancelled and never run: the buffer died first
-        rewriter.eraseOp(fill_);
+        rewriter.eraseOp(load_);
     }
     rewriter.setInsertionPoint(deallocOp);
     Value target;
@@ -544,7 +545,7 @@ static void printStatistics(const SwapStatistics &stats) {
     llvm::dbgs() << "Swap-out stores skipped: " << stats.storesSkipped << "\n";
     llvm::dbgs() << "Swap-in loads skipped: " << stats.loadsSkipped << "\n";
     llvm::dbgs() << "Swap-ins reloaded from the source: " << stats.reloads << "\n";
-    llvm::dbgs() << "Fills cancelled: " << stats.fillsCancelled << "\n";
+    llvm::dbgs() << "Loads cancelled: " << stats.loadsCancelled << "\n";
     llvm::dbgs() << "Swap-out bytes stored: " << stats.storedBytes << "\n";
     llvm::dbgs() << "Swap-in bytes loaded: " << stats.loadedBytes << "\n";
 }
@@ -571,10 +572,10 @@ LogicalResult convertVirtualToPhysicalMemRefs(
         if (auto it = schedule.find((int)opIndex); it != schedule.end()) {
             performScheduledSwaps(op, it->second, vm, rewriter);
         }
-        if (vm.cancelledFills.contains(op)) {
+        if (vm.cancelledLoads.contains(op)) {
             // the swap-in that brings the buffer back runs the load
             if (!vm.buffer(cast<torq_hl::LoadOp>(op).getOutput()).isSwappedOut()) {
-                llvm::report_fatal_error("LRAM plan: a cancelled fill's buffer is resident");
+                llvm::report_fatal_error("LRAM plan: a cancelled load's buffer is resident");
             }
             continue;
         }
