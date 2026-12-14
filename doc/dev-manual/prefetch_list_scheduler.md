@@ -169,13 +169,13 @@ flowchart TD
     B -- no --> C{a slice free?}
     C -- yes --> C1{oldest ready start\nwhose buffers fit?}
     C1 -- found --> C2[start it on the first free slice\nsliceEnd = t + compute; t += 1]
-    C1 -- none, and no slice running --> C3[force the oldest ready start]
-    C1 -- none, a slice running --> D
+    C1 -- none, and no slice running\nor no ready wait and no\nready load/store --> C3[force the oldest ready start\non the first free slice]
+    C1 -- none, and a wait or a\nload/store can go first --> D
     C -- no --> D{ready load/store that fits,\nneeded first?}
     D -- found, and it can start\nbefore the first running\nprogram ends --> D1[emit it\nt = max t,dmaFree + dur]
     D -- otherwise --> E{a program running?}
     E -- yes --> E1[emit the wait of the slice\nthat ends first\nt = max t, sliceEnd; slice free]
-    E -- no --> F[emit the ready load/store needed first,\nor the oldest ready action]
+    E -- no --> F[emit the ready load/store needed first,\nor the oldest ready wait;\na ready start here has no free slice:\ndrop the schedule]
 ```
 
 In words:
@@ -183,8 +183,10 @@ In words:
 1. **Barrier** ready: emit it at once.
 2. **A slice is free**: take the oldest ready `start` (looking at no more than 32)
    whose new buffers all get an address under `cap`. Put it on the **first free
-   slice** of the target (SL2610 has two slices, SR200 has one). If none fits and no
-   slice is busy, start the oldest one anyway, so the schedule cannot deadlock.
+   slice** of the target (SL2610 has two slices, SR200 has one). If none fits, start
+   the oldest one anyway when nothing else can go first: no slice is busy, or no wait
+   and no transfer is ready. Thus the schedule cannot deadlock, and the program gets a
+   free slice.
 3. **The DMA engine**: of the 32 ready loads and stores that are **needed first**,
    take the first one that fits. A load is needed when the next program that uses
    its buffer starts (a buffer can have more than one load). A store is needed at its own position in the input order. Thus
@@ -206,7 +208,10 @@ In words:
    released, and the slice is free.
 5. **Nothing applies**: emit the ready load or store that is needed first or, when
    no transfer is ready, the oldest ready action, so it always makes progress. On SR200, large weight loads
-   often go out here, because they do not fit under `prefetchCap`.
+   often go out here, because they do not fit under `prefetchCap`. If that action is
+   a `start`, no slice is free (rule 2 takes it when one is), and the start would run
+   on a busy slice. The schedule is then dropped (its prediction is the largest value),
+   and the pass keeps the input order.
 
 Emitting an action also emits, just before it, every pure op it needs that is not
 out yet: its allocs, views and invocation. That is where its buffers are **born**

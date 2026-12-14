@@ -592,6 +592,7 @@ SmallVector<Operation *> listSchedule(
     SmallVector<int64_t> sliceEnd(sliceCount, 0);
     SmallVector<int> sliceProg(sliceCount, -1);
     llvm::DenseMap<unsigned, unsigned> progSlice;
+    bool noFreeSlice = false; // the schedule would start a program on a busy slice
 
     // Addresses, with the planner's policy, so a schedule that only fits in bytes
     // but not in contiguous ranges is not admitted.
@@ -718,7 +719,9 @@ SmallVector<Operation *> listSchedule(
                     break;
                 }
             }
-            if (start == UINT_MAX && !anyRunning) {
+            // Over the cap, a program waits for a running one to end, unless no wait
+            // and no transfer can go first.
+            if (start == UINT_MAX && (!anyRunning || (readyWaits.empty() && readyDmas.empty()))) {
                 start = forced;
             }
             if (start != UINT_MAX) {
@@ -835,6 +838,15 @@ SmallVector<Operation *> listSchedule(
         if (oldest == UINT_MAX) {
             break; // cannot happen on a DAG
         }
+        // A program here has no free slice: step 1 starts it when one is free. It would run on
+        // a busy slice, so the schedule is dropped.
+        if (g.kind_[oldest] == NodeKind::Start) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[prefetch] no free slice for a program; schedule dropped\n"
+            );
+            noFreeSlice = true;
+            break;
+        }
         append(oldest);
         ++done;
     }
@@ -846,7 +858,7 @@ SmallVector<Operation *> listSchedule(
     if (g.terminator_) {
         out.push_back(g.terminator_);
     }
-    predictedMakespan = std::max(t, dmaFree);
+    predictedMakespan = noFreeSlice ? std::numeric_limits<int64_t>::max() : std::max(t, dmaFree);
     return out;
 }
 

@@ -53,8 +53,9 @@ func.func @f() {
 """
 
 
-def run_prefetch_inputs(torq_compiler, tmp_path, mlir, hw):
-    """Run torq-prefetch-inputs on mlir for the chip hw and return the output lines."""
+def run_prefetch_inputs(torq_compiler, tmp_path, mlir, hw, options=()):
+    """Run torq-prefetch-inputs on mlir for the chip hw, with the extra iree-opt options, and
+    return the output lines."""
     iree_opt = Path(torq_compiler.file_path).parent / "iree-opt"
     model = tmp_path / "model.mlir"
     model.write_text(mlir)
@@ -64,6 +65,7 @@ def run_prefetch_inputs(torq_compiler, tmp_path, mlir, hw):
             str(model),
             f"--torq-hw={hw}",
             "--pass-pipeline=builtin.module(func.func(torq-prefetch-inputs))",
+            *options,
         ],
         capture_output=True,
         text=True,
@@ -107,6 +109,41 @@ def program_run_args(name, args, cycles, code_cycles=1):
   torq_hl.load %code_{name} : memref<16xi8> to %c_{name} : memref<16xi8, #lram> {{element_size_bytes = 16 : i64, input_strides_bytes = array<i64>, shape = array<i64>, "torq-async-duration-cycles" = {code_cycles} : i64}}
   torq_hl.start_program %inv_{name} : !torq_hl.invocation<slice> args({values} : {types}) code(%c_{name} : memref<16xi8, #lram>) {{arg_accesses = [{accesses}]}}
   torq_hl.wait_program %inv_{name} : !torq_hl.invocation<slice>"""
+
+
+def program_start(name, arg, size, cycles, slice_id):
+    """Like program_run_args for the size-byte LRAM buffer %<arg> on the slice slice_id, but
+    without the wait_program (see program_wait)."""
+    run = program_run_args(name, [(arg, size)], cycles).replace(" on 0 :", f" on {slice_id} :")
+    return run[: run.rindex("\n  torq_hl.wait_program")]
+
+
+def check_one_program_per_slice(lines, programs):
+    """Check that no slice starts a program before the wait of the program it runs. programs is
+    the number of create_invocation ops in lines."""
+    slice_of = {}
+    for line in lines:
+        m = re.search(r"(%\w+), %\w+ = torq_hl.create_invocation .* on (\d+) :", line)
+        if m:
+            slice_of[m.group(1)] = m.group(2)
+    assert len(slice_of) == programs, slice_of
+    running = {}
+    for line in lines:
+        m = re.search(r"torq_hl\.(start|wait)_program (%\w+)", line)
+        if not m:
+            continue
+        kind, inv = m.groups()
+        if kind == "start":
+            assert slice_of[inv] not in running, \
+                f"{inv} starts on slice {slice_of[inv]} while {running.get(slice_of[inv])} runs"
+            running[slice_of[inv]] = inv
+        else:
+            del running[slice_of[inv]]
+
+
+def program_wait(name):
+    """The wait_program of the program name of program_start."""
+    return f"\n  torq_hl.wait_program %inv_{name} : !torq_hl.invocation<slice>"
 
 
 def program_run(name, arg, size, cycles, code_cycles=1):
@@ -297,6 +334,58 @@ def test_second_load_of_a_buffer_follows_its_next_program(torq_compiler, tmp_pat
     loads_b = [i for i, line in enumerate(lines) if "memref<2000xi8> to" in line]
     assert len(loads_a) == 2 and len(loads_b) == 2, "a load is missing"
     assert loads_b[1] < loads_a[1], "the second load of a came before the second load of b"
+
+
+@pytest.mark.ci
+def test_program_over_the_cap_starts_on_the_free_slice(torq_compiler, tmp_path):
+    """Programs a and s run at the same time (slices 0 and 1), but together they are over the
+    scheduler's cap. The op x between them and the wait of a is a barrier: it waits for the
+    start of s, so the wait of a cannot go first. Then s must start on the free slice, else
+    the scheduler takes slice 1 as free and starts u there while s still runs."""
+    mlir = func_of(
+        [],
+        "\n  %one = arith.constant 1 : i32" +
+        "".join(
+            f"\n  %{b} = memref.alloc() : memref<{size}xi8, #lram>"
+            for b, size in [("a", 100000), ("s", 100000), ("t", 1000), ("u", 1000)]
+        ) +
+        program_start("pa", "a", 100000, 10000, 0) + program_start("ps", "s", 100000, 20000, 1) +
+        "\n  %x = arith.addi %one, %one : i32" +
+        program_wait("pa") + program_start("pt", "t", 1000, 5000, 0) +
+        program_wait("ps") + program_start("pu", "u", 1000, 5000, 1) +
+        program_wait("pt") + program_wait("pu"),
+    )
+    lines = run_prefetch_inputs(
+        torq_compiler, tmp_path, mlir, "SL2610", ["--torq-list-cap-percent=30"]
+    )
+    check_one_program_per_slice(lines, 4)
+
+
+@pytest.mark.ci
+def test_program_over_the_cap_with_both_slices_busy(torq_compiler, tmp_path):
+    """r reads the output of o, so it is ready only after the wait of o. While o runs, p goes
+    to slice 1. After the wait of o, r does not fit next to p, so q takes slice 0. Both slices
+    are busy, the waits of p and q are behind the barrier x (which needs the start of r) and no
+    transfer is ready: r must not start on a busy slice. The pass then keeps the input order."""
+    o = program_start("po", "oo", 1000, 20000, 0).replace(
+        "arg_accesses = [1 : i32]", "arg_accesses = [2 : i32]")  # o writes oo
+    mlir = func_of(
+        [],
+        "\n  %one = arith.constant 1 : i32" +
+        "".join(
+            f"\n  %{b} = memref.alloc() : memref<{size}xi8, #lram>"
+            for b, size in [("oo", 1000), ("r", 100000), ("p", 80000), ("q", 1000)]
+        ) +
+        o + program_wait("po") +
+        program_run_args("pr", [("r", 100000), ("oo", 1000)], 1000) +
+        program_start("pp", "p", 80000, 50000, 0) + program_start("pq", "q", 1000, 50000, 1) +
+        "\n  %x = arith.addi %one, %one : i32" +
+        program_wait("pp") + program_wait("pq"),
+    )
+    lines = run_prefetch_inputs(
+        torq_compiler, tmp_path, mlir, "SL2610", ["--torq-list-cap-percent=30"]
+    )
+    check_one_program_per_slice(lines, 4)
 
 
 @pytest.mark.ci
