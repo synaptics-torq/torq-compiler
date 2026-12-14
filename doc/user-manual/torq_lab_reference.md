@@ -298,6 +298,18 @@ Source: `torq-lab emulator <command> --help`.
 Environment variables `QEMU_COUNT`, `ADB_PORT_BASE`, `SSH_PORT_BASE`, `QEMU_BUILD_DIR` and
 `QEMU_LOG_DIR` set the same defaults; options override them.
 
+Before it starts the boards, `start` hashes the emulator files (the version it writes to each
+board), which also puts the disk image in the host's page cache: with `--fast-sleep`, disk reads
+during the boot make guest time race ahead, and the boot can freeze.
+
+`start` boots a board again when its boot froze (systemd's `Freezing execution`), at most twice,
+within the `--timeout` limit; the log of each frozen boot is kept as `<ID>.frozen-<N>.log` in the
+log directory. While the boards boot, `start` also writes `boot-stats.log` there: each second,
+the host and guest time of each board, its QEMU's CPU time and disk reads, and the host's I/O and
+CPU pressure and memory (Linux only); then how long the hash took, each board's boot time and
+guest uptime, and how much of the disk image was in the page cache. It helps find out why a boot
+is slow.
+
 ## boards
 
 Source: `torq-lab boards <command> --help`. These commands work on ADB boards, physical or

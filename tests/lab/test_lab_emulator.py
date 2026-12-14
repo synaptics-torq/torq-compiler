@@ -16,13 +16,15 @@ import subprocess
 import sys
 import tarfile
 import termios
+import time
+import types
 import zipfile
 from pathlib import Path
 from urllib.request import HTTPRedirectHandler
 
 import pytest
 
-from torq.lab import _download_artifact, emulator
+from torq.lab import _boot_stats, _download_artifact, emulator
 
 from .test_lab_cli_contract import _run_lab
 
@@ -415,6 +417,101 @@ def test_wait_for_guest_reports_attempts_without_adb_errors(tmp_path, monkeypatc
     assert "Trying to connect to 127.0.0.1:5555 (attempt 2)..." in captured.err
     assert "failed to connect" not in captured.err
     assert "Emulated board ready" in captured.err
+
+
+@pytest.mark.parametrize("freezes", [1, emulator._BOOT_RETRIES + 1])
+def test_frozen_boot_starts_the_board_again(tmp_path, monkeypatch, capsys, freezes):
+    image = tmp_path / "image"
+    image.mkdir()
+    launcher = image / "run.sh"
+    # the first `freezes` boots freeze like systemd in CI, the next one reaches a service
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'echo boot >> "$TEST_BOOTS"\n'
+        'if [ "$(wc -l < "$TEST_BOOTS")" -le "$TEST_FREEZES" ]; then\n'
+        '    echo "[  301.433907] systemd[1]: Freezing execution."\n'
+        "else\n"
+        '    echo "[   12.500000] systemd[1]: Started Hostname Service."\n'
+        "fi\n"
+        "exec sleep 60\n"
+    )
+    launcher.chmod(0o755)
+    boots = tmp_path / "boots.txt"
+    env = {**os.environ, "ADB_PORT": "5555", "SSH_PORT": "2222",
+           "TEST_BOOTS": str(boots), "TEST_FREEZES": str(freezes)}
+    guest = emulator._Guest(0, image, env, tmp_path / "0.log", tmp_path / "0.emulator-pid", tmp_path / "0.sock")
+
+    def adb(*args, **kwargs):
+        if args[-1] == "cat /proc/uptime":
+            return subprocess.CompletedProcess(args, 0, "31.25 120.50\n")
+        state = "device" if "Started" in guest.log.read_text() else "offline"
+        return subprocess.CompletedProcess(args, 0, state)
+
+    monkeypatch.setattr(emulator, "_adb", adb)
+    monkeypatch.setattr(emulator.time, "sleep", lambda _, sleep=time.sleep: sleep(0.02))
+    notes = []
+    stats = types.SimpleNamespace(note=notes.append)
+    guest.launch()
+    try:
+        if freezes <= emulator._BOOT_RETRIES:
+            emulator._wait_for_boot(guest, time.monotonic() + 30, stats)
+        else:
+            with pytest.raises(RuntimeError, match=f"froze {freezes} times"):
+                emulator._wait_for_boot(guest, time.monotonic() + 30, stats)
+    finally:
+        guest.process.kill()
+        guest.process.wait()
+
+    started = min(freezes + 1, emulator._BOOT_RETRIES + 1)
+    assert boots.read_text().count("boot") == started
+    kept = sorted(tmp_path.glob("0.frozen-*.log"))
+    assert [path.name for path in kept] == [f"0.frozen-{retry}.log" for retry in range(1, started)]
+    assert all("Freezing execution" in path.read_text() for path in kept)
+    err = capsys.readouterr().err
+    assert "systemd froze during the boot of 127.0.0.1:5555" in err
+    restart = f"Starting 127.0.0.1:5555 again, the log of its frozen boot is {kept[0]}"
+    assert restart in err and notes[0] == restart
+    assert json.loads(guest.record.read_text())[0] == guest.process.pid
+    if freezes <= emulator._BOOT_RETRIES:
+        assert "Started Hostname Service" in guest.log.read_text()
+        assert re.fullmatch(r"127\.0\.0\.1:5555 booted in [0-9]+ s, guest uptime 31 s", notes[-1])
+        assert notes[-1] in err
+    else:
+        assert len(notes) == emulator._BOOT_RETRIES
+
+
+def test_boot_stats(tmp_path):
+    log = tmp_path / "0.log"
+    log.write_text("[    0.648081] EXT4-fs (vda): mounted\n[  192.977950] systemd[1]: Started\nWelcome\n")
+    disk = tmp_path / "rootfs.subimg"
+    disk.write_bytes(bytes(4 << 20))
+    disk.read_bytes()
+    # a file just written and read is in the page cache
+    assert _boot_stats.cached(disk) == "4 of 4 MiB"
+    stats = tmp_path / "boot-stats.log"
+    with subprocess.Popen(["sleep", "30"]) as process:
+        try:
+            board = types.SimpleNamespace(index=0, process=process, log=log)
+            # a long interval: the test takes the only sample
+            sampler = _boot_stats.Sampler(stats, [board], disk, interval=3600)
+            sampler.start()
+            sampler.sample()
+            sampler.note("127.0.0.1:5555 booted in 23 s, guest uptime 31 s")
+            sampler.stop()
+        finally:
+            process.kill()
+
+    lines = stats.read_text().splitlines()
+    assert lines[0].startswith("# runner ")
+    assert lines[1] == "# rootfs.subimg in the page cache at the start: 4 of 4 MiB"
+    assert lines[2].split("\t") == list(_boot_stats.COLUMNS)
+    row = dict(zip(_boot_stats.COLUMNS, lines[3].split("\t")))
+    assert (row["board"], row["pid"], row["guest_s"]) == ("0", str(process.pid), "192.98")
+    if Path("/proc/self/io").exists():
+        assert float(row["qemu_cpu_s"]) >= 0 and float(row["qemu_rchar_mib"]) >= 0
+    assert re.fullmatch(r"# at [0-9.]+ s: 127\.0\.0\.1:5555 booted in 23 s, guest uptime 31 s", lines[4])
+    assert re.fullmatch(r"# at [0-9.]+ s: rootfs\.subimg in the page cache at the end: 4 of 4 MiB", lines[5])
+    assert len(lines) == 6
 
 
 def test_status_and_logs_without_instances(tmp_path):

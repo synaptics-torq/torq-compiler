@@ -7,6 +7,7 @@
 """Install and run the Astra SL QEMU emulator."""
 
 import argparse
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -24,18 +25,24 @@ import zipfile
 from collections import deque
 from pathlib import Path
 
-from torq.lab import _download_artifact, _emulator_serial
+from torq.lab import _boot_stats, _download_artifact, _emulator_serial
 
 
 _IMAGE = "astra-sl"
 _QEMU = "qemu-system-aarch64"
 _DEFAULT_REPO = _download_artifact.DEFAULT_REPO
 _REPO_PATTERN = _download_artifact.REPO_PATTERN
-_IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", "astra_sl_image/eMMCimg/rootfs.subimg")
+_ROOTFS = "astra_sl_image/eMMCimg/rootfs.subimg"
+_IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", _ROOTFS)
 # the guest file that records what emulates the board (see _emulator_version)
 EMULATOR_VERSION_FILE = "/run/torq-emulator-version"
 # the settings of the image's run.sh that change what the board computes or measures
 _RUN_SETTINGS = ("TORQ_BACKEND", "TORQ_TIME_SCALE", "QEMU_ICOUNT", "QEMU_RAM_SIZE", "TORQ_CACHE_EMULATION")
+# systemd's last message when it gives up booting, e.g. when its generators take more than 90 s of
+# guest time: with --fast-sleep, guest time runs ahead while the guest waits for its disk
+_FROZEN_BOOT = "Freezing execution"
+# how many times a board whose boot froze is started again
+_BOOT_RETRIES = 2
 
 
 def _cache_dir():
@@ -209,6 +216,105 @@ def _emulator_version(qemu_bin, image, environ=os.environ):
     return digest.hexdigest()
 
 
+class _FrozenBoot(RuntimeError):
+    pass
+
+
+@dataclasses.dataclass
+class _Guest:
+    """An emulated board: what starts it (the image's run.sh with env) and its QEMU process."""
+
+    index: int
+    image: Path
+    env: dict
+    log: Path
+    record: Path
+    address: Path
+    process: subprocess.Popen = None
+    started: float = 0.0
+
+    @property
+    def device(self):
+        return f"127.0.0.1:{self.env['ADB_PORT']}"
+
+    def launch(self):
+        """Starts the board with an empty serial log, and records its process for stop and status."""
+        self.address.unlink(missing_ok=True)
+        # QEMU opens the same log separately for the serial chardev.
+        self.log.write_bytes(b"")
+        self.started = time.monotonic()
+        with self.log.open("ab") as stream:
+            self.process = subprocess.Popen(
+                [self.image / "run.sh"], env=self.env, stdin=subprocess.DEVNULL,
+                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        started_at = _process_started_at(self.process.pid)
+        if started_at is not None:
+            # Status can read records during startup, without taking the lifecycle lock.
+            pending = self.record.with_name(f".{self.record.name}.tmp")
+            ports = int(self.env["ADB_PORT"]), int(self.env["SSH_PORT"])
+            try:
+                pending.write_text(json.dumps((self.process.pid, started_at, *ports)))
+                pending.replace(self.record)
+            finally:
+                pending.unlink(missing_ok=True)
+
+    def relaunch(self, frozen_log):
+        """Stops QEMU, keeps its serial log as frozen_log and starts the board again."""
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        # without a record, a new QEMU that couldn't be recorded is stopped with the others
+        self.record.unlink(missing_ok=True)
+        self.log.replace(frozen_log)
+        self.launch()
+
+
+def _print_log_tail(log):
+    with log.open(errors="replace") as stream:
+        sys.stderr.writelines(deque(stream, maxlen=100))
+
+
+def _guest_uptime(device):
+    """The guest's uptime in seconds (its /proc/uptime), or None."""
+    result = _adb("-s", device, "shell", "cat /proc/uptime", timeout=10, capture=True)
+    try:
+        return float(result.stdout.split()[0]) if result.returncode == 0 else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _wait_for_boot(guest, deadline, stats):
+    """
+    Waits for a board to be ready. A board whose boot froze is started again, at most
+    _BOOT_RETRIES times; the serial log of each frozen boot is kept as <index>.frozen-<retry>.log.
+    Restarts and boot times also go to stats (a _boot_stats.Sampler).
+    """
+    for retry in range(_BOOT_RETRIES + 1):
+        if retry:
+            frozen_log = guest.log.with_name(f"{guest.index}.frozen-{retry}.log")
+            message = f"Starting {guest.device} again, the log of its frozen boot is {frozen_log}"
+            print(message, file=sys.stderr, flush=True)
+            stats.note(message)
+            guest.relaunch(frozen_log)
+        try:
+            _wait_for_guest(guest.process, guest.device, guest.log, deadline)
+            break
+        except _FrozenBoot as error:
+            print(error, file=sys.stderr, flush=True)
+    else:
+        _print_log_tail(guest.log)
+        raise RuntimeError(f"The boot of {guest.device} froze {_BOOT_RETRIES + 1} times (see {guest.log})")
+    uptime = _guest_uptime(guest.device)
+    message = (f"{guest.device} booted in {time.monotonic() - guest.started:.0f} s, guest uptime "
+               f"{'unknown' if uptime is None else f'{uptime:.0f} s'}")
+    print(message, file=sys.stderr, flush=True)
+    stats.note(message)
+
+
 def _wait_for_guest(process, device, log, deadline):
     print(f"Waiting for QEMU emulator for {device} to be ready...", file=sys.stderr, flush=True)
     attempt = 0
@@ -217,7 +323,10 @@ def _wait_for_guest(process, device, log, deadline):
             reason = "QEMU exited before the board was ready"
             break
         with log.open(errors="replace") as stream:
-            net_failed = any("can't insert" in line and "virtio_net.ko" in line for line in stream)
+            lines = stream.readlines()
+        if any(_FROZEN_BOOT in line for line in lines):
+            raise _FrozenBoot(f"systemd froze during the boot of {device}")
+        net_failed = any("can't insert" in line and "virtio_net.ko" in line for line in lines)
         if net_failed:
             reason = "virtio_net failed to load; ADB is unreachable"
             break
@@ -240,8 +349,7 @@ def _wait_for_guest(process, device, log, deadline):
     else:
         reason = "Timed out waiting for ADB"
 
-    with log.open(errors="replace") as stream:
-        sys.stderr.writelines(deque(stream, maxlen=100))
+    _print_log_tail(log)
     raise RuntimeError(f"{reason} for {device} (see {log})")
 
 
@@ -272,7 +380,15 @@ def _start(args, log_dir):
         raise RuntimeError("ADB server failed to start")
 
     guests = []
+    stats = _boot_stats.Sampler(log_dir / "boot-stats.log", guests, image / _ROOTFS)
+    stats.start()
     try:
+        # Hashing reads every image file, so it also puts the disk image in the host page cache
+        # before the boot. Disk reads during the boot make guest time race ahead with
+        # --fast-sleep, and systemd freezes the boot when its generators take over 90 s of it.
+        hash_start = time.monotonic()
+        version = _emulator_version(qemu_bin, image, {**os.environ, **settings})
+        stats.note(f"hashed the emulator files in {time.monotonic() - hash_start:.0f} s")
         for index, (adb_port, ssh_port) in enumerate(zip(adb_ports, ssh_ports)):
             env = {
                 **os.environ, "QEMU_BUILD_DIR": str(qemu_bin),
@@ -281,52 +397,38 @@ def _start(args, log_dir):
             env["QEMU_ICOUNT"] = "shift=0,sleep=off" if args.fast_sleep else "shift=0,sleep=on"
             env.update(settings)
             log = log_dir / f"{index}.log"
-            record = log_dir / f"{index}.emulator-pid"
             address = _emulator_serial.socket_path(log_dir, index, create=True)
-            address.unlink(missing_ok=True)
             env.update(QEMU_SERIAL_SOCKET=str(address.absolute()), QEMU_SERIAL_LOG=str(log.absolute()))
-            # QEMU opens the same log separately for the serial chardev.
-            log.write_bytes(b"")
-            with log.open("ab") as stream:
-                process = subprocess.Popen(
-                    [image / "run.sh"], env=env, stdin=subprocess.DEVNULL,
-                    stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
-                )
-            guests.append((process, f"127.0.0.1:{adb_port}", log, record, address))
-            started_at = _process_started_at(process.pid)
-            if started_at is not None:
-                # Status can read records during startup, without taking the lifecycle lock.
-                pending = record.with_name(f".{record.name}.tmp")
-                try:
-                    pending.write_text(json.dumps((process.pid, started_at, adb_port, ssh_port)))
-                    pending.replace(record)
-                finally:
-                    pending.unlink(missing_ok=True)
+            guest = _Guest(index, image, env, log, log_dir / f"{index}.emulator-pid", address)
+            guests.append(guest)
+            guest.launch()
 
         deadline = time.monotonic() + args.timeout
-        for process, device, log, _, _ in guests:
-            _wait_for_guest(process, device, log, deadline)
-        for process, _, log, record, _ in guests:
-            if not record.is_file() or process.poll() is not None:
-                raise RuntimeError(f"QEMU exited during startup (see {log})")
+        for guest in guests:
+            _wait_for_boot(guest, deadline, stats)
+        for guest in guests:
+            if not guest.record.is_file() or guest.process.poll() is not None:
+                raise RuntimeError(f"QEMU exited during startup (see {guest.log})")
     finally:
+        stats.stop()
         # Keep live processes registered for an explicit stop, including after
         # startup failure (the CI stop step runs even if startup fails).
-        for process, _, _, record, address in guests:
-            if process.poll() is not None:
-                record.unlink(missing_ok=True)
-                address.unlink(missing_ok=True)
-            elif not record.is_file():
-                process.terminate()
-                address.unlink(missing_ok=True)
+        for guest in guests:
+            if guest.process is None:
+                continue
+            if guest.process.poll() is not None:
+                guest.record.unlink(missing_ok=True)
+                guest.address.unlink(missing_ok=True)
+            elif not guest.record.is_file():
+                guest.process.terminate()
+                guest.address.unlink(missing_ok=True)
 
-    version = _emulator_version(qemu_bin, image, {**os.environ, **settings})
-    for _, device, *_ in guests:
-        written = _adb("-s", device, "shell", f"echo {version} > {EMULATOR_VERSION_FILE}",
+    for guest in guests:
+        written = _adb("-s", guest.device, "shell", f"echo {version} > {EMULATOR_VERSION_FILE}",
                        timeout=30, capture=True)
         if written.returncode:
-            raise RuntimeError(f"Cannot write the emulator version to {device}: {written.stdout}")
-    print("adb_devices=" + " ".join(device for _, device, *_ in guests))
+            raise RuntimeError(f"Cannot write the emulator version to {guest.device}: {written.stdout}")
+    print("adb_devices=" + " ".join(guest.device for guest in guests))
 
 
 def _stop(log_dir):
