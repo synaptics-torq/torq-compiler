@@ -233,12 +233,11 @@ def llvmcpu_compiler():
 
 @versioned_generated_file_fixture("vmfb")
 def llvmcpu_compiled_model(versioned_file, llvmcpu_compiler, request, mlir_model_file, llvmcpu_compiler_options,
-                           host_cpu):
-    # host_cpu is only in the version: the model is compiled for the CPU of this host
-
+                           host_target):
+    # the CPU of host_target: x86-64-v3 on Linux x86-64, else the CPU of this host
     cmd = [str(llvmcpu_compiler),
            '--iree-hal-target-backends=llvm-cpu',
-           '--iree-llvmcpu-target-cpu=host',
+           f"--iree-llvmcpu-target-cpu={host_target['cpu_option']}",
            '--iree-hal-preprocess-executables-with=builtin.module(torq-attach-x86-cpu-objects)',
            str(mlir_model_file),
            *llvmcpu_compiler_options,

@@ -404,10 +404,11 @@ jobs on hardware read, and no other run does.
 
 A session only gets the results it would compute itself, so a developer gets the compiles of
 the CI store only with the same options (CI passes ``--no-phases-dump``), on the same OS (the
-Python version and packages are in the salt) and, for the code compiled for the host CPU (sim
-compiles and LLVM-CPU references), on a CPU of the same type: the ``host_cpu`` fixture is the
-CPU name and features that LLVM finds on the host, so CI runners of the same type share these
-results.
+Python version and packages are in the salt) and, for the code compiled for the host CPU (the
+LLVM-CPU references and the host_sim compiles), for the same target (the ``host_target``
+fixture). On Linux x86-64 it is ``x86-64-v3`` (AVX2 and FMA), the common part of the CPUs of the
+CI runners, so all the Linux hosts that have it share these results; elsewhere it is the CPU of
+the host. The pytest header prints the host CPU and the target.
 
 ## Cases from models
 

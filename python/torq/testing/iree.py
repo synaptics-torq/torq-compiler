@@ -7,6 +7,7 @@ import ml_dtypes # support for bfloat16 dtype
 import numpy as np
 
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -547,8 +548,8 @@ def runtime_hw_type(request):
     return request.param
 
 
-# a module with one dispatch, compiled for the host CPU by _host_cpu
-_HOST_CPU_PROBE = """func.func @f(%a: tensor<4xf32>) -> tensor<4xf32> {
+# a module with one dispatch, compiled by _llvm_cpu_target
+_TARGET_PROBE = """func.func @f(%a: tensor<4xf32>) -> tensor<4xf32> {
   %0 = arith.addf %a, %a : tensor<4xf32>
   return %0 : tensor<4xf32>
 }
@@ -556,49 +557,87 @@ _HOST_CPU_PROBE = """func.func @f(%a: tensor<4xf32>) -> tensor<4xf32> {
 
 
 @functools.cache
-def _host_cpu():
+def _llvm_cpu_target(cpu):
     """
-    The CPU of this host as LLVM resolves it for --iree-llvmcpu-target-cpu=host: its target triple,
-    CPU name and CPU features, from the executable target that iree-compile makes. Not the OS
-    description of the CPU (/proc/cpuinfo), which also lists features that depend on the kernel or
-    the hypervisor, so that hosts of the same CPU type, e.g. the CI runners of one type, share it.
+    The target triple, CPU name and CPU features that iree-compile resolves for
+    --iree-llvmcpu-target-cpu=<cpu> on this host ("host": the CPU of this host, as LLVM sees it),
+    from the executable target it makes.
     """
     cmd = [_find_iree_tool('IREE_COMPILE', 'iree-compile'), '--iree-hal-target-backends=llvm-cpu',
-           '--iree-llvmcpu-target-cpu=host', '--compile-to=executable-sources', '-']
-    ir = subprocess.run(cmd, input=_HOST_CPU_PROBE, capture_output=True, text=True, check=True).stdout
-    cpu = {}
+           f'--iree-llvmcpu-target-cpu={cpu}', '--compile-to=executable-sources', '-']
+    ir = subprocess.run(cmd, input=_TARGET_PROBE, capture_output=True, text=True, check=True).stdout
+    target = {}
     for key in ('target_triple', 'cpu', 'cpu_features'):
         match = re.search(rf'\b{key} = "([^"]*)"', ir)
         if not match:
             raise RuntimeError(f"No {key} in the executable target of {' '.join(cmd)}")
-        cpu[key] = match.group(1)
-    return cpu
+        target[key] = match.group(1)
+    return target
+
+
+# The x86-64-v3 level (AVX2, FMA, BMI...) in the flags of /proc/cpuinfo, with the x86-64-v2 level it
+# includes: the common part of the CPUs of the CI runners (Intel Broadwell on-premise, AMD Zen 2 on
+# AWS)
+_X86_64_V3_FLAGS = {"cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2",
+                    "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}
+
+
+def _fixed_host_cpu():
+    """
+    The CPU to compile the code for the host CPU for, instead of the CPU of this host, so that all
+    the hosts of a kind share these results: x86-64-v3 on a Linux x86-64 host that has it. None
+    elsewhere: the CPU of this host. (A macOS CI on arm64 would add its own here.)
+    """
+    if sys.platform == 'linux' and platform.machine() == 'x86_64':
+        first_cpu = Path('/proc/cpuinfo').read_text().split('\n\n')[0]
+        flags = next((line.split(':', 1)[1].split() for line in first_cpu.splitlines()
+                      if line.startswith('flags')), [])
+        if _X86_64_V3_FLAGS <= set(flags):
+            return 'x86-64-v3'
+    return None
+
+
+@functools.cache
+def _host_target():
+    cpu = _fixed_host_cpu()
+    return {"cpu_option": cpu or "host", **_llvm_cpu_target(cpu or "host")}
 
 
 @versioned_hashable_object_fixture
-def host_cpu():
+def host_target():
     """
-    The CPU type of this host (see _host_cpu). Part of the version of the results that depend on
-    it: the code compiled for the host CPU, which may not run on another CPU, and the LLVM-CPU
-    references, which can differ slightly between CPUs.
+    The CPU that the code compiled for the host CPU targets: the LLVM-CPU references, and the host
+    code of host_sim and host_aws_fpga. x86-64-v3 on Linux x86-64 (see _fixed_host_cpu), else the
+    CPU of this host. ``cpu_option`` is the value of --iree-llvmcpu-target-cpu, and
+    ``target_triple``, ``cpu`` and ``cpu_features`` what LLVM resolves it to. Part of the version
+    of these results: the hosts with the same target share them.
     """
-    return _host_cpu()
+    return _host_target()
+
+
+def _torq_host_cpu_options(target):
+    """The options that compile the host code of host_sim and host_aws_fpga for target."""
+    options = ['--torq-target-host-triple=native']
+    if target['cpu_option'] != 'host':
+        options += [f"--torq-target-host-cpu={target['cpu']}",
+                    f"--torq-target-host-cpu-features={target['cpu_features']}"]
+    return options
 
 
 def pytest_report_header(config):
-    # the CPU type in the version of the results compiled for the host CPU: hosts that print the
-    # same share them (see host_cpu)
+    # the CPU of this host, and the one the code for the host CPU is compiled for (see host_target)
     try:
-        cpu = _host_cpu()
+        cpu, target = _llvm_cpu_target("host"), _host_target()
     except Exception as e:
         return f"host CPU (LLVM): unknown ({e})"
     features = cpu["cpu_features"]
     return [f"host CPU (LLVM): {cpu['cpu']}, {cpu['target_triple']}, features {_hash_data(features)[:12]}",
-            f"host CPU features: {features}"]
+            f"host CPU features: {features}",
+            f"code for the host CPU compiled for: {target['cpu']}"]
 
 
 @pytest.fixture
-def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
+def torq_target_host_options(runtime_hw_type, chip_config, host_target):
     """
     This fixture returns the --torq-target-host-triple compiler options for the runtime hw type.
     """
@@ -611,11 +650,11 @@ def torq_target_host_options(runtime_hw_type, chip_config, host_cpu):
         ]
         return VersionedUncachedData(options, "torq_target_host_options" + _hash_data(options))
 
-    # when the runtime is host_sim or host_aws_fpga, we need to compile host binaries for host, and the
-    # compile depends on its CPU
+    # when the runtime is host_sim or host_aws_fpga, the host code runs on this host: compiled for
+    # host_target
     if runtime_hw_type.data in ('host_sim', 'host_aws_fpga'):
-        options = ['--torq-target-host-triple=native']
-        return VersionedUncachedData(options, "torq_target_host_options" + _hash_data([options, host_cpu.version]))
+        options = _torq_host_cpu_options(host_target.data)
+        return VersionedUncachedData(options, "torq_target_host_options" + _hash_data([options, host_target.version]))
 
     return VersionedUncachedData([], "torq_target_host_options" + _hash_data([]))
 

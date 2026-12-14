@@ -26,14 +26,14 @@ def sl2610_only(chip_config):
 
 
 @pytest.fixture
-def runner_llvmcpu_options(runtime_hw_type, host_cpu):
+def runner_llvmcpu_options(runtime_hw_type, host_target):
     """
     The LLVM-CPU target of the CPU that runs torq-run-module, for the `local` device: this host for
     host_sim and host_aws_fpga, otherwise the Cortex-A55 of the SL2610 board or its emulator.
     """
     if runtime_hw_type.data in ('host_sim', 'host_aws_fpga'):
-        options = ['--iree-llvmcpu-target-cpu=host']
-        return VersionedUncachedData(options, "runner_llvmcpu_options" + _hash_data([options, host_cpu.version]))
+        options = [f"--iree-llvmcpu-target-cpu={host_target.data['cpu_option']}"]
+        return VersionedUncachedData(options, "runner_llvmcpu_options" + _hash_data([options, host_target.version]))
 
     options = [
         "--iree-llvmcpu-target-triple=aarch64-unknown-linux-gnu",
