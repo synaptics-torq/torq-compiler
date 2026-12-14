@@ -2647,8 +2647,9 @@ struct RescaleOpConversion : public OpRewritePattern<linalg::GenericOp> {
     }
 
     // Lower a matched integer rescale to a single torq_hl.fma. The hardware ACT applies one shift
-    // with per-channel multipliers, so normalize the TOSA shifts to a common shift (the minimum)
-    // and rescale each multiplier to it, mirroring the fused conv/matmul path; for a per-tensor
+    // with per-channel multipliers, so normalize the TOSA shifts to a common shift (the largest at
+    // which every rescaled multiplier still fits an int32) and rescale each multiplier to it,
+    // mirroring the fused conv/matmul path; for a per-tensor
     // rescale (one scale value) this is just the multiplier and shift as-is. scale_bias is the 1-D
     // [2] pair for per-tensor, or a [channels, 2] table for per-channel (which FMAPattern loads per
     // channel block).
@@ -2689,6 +2690,9 @@ struct RescaleOpConversion : public OpRewritePattern<linalg::GenericOp> {
             scale = {ms.multiplier[0]};
         }
         else {
+            // The minimum shift truncates the multiplier of every channel with a larger shift
+            // (e.g. shifts 3 and 18: 15 bits lost, outputs off by up to 14).
+            shiftFactor = maxCommonScaleShift(ms.multiplier, ms.shift);
             scale = compute_scale(ms.multiplier, ms.shift, shiftFactor);
         }
 
@@ -2944,6 +2948,8 @@ struct RescaleOpConversion : public OpRewritePattern<linalg::GenericOp> {
         if (globalShift < 0) {
             return fail("negative per-channel rescale shift cannot fold into int8 weight");
         }
+        // As emitRescale: the largest shift that keeps every multiplier, not the minimum.
+        globalShift = maxCommonScaleShift(multFullV, shiftFullV);
 
         auto scaleFull = compute_scale(multFullV, shiftFullV, globalShift);
         SmallVector<int32_t> biasFull(fullSize, -inputZp);

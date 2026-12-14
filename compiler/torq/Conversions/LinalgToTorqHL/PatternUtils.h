@@ -357,6 +357,11 @@ int maximizeScaleShift(
     int minShift, double multiplier0, double multiplier1, double range0, double range1
 );
 
+// Largest common shift at which every multiplier * 2^(shift - tosaShift) still fits an int32. A
+// channel whose TOSA shift is above the common one loses its low multiplier bits, which costs a
+// 16-bit multiplier (int16 requantization) a noticeable part of its precision.
+int maxCommonScaleShift(ArrayRef<int32_t> multiplier, ArrayRef<int8_t> tosaShift);
+
 // Deduce ScaleClampInfo forward
 // scaleValuesCount is the expected number of scale values
 // shift8b is the shift amount of the scale values for 8bits computations
