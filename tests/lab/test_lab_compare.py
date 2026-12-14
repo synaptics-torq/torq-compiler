@@ -92,7 +92,18 @@ def test_same_size_different_shape_compares_elements():
     assert compare_outputs([f32.reshape(1, 6)], [f32], {"skip_nan_check": True}).passed
     i8 = np.arange(6, dtype=np.int8)
     assert compare_outputs([i8.reshape(6, 1)], [i8.reshape(1, 6)]).passed
-    assert compare_outputs([i8.reshape(2, 3)], [i8.reshape(3, 2)]).passed
+
+
+def test_same_size_different_layout_fails():
+    # Identical flat data, but (2, 3) and (3, 2) are different tensors.
+    i8 = np.arange(6, dtype=np.int8)
+    result = compare_outputs([i8.reshape(2, 3)], [i8.reshape(3, 2)])
+    assert not result.passed
+    assert result.reason == "shape differs: (2, 3) vs (3, 2)"
+    # Removing the size-1 dimension leaves (2, 3) vs (3, 2), which still fails.
+    result = compare_outputs([i8.reshape(1, 2, 3)], [i8.reshape(3, 2)])
+    assert not result.passed
+    assert result.reason == "shape differs: (1, 2, 3) vs (3, 2)"
 
 
 def test_same_size_different_shape_finds_differences():
@@ -101,6 +112,14 @@ def test_same_size_different_shape_finds_differences():
     result = compare_outputs([observed], [expected])
     assert not result.passed
     assert result.tensors[0].num_diffs == 1
+
+    expected = np.arange(6, dtype=np.int8)
+    observed = expected.reshape(1, 6).copy()
+    observed[0, 4] += 5
+    result = compare_outputs([observed], [expected])
+    assert not result.passed
+    assert result.tensors[0].num_diffs == 1
+    assert "int_tol" in result.reason
 
 
 def test_nan_positions_differ():
