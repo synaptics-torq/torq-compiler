@@ -1,0 +1,25 @@
+# Tests whose compile is slow or needs much memory: with --torq-group, the CI compile job of the
+# slow group runs them on a few workers, and the fast group the others on many (see
+# torq/testing/ci_groups.py).
+#
+# One pattern per line: test file name::test id, with * as the only wildcard and the runtime
+# written as *; a # starts a comment. scripts/update_slow_tests.py adds the tests whose compile
+# took at least 60 s or 3.5 GB (peak resident memory of the worker and its processes, the worker
+# holding 1 to 2.5 GB itself) in step timings, removes those whose compile was faster, and writes
+# the measurements as comments. Edit by hand too: entries with a wildcard are kept.
+
+test_keras_app.py::test_keras_app_tflite_torq[full_model_convnext_tiny-*-sr200-v1]  # compile 65 s, 2909 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_inceptionresnetv2-*-sl2610-v1]  # compile 125 s, 2955 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_inceptionresnetv2-*-sr200-v1]  # compile 113 s, 3204 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_xception-*-sl2610-v1]  # compile 108 s, 2773 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_xception-*-sr200-v1]  # compile 92 s, 2881 MB
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sl2610-v1]  # compile 177 s
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sr200-v1]  # compile 348 s
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_lm_head-*-sl2610-v1]  # compile 93 s, 4204 MB
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_lm_head-*-sr200-v1]  # compile 197 s, 4193 MB
+test_onnx_gemma3.py::test_onnx_model_torq[lm_head_layer_MatMul_0-*-sl2610-v1]  # compile 61 s, 3840 MB
+test_onnx_gemma3.py::test_onnx_model_torq[lm_head_layer_MatMul_0-*-sr200-v1]  # compile 46 s, 3878 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-sl2610-v1-640]  # compile 93 s, 2248 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-sr200-v1-640]  # compile 91 s, 2438 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8s-*-sl2610-v1-640]  # compile 68 s, 2316 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8s-*-sr200-v1-640]  # compile 63 s, 2369 MB

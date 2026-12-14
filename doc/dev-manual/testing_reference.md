@@ -75,6 +75,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--remote-cache-read STORES``, ``--remote-cache-write STORE`` | Read cached results from stores (directories or ``s3://bucket/prefix``, comma-separated), and write the computed ones to a store. Default ``$TORQ_REMOTE_CACHE_READ``, ``$TORQ_REMOTE_CACHE_WRITE`` |
 | ``--test-cache-require FIXTURES`` | Fail a test instead of computing a result of these fixtures (comma-separated) that isn't in the cache; default ``$TORQ_TEST_CACHE_REQUIRE`` |
 | ``--torq-step STEP`` | ``compile`` or ``reference``: only the compile (``torq_compiled_model``) or the references (``*reference_results``) of each test, then skip it; ``simulate``: the whole test, with its compile and references from the test cache (fail if they aren't there); ``all`` (default): the whole test |
+| ``--torq-group GROUP`` | ``slow``: only the tests of the slow list of the step (``tests/slow-compile.txt`` with ``--torq-step=compile``, ``tests/slow-simulate.txt`` with ``simulate``, either list otherwise); ``fast``: only the others |
 | ``--test-cache-summary FILE`` | Append to ``FILE`` (Markdown) how many cached results each test file and fixture reused, fetched from a store and computed |
 | ``--try-xfails`` | Run the known failures, and report those that pass (``XPASS``) |
 | ``--issue ISSUE`` | Run only the tests of the known failures of an issue |
@@ -99,6 +100,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``tests/<folder>/test_x-xfails.txt`` | The known failures of ``tests/<folder>/test_x.py``, next to it: ``<test function>[<test parameters>] <issue>`` per line, ``#`` for comments |
 | ``extras/xfail/test_x-xfails.txt`` | The same, for internal chips and models |
 | ``tests/sim-compile-only.txt``, ``extras/tests/sim-compile-only.txt`` | The cases only compiled on ``sim`` and ``host_sim`` without ``--run-slow-model-sim`` (their run there takes over 100 s, or smaller cases cover a slow one), with the ``no_cmodel_run`` marker on every runtime: ``<test file name>::<test name>`` per line (the file name without its folder), ``*`` as the only wildcard, with the runtime written as ``*``. Their test functions call ``compile_only_on_sim`` (``torq.testing.sim_compile_only``) |
+| ``tests/slow-compile.txt``, ``tests/slow-simulate.txt`` (and in ``extras/tests``) | The tests whose compile, or run on the C model, is slow or needs much memory (``--torq-group``): ``<test file name>::<test id>`` per line, ``*`` as the only wildcard, the runtime written as ``*``, ``#`` comments. Kept by hand, and updated by ``scripts/update_slow_tests.py`` |
 | ``tests/ops/keras_ops-not-fpga-ci.txt`` | Keras op case names that get the ``not_fpga_ci`` marker |
 | ``tests/ops/keras_known_failures.py`` | ``SKIP_TESTS``: Keras op cases that are skipped (they crash the test process) |
 | ``tests/testdata/chips/<chip>.json`` | A chip description; ``extras/chips`` for internal chips |

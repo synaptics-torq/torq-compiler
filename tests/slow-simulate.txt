@@ -1,0 +1,43 @@
+# Tests whose run on the C model is slow: with --torq-group, the CI simulation job of the slow
+# group runs them on a few workers, and the fast group the others on many (see
+# torq/testing/ci_groups.py).
+#
+# One pattern per line: test file name::test id, with * as the only wildcard and the runtime
+# written as *; a # starts a comment. scripts/update_slow_tests.py adds the tests whose run took
+# at least 60 s in step timings, removes those whose run was faster, and writes the measurements
+# as comments. Edit by hand too: entries with a wildcard are kept. The cases of
+# tests/sim-compile-only.txt have no run on the C model in CI, hence no measurement here.
+
+test_css_mpact.py::test_mlir_files[keras_conv_act_model-*-sl2610-v1]  # simulate 75 s, 1755 MB
+test_css_mpact.py::test_mlir_files[keras_conv_act_model-*-sr200-v1]  # simulate 114 s, 1752 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_densenet121-*-sl2610-v1]  # simulate 68 s, 1895 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_densenet121-*-sr200-v1]  # simulate 77 s, 1859 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_inceptionv3-*-sl2610-v1]  # simulate 111 s, 2181 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_resnet50-*-sl2610-v1]  # simulate 96 s, 1921 MB
+test_keras_app.py::test_keras_app_tflite_torq[full_model_resnet50-*-sr200-v1]  # simulate 110 s, 1957 MB
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sl2610-v1]  # simulate 120 s
+test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sr200-v1]  # simulate 133 s
+test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_511-*-sr200-v1]  # simulate 78 s, 1831 MB
+test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_621-*-sl2610-v1]  # simulate 88 s, 1890 MB
+test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_627-*-sr200-v1]  # simulate 68 s, 1898 MB
+test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_830-*-sl2610-v1]  # simulate 120 s, 1805 MB
+test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_942-*-sr200-v1]  # simulate 107 s, 1835 MB
+test_tflite_yolo_od.py::test_yolo_od_tflite_torq[yolo26s_full_integer_quant_320_od.tflite_full_model-*-sl2610-v1]  # simulate 67 s, 1812 MB
+test_tflite_yolo_od.py::test_yolo_od_tflite_torq[yolo26s_full_integer_quant_320_od.tflite_full_model-*-sr200-v1]  # simulate 69 s, 1825 MB
+test_tflite_yolo_od.py::test_yolo_od_tflite_torq[yolov8s_full_integer_quant_320_od.tflite_full_model-*-sl2610-v1]  # simulate 77 s, 1811 MB
+test_tflite_yolo_od.py::test_yolo_od_tflite_torq[yolov8s_full_integer_quant_320_od.tflite_full_model-*-sr200-v1]  # simulate 83 s, 1794 MB
+test_tflite_yolo_pose.py::test_yolo_pose_tflite_torq[yolo_pose_full_model-*-sl2610-v1]  # simulate 81 s, 1812 MB
+test_tflite_yolo_pose.py::test_yolo_pose_tflite_torq[yolo_pose_full_model-*-sr200-v1]  # simulate 78 s, 1825 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26n-*-sl2610-v1-640]  # simulate 126 s, 1839 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26n-*-sr200-v1-640]  # simulate 119 s, 1879 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-sl2610-v1-320]  # simulate 68 s, 1880 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-sr200-v1-224]  # simulate 71 s, 1934 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolo26s-*-sr200-v1-320]  # simulate 75 s, 1985 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8n-*-sl2610-v1-640]  # simulate 120 s, 1848 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8n-*-sr200-v1-640]  # simulate 131 s, 1886 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8s-*-sl2610-v1-320]  # simulate 79 s, 1915 MB
+test_tflite_yolo_ultralytics_od.py::test_yolo_ultra_detections[yolov8s-*-sr200-v1-320]  # simulate 89 s, 1919 MB
+test_torch_zoo_turbine.py::test_torch_zoo_turbine[efficientnet_b0_features_Sequential-*-sr200-v1]  # simulate 63 s, 1758 MB
+test_torch_zoo_turbine.py::test_torch_zoo_turbine[efficientnet_b0_full_model-*-sr200-v1]  # simulate 63 s, 1758 MB
+test_torch_zoo_turbine.py::test_torch_zoo_turbine[resnet18_full_model-*-sl2610-v1]  # simulate 65 s, 1718 MB
+test_torch_zoo_turbine.py::test_torch_zoo_turbine[resnet18_full_model-*-sr200-v1]  # simulate 74 s, 1729 MB

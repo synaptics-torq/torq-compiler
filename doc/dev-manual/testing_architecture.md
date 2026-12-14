@@ -484,7 +484,7 @@ The SR job reaches already-booted boards through a Linux PC with torq-lab; see
 ### Fitting in the time
 
 A job must end within its time limit, and a pull request waits for the C model jobs, so their
-duration matters. The framework has four tools for it:
+duration matters. The framework has five tools for it:
 
 - **Run the slowest tests less often.** A test with the ``release_only`` marker runs in the C
   model job in the merge queue and on ``main``, but on a pull request only with the
@@ -508,6 +508,13 @@ duration matters. The framework has four tools for it:
   parameters (``torq_compiled_model``, the fixtures named ``*reference_results``), directly or
   through other fixtures; one it gets with ``request.getfixturevalue`` is computed in the simulate
   step.
+- **Split the tests into a fast and a slow group.** ``--torq-group=slow`` runs only the tests of
+  ``tests/slow-compile.txt`` (with ``--torq-step=compile``) or ``tests/slow-simulate.txt`` (with
+  ``simulate``), and ``fast`` the others (``torq.testing.ci_groups``), so that the slow or
+  memory-hungry steps can run on a few workers and the others on many
+  (synaptics-torq/torq-compiler-dev#3459; the CI doesn't use them yet). The lists are kept by hand
+  and updated by ``scripts/update_slow_tests.py`` from the step timings (``--torq-step-timings``
+  records the time and peak memory of each step, and what each test computed).
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test
   plan usually share one function: every Keras op case is ``fpga_ci`` because
   ``test_keras_model_torq`` is. The ``not_fpga_ci`` marker removes one case from the FPGA job

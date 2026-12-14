@@ -5,7 +5,9 @@ profile annotation), with the peak resident memory of each step and of each test
 
 With --torq-step-timings=FILE, the times and peaks are sent to the controller with the test
 reports (so this works with xdist), written to FILE as JSON and summarized at the end of the
-session (the totals, the slowest tests, and the tests with the highest memory).
+session (the totals, the slowest tests, and the tests with the highest memory). FILE also lists,
+per test, the versioned fixtures it computed (not reused or fetched): scripts/update_slow_tests.py
+uses only their times.
 
 The memory is the resident memory (RSS) of the pytest worker and of the processes it starts (the
 compilers, the reference runs, torq-run-module on host_sim), sampled every 0.2 s in a thread: the
@@ -189,6 +191,11 @@ def pytest_runtest_logreport(report):
                                            if peak is not None]
         elif name == "torq_peak_memory" and value is not None:
             results["peak_rss_mb"] = _mb(value)
+    if report.when == "teardown":
+        # the versioned fixtures the test computed, not reused or fetched from a store (see
+        # versioned_fixtures._record_cache_use): only their times are the times of the work
+        results["computed"] = sorted({value[0] for name, value in report.user_properties
+                                      if name == "test_cache_use" and value[1] == "computed"})
 
 
 def _write_memory_summary(tr, path):
