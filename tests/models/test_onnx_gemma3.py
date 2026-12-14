@@ -291,10 +291,9 @@ def reference_results(request, onnx_layer_model):
 
 
 # ci and fpga_ci per case: see _ci_marks
-def test_onnx_model_torq(request, case_config, onnx_layer_model):
-    # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
+def test_onnx_model_torq(request, case_config, onnx_layer_model, torq_compiled_model, reference_results):
+    # the results only when the case runs (see tests/sim-compile-only.txt)
     if compile_only_on_sim(request):
         return
-    reference_results = request.getfixturevalue("reference_results")
     torq_results = request.getfixturevalue("torq_results")
     compare_test_results(request, torq_results, reference_results, case_config)

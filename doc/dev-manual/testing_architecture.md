@@ -476,7 +476,7 @@ The SR job reaches already-booted boards through a Linux PC with torq-lab; see
 ### Fitting in the time
 
 A job must end within its time limit, and a pull request waits for the C model jobs, so their
-duration matters. The framework has three tools for it:
+duration matters. The framework has four tools for it:
 
 - **Run the slowest tests less often.** A test with the ``release_only`` marker runs in the C
   model job in the merge queue and on ``main``, but on a pull request only with the
@@ -491,6 +491,15 @@ duration matters. The framework has three tools for it:
   ``main``. Their tests still pass, so the dashboard keeps their compile-time estimates under the
   same test names. The FPGA and Astra Machina jobs run them, compared with the framework reference
   only.
+- **Do one step per session.** ``--torq-step=compile`` or ``reference`` (``torq.testing.steps``)
+  does only the compile or the references of each test, then skips it; ``simulate`` does the
+  whole test, with its compile and references from the test cache: one that isn't stored fails
+  the test instead of being computed. The steps can then run in separate jobs, each with the
+  workers and the machine it needs (synaptics-torq/torq-compiler-dev#3459; the CI doesn't use them
+  yet). A test takes part in the compile and reference steps through the fixtures it takes as
+  parameters (``torq_compiled_model``, the fixtures named ``*reference_results``), directly or
+  through other fixtures; one it gets with ``request.getfixturevalue`` is computed in the simulate
+  step.
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test
   plan usually share one function: every Keras op case is ``fpga_ci`` because
   ``test_keras_model_torq`` is. The ``not_fpga_ci`` marker removes one case from the FPGA job

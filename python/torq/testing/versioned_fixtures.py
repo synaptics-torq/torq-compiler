@@ -20,6 +20,7 @@ import warnings
 import sys
 import os
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 
 from .remote_cache import FROM_REMOTE_CACHE_MARKER, RemoteCache
 
@@ -80,12 +81,39 @@ def pytest_configure(config):
 # the fixtures whose results must come from the cache (--test-cache-require)
 _required = set()
 
+# set on a test while its results must come from the cache (see cached_only)
+_cached_only_key = pytest.StashKey[bool]()
 
-def _require_cached(fun):
+
+def _test_item(request):
+    # a fixture with a wider scope than the test belongs to the test that sets it up
+    return getattr(request, "_pyfuncitem", None) or request.node
+
+
+@contextmanager
+def cached_only(request):
+    """
+    In the block, the results of the versioned fixtures of the test must come from the cache, as
+    with --test-cache-require: a result that isn't stored fails the test instead of being computed.
+    The results that are never shared (local_only) are still computed.
+    """
+    item = _test_item(request)
+    item.stash[_cached_only_key] = True
+    try:
+        yield
+    finally:
+        item.stash[_cached_only_key] = False
+
+
+def _require_cached(fun, request):
     """Fails the test, instead of computing a result of fun, when it must come from the cache."""
     if fun.__name__ in _required:
         pytest.fail(f"{fun.__name__} is not in the test cache, and --test-cache-require doesn't let this "
                     f"session compute it: did the C model job run this test with the same inputs?",
+                    pytrace=False)
+    if _test_item(request).stash.get(_cached_only_key, False) and not getattr(fun, "local_only", False):
+        pytest.fail(f"{fun.__name__} is not in the test cache, and this session must not compute it: did "
+                    f"the compile and reference steps (--torq-step) run this test with the same inputs?",
                     pytrace=False)
 
 
@@ -773,7 +801,7 @@ def versioned_generated_file_fixture(suffix):
                         _record_cache_use(request, fun, "fetched")
                     else:
                         logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_file.file_path}")
-                        _require_cached(fun)
+                        _require_cached(fun, request)
                         fun(**kwargs_data)
                         _store_remote(request, fun, versioned_file.version, versioned_file.file_path, False)
                         _record_cache_use(request, fun, "computed")
@@ -848,7 +876,7 @@ def versioned_generated_directory_fixture(fun):
                 else:
                     logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_dir.dir_path}")
 
-                    _require_cached(fun)
+                    _require_cached(fun, request)
 
                     # left by an earlier fetch of the same version (e.g. with --recompute-cache)
                     (versioned_dir.dir_path / FROM_REMOTE_CACHE_MARKER).unlink(missing_ok=True)
@@ -1012,7 +1040,7 @@ def versioned_cached_data_fixture(fun):
                 _record_cache_use(request, fun, "fetched")
             else:
                 logger.debug("[cache miss] " + fun.__name__ + f" -> {versioned_data.file_path}")
-                _require_cached(fun)
+                _require_cached(fun, request)
                 versioned_data.save(fun(**kwargs_data))
                 if _store_remote(request, fun, versioned_data.version, versioned_data.file_path, False):
                     versioned_data.load(request)

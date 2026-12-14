@@ -389,12 +389,13 @@ only with the ``run-release-only`` label.
 CI (the ``fixture torq_results_dir`` step in the slowest tests of the C model job's log), or the
 whole test is slow while smaller cases check the same computation, add the case to
 ``tests/sim-compile-only.txt``, with the runtime as ``*`` and the chip only if the run is
-slow on that chip only. Its test function must call ``compile_only_on_sim(request)`` first, and get
-its reference and its results with ``request.getfixturevalue`` (see
-``tests/models/test_onnx_rtdetr.py``). On ``sim`` and ``host_sim``, pytest then only compiles the
-case, also in the C model job in the merge queue and on ``main``: the test passes, so the case
-keeps its compile-time estimates on the dashboard. The FPGA and Astra Machina jobs still run the
-case, and compare its outputs with the framework reference only (``no_cmodel_run``).
+slow on that chip only. Its test function must take its compile (``torq_compiled_model``) and its
+reference as parameters, call ``compile_only_on_sim(request)`` first, and get its results with
+``request.getfixturevalue`` (see ``tests/models/test_onnx_rtdetr.py``). On ``sim`` and
+``host_sim``, pytest then only compiles the case, also in the C model job in the merge queue and
+on ``main``: the test passes, so the case keeps its compile-time estimates on the dashboard. The
+FPGA and Astra Machina jobs still run the case, and compare its outputs with the framework
+reference only (``no_cmodel_run``).
 
 **Run a slow case on the C model.** Pass ``--run-slow-model-sim``, and select the case with
 ``-k``, for example ConvNeXt-Tiny:

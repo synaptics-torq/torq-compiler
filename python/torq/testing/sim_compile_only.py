@@ -22,9 +22,11 @@ On the C model (``sim`` and ``host_sim``), a listed case is only compiled, unles
 ``run-slow-model-sim`` label, not in the merge queue or on pushes. To run one case locally, select
 it with ``-k``: ``pytest --run-slow-model-sim -k convnext_tiny``.
 
-The test function of a listed case calls ``compile_only_on_sim`` first, and gets its reference
-and its results with ``request.getfixturevalue`` only when that returns false. The test then
-passes, so the case keeps its name and its compile-time estimates on the dashboard. On hardware,
+The test function of a listed case takes its compile (``torq_compiled_model``) and its reference
+as parameters, so that the compile and reference steps (torq.testing.steps) do them, calls
+``compile_only_on_sim`` first, and gets its results with ``request.getfixturevalue`` only when that
+returns false. The test then passes, so the case keeps its name and its compile-time estimates on
+the dashboard. On hardware,
 a listed case has the ``no_cmodel_run`` marker: the C model job usually stores no outputs for it,
 so its outputs are compared with the framework reference only.
 """
@@ -79,7 +81,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def compile_only_on_sim(request) -> bool:
     """
     At the start of a test function: true if its case is only compiled (see the module), after
-    compiling it. The test function then returns without getting its reference and results.
+    compiling it. The test function then returns without getting its results.
     """
     if request.node.nodeid not in request.config.stash.get(_listed_key, set()):
         return False

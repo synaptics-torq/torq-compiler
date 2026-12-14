@@ -307,12 +307,12 @@ def case_config(request, input_size, runtime_hw_type):
 @pytest.mark.fpga_ci
 @pytest.mark.astra_machina_sl_ci
 @pytest.mark.parametrize("input_size", (640, 320, 224), indirect=True)
-def test_yolo_ultra_detections(request, case_config, chip_config, yolo_ultra_bus_image):
-    # the reference and the results only when the case runs (see tests/sim-compile-only.txt);
-    # case_config and chip_config parametrize the test
+def test_yolo_ultra_detections(request, case_config, chip_config, yolo_ultra_bus_image, torq_compiled_model,
+                               tflite_reference_results):
+    # the results only when the case runs (see tests/sim-compile-only.txt); case_config and
+    # chip_config parametrize the test
     if compile_only_on_sim(request):
         return
-    tflite_reference_results = request.getfixturevalue("tflite_reference_results")
     torq_results = request.getfixturevalue("torq_results")
 
     tflite_raw = np.asarray(fixture_data(tflite_reference_results)[0], dtype=np.float32)

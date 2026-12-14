@@ -175,11 +175,10 @@ def case_config(request, runtime_hw_type, chip_config):
         }
 
 # ci and astra_machina_sl_ci per case: see pytest_generate_tests
-def test_keras_app_tflite_torq(request, case_config):
-    # the reference and the results only when the case runs (see tests/sim-compile-only.txt)
+def test_keras_app_tflite_torq(request, case_config, torq_compiled_model, tflite_reference_results):
+    # the results only when the case runs (see tests/sim-compile-only.txt)
     if compile_only_on_sim(request):
         return
-    tflite_reference_results = request.getfixturevalue("tflite_reference_results")
     torq_results = request.getfixturevalue("torq_results")
     compare_test_results(request, torq_results, tflite_reference_results, case_config)
 

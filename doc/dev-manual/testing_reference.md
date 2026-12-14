@@ -74,6 +74,7 @@ Source: ``pytest --help``, section "Custom options". The most used ones:
 | ``--debug-cache`` | Print why each cached step is reused or redone |
 | ``--remote-cache-read STORES``, ``--remote-cache-write STORE`` | Read cached results from stores (directories or ``s3://bucket/prefix``, comma-separated), and write the computed ones to a store. Default ``$TORQ_REMOTE_CACHE_READ``, ``$TORQ_REMOTE_CACHE_WRITE`` |
 | ``--test-cache-require FIXTURES`` | Fail a test instead of computing a result of these fixtures (comma-separated) that isn't in the cache; default ``$TORQ_TEST_CACHE_REQUIRE`` |
+| ``--torq-step STEP`` | ``compile`` or ``reference``: only the compile (``torq_compiled_model``) or the references (``*reference_results``) of each test, then skip it; ``simulate``: the whole test, with its compile and references from the test cache (fail if they aren't there); ``all`` (default): the whole test |
 | ``--test-cache-summary FILE`` | Append to ``FILE`` (Markdown) how many cached results each test file and fixture reused, fetched from a store and computed |
 | ``--try-xfails`` | Run the known failures, and report those that pass (``XPASS``) |
 | ``--issue ISSUE`` | Run only the tests of the known failures of an issue |
