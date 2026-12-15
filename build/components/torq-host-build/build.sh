@@ -14,6 +14,13 @@ mpact_dir="third_party/coralnpu-mpact/$(uname -m)-Linux"
 mkdir -p "$mpact_dir"
 tar -xzf "$TORQ_COMPONENT_DEP_MPACT" -C "$mpact_dir"
 export PYTHONPATH="$PWD/python"
+# Keep the build directory out of the objects, so that main and pull requests, which use different
+# sccache buckets, build the same torq-run-module: pull requests reuse the C model runs of main only
+# for the same binary (torq_runtime in python/torq/testing/iree.py). sccache leaves the directory
+# out of its keys, so its buckets still serve objects compiled in the random directories Forge
+# used before it built at a fixed path.
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$PWD=."
+export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$PWD=."
 bash scripts/configure_build.sh "$build_dir"
 
 cmake --build "$build_dir" --target torq \
