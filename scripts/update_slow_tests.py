@@ -15,7 +15,8 @@ removed when all its computed steps were fast, and left as it is when none was c
 written by hand with a wildcard are kept.
 
 The step timings come from files (--step-timings, e.g. of a local run with --torq-step-timings
-and --recompute-cache), or from the C model jobs of CI runs (--run, downloaded with gh). Files
+and --recompute-cache), or from the compile and C model jobs of CI runs (--run, downloaded with
+gh). Files
 written before the step timings listed the computed fixtures count only with --assume-computed.
 
 Example: scripts/update_slow_tests.py --run 49302187004
@@ -62,7 +63,7 @@ def _gh_api(path, attempts=3):
 
 
 def run_step_timings(repo, run):
-    """The step timings of the C model jobs of a CI run (cmodel_compile_profiling_logs_<chip>)."""
+    """The step timings of the compile and C model jobs of a CI run (cmodel_compile_profiling_logs_*)."""
     artifacts = json.loads(_gh_api(f"repos/{repo}/actions/runs/{run}/artifacts?per_page=100"))["artifacts"]
     for artifact in artifacts:
         if artifact["name"].startswith("cmodel_compile_profiling_logs_") and not artifact["expired"]:

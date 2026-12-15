@@ -194,7 +194,9 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 
 | Job (workflow) | Selection | Runtime, chips | Workers |
 |---|---|---|---|
-| C model (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only`` | ``sim``; one job per chip of the ``TEST_CHIPS`` variable | 18, ``--dist worksteal`` |
+| C model compile (``test-cmodel.yml``) | ``-m ci``; on pull requests ``ci and not release_only``, unless ``run-release-only``; ``--torq-step compile``, ``--torq-group fast`` or ``slow`` | ``sim``; per chip of the ``TEST_CHIPS`` variable, a fast and a slow job | fast 14, slow 4 (``CMODEL_COMPILE_FAST_WORKERS``, ``CMODEL_COMPILE_SLOW_WORKERS``), ``--dist worksteal`` |
+| C model references (``test-cmodel.yml``) | As the compile jobs; ``--torq-step reference`` | ``sim``; one job for all the chips | 14 (``CMODEL_REFERENCE_WORKERS``) |
+| C model (``test-cmodel.yml``) | As the compile jobs; ``--torq-step simulate``, ``--torq-group fast`` or ``slow`` | ``sim``; per chip, a fast and a slow job, after the compile and reference jobs | fast 16 on 9 emulated boards, slow 4 on 4 (``CMODEL_SIMULATE_FAST_WORKERS``, ``_BOARDS``, ``CMODEL_SIMULATE_SLOW_WORKERS``, ``_BOARDS``) |
 | AWS FPGA (``test-aws-fpga.yml``) | ``-m "fpga_ci and not not_fpga_ci"``, plus ``not release_only`` like the C model jobs | ``aws_fpga``; one job per chip of the ``FPGA_TEST_CHIPS`` variable (SL2610 runs on the boards instead) | ``auto``, ``--dist worksteal`` |
 | Astra Machina SL (``test-astra-machina-sl.yml``) | ``-m astra_machina_sl_ci``, plus ``not release_only`` like the C model jobs | ``astra_machina``; one job per chip of the ``BOARD_TEST_CHIPS`` variable | 4 |
 | host_sim smoke (``test-cmodel.yml``) | ``-m "ci and host_sim_smoke"``, in ``tests/compiler``, ``tests/runtime`` and ``tests/test_torq_wrapper.py`` | ``host_sim``; ``sl2610-v1`` | 8 |
@@ -205,8 +207,19 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   in the merge queue and on pushes, and on a pull request only with their label. They start after
   the C model jobs pass (or are skipped). A failure of the SR board job doesn't block the merge
   queue for now.
+- **C model steps:** the compile and reference jobs share their results with the C model jobs
+  through the test cache store (see [Testing Architecture](testing_architecture.md#fitting-in-the-time)):
+  a test whose compile or reference isn't stored fails there, and a failed compile or reference
+  job skips the C model jobs. The slow groups are the tests of ``tests/slow-compile.txt`` and
+  ``tests/slow-simulate.txt``. Only the C model jobs upload results to the test dashboard, as the
+  batches ``cmodel-<chip>-fast`` and ``cmodel-<chip>-slow``. Without the store (``TEST_CACHE``
+  isn't ``true``), the compile and reference jobs are skipped and the C model jobs do every step.
+  The repository variables of the Workers column change the workers and the emulated boards of
+  each job.
 - **Emulated boards:** The shared test action starts the Astra SL emulators for both the C model
-  and AWS FPGA jobs and passes their ADB device IDs to bench setup.
+  and AWS FPGA jobs and passes their ADB device IDs to bench setup. Each C model job starts the
+  boards of its chip, from the image directory that ``test-cmodel.yml`` gives each chip
+  (``board_image``); SR200 runs on the Astra SL boards until it has boards of its own.
 - **AWS FPGA timing:** The emulated boards multiply FPGA job durations by
   ``aws_fpga.frequency_mhz / npu_frequency_mhz`` from the selected chip configuration.
   After checking out extras, the test action reads this factor with
@@ -219,8 +232,11 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   all its events stretch, the host ones too. The job also writes ``--torq-step-timings`` to
   ``step_timings.json`` in the artifact ``aws_fpga_profiling_logs_<chip>``.
 - **C model options:** ``--check-xfails``, ``--durations=30``, ``--torq-step-timings``, and
-  compile-time profiles. The step timings and profiles are in the artifact
-  ``cmodel_compile_profiling_logs_<chip>``.
+  compile-time profiles, in the compile, reference and C model jobs alike: the options that are
+  part of the version of a result must be the same in all of them. The step timings and profiles
+  of each job are in the artifact ``cmodel_compile_profiling_logs_<label>``: ``<chip>_compile_fast``
+  and ``<chip>_compile_slow`` for the compile jobs, ``reference``, and ``<chip>_fast`` and
+  ``<chip>_slow`` for the C model jobs, which have the compile-time profiles of all their tests.
 - **Test cache:** with the ``TEST_CACHE`` repository variable, the C model jobs read and write the
   store of shared test results (see [Testing Architecture](testing_architecture.md)); the FPGA and
   board jobs only read it, and require the models the C model jobs compiled and their C model
@@ -240,8 +256,9 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 
 | Limit | Value | Set in |
 |---|---|---|
-| pytest | 40 min (``timeout 2400``); the tests still running are lost | ``.github/actions/tests/action.yml`` |
-| C model, FPGA and board jobs | 50 min (``timeout-minutes``) | the job workflows |
+| pytest | 80 min (``timeout 4800``); the tests still running are lost | ``.github/actions/tests/action.yml`` |
+| C model jobs (compile, references, C model) | 120 min (``timeout-minutes``) | ``test-cmodel-step.yml`` |
+| FPGA and board jobs | 50 min (``timeout-minutes``) | the job workflows |
 | CodeBuild runner | 60 min | the runner |
 | torq-lab job | 20 min | ``test-torq-lab.yml`` |
 
@@ -253,6 +270,7 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | ``test-astra-machina-sl`` | Run the Astra Machina board job |
 | ``test-astra-machina-sr`` | Run the Astra Machina SR board job |
 | ``skip-test-cmodel`` | Don't run the C model jobs; the FPGA and board jobs still run if labeled |
+| ``no-test-cache`` | Compute every result: the C model jobs read no store, and share their results through a store of the run only; the FPGA and board jobs compute what they need |
 | ``skip-test-torq-lab`` | Don't run the torq-lab job |
 | ``run-release-only`` | Run the ``release_only`` tests in the C model, FPGA and board jobs |
 | ``run-slow-model-sim`` | Run the cases of ``tests/sim-compile-only.txt`` in the C model jobs, which otherwise only compile them, also in the merge queue and on ``main`` (``--run-slow-model-sim``) |

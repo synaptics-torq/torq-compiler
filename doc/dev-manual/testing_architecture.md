@@ -358,8 +358,10 @@ not answer before the test's NPU job ends. If a board differs or can't be read, 
 stored; set the boards up again after changing their software. The tests still compare the
 outputs with the reference, so a
 change of tolerance takes effect. A result fetched from a store doesn't report the compile and
-run times measured when it was computed, and the dashboard bundle lists it in
-``fetched_results``. ``--test-cache-summary FILE`` appends to ``FILE`` how many results each test
+run times measured when it was computed, unless another job of the same CI run computed it (the
+archive of a directory records the ``GITHUB_RUN_ID`` that computed it): the C model job of a test
+reports the time of the compile that the compile job of the run made. The dashboard bundle lists
+a fetched result in ``fetched_results``. ``--test-cache-summary FILE`` appends to ``FILE`` how many results each test
 file and each fixture reused, fetched and computed (the C-model CI jobs write it to their job
 summary). ``--test-cache-require FIXTURES`` (default ``$TORQ_TEST_CACHE_REQUIRE``) lists fixtures
 whose results must come from the cache: on a miss, the test fails instead of computing the result.
@@ -406,10 +408,11 @@ to ``main`` write their results to the first S3 cache bucket in ``FORGE_CONFIG_P
 Pull requests and the merge queue write theirs to the first S3 cache bucket in
 ``FORGE_CONFIG_WIP``, which only they can read, and read both. The buckets keep their objects for
 7 days. Runs on tags
-(releases) and pull requests with the ``no-test-cache`` label compute everything. A run on a tag
-still shares its compiles and C model outputs with its FPGA and Astra Machina jobs: its C model
-jobs write them to a store of the run (``torq-test-cache/runs/<run id>``), which they and the
-jobs on hardware read, and no other run does.
+(releases) and pull requests with the ``no-test-cache`` label compute everything: their C model
+jobs read no store and write their results to a store of the run
+(``torq-test-cache/runs/<run id>``), which no other run reads, so that the jobs of the next steps
+find them. A run on a tag also shares its compiles and C model outputs with its FPGA and Astra
+Machina jobs there; with ``no-test-cache``, those jobs compute what they need.
 
 A session only gets the results it would compute itself, so a developer gets the compiles of
 the CI store only with the same options (CI passes ``--no-phases-dump``), on the same OS (the
@@ -476,8 +479,12 @@ Each job runs pytest with one runtime and selects its tests with a marker:
 | Astra Machina SR | ``astra_machina_sr`` | ``astra_machina_sr_ci`` | The merge queue, ``main``; pull requests with ``test-astra-machina-sr`` |
 
 The C model and FPGA jobs run once per chip group, in parallel. Each job runs its tests on many
-pytest-xdist workers, and uploads the results to the test dashboard. The details (workers, time
-limits, labels) are in [Testing Reference](testing_reference.md#ci).
+pytest-xdist workers, and uploads the results to the test dashboard. The C model tests run in
+three steps, each in jobs of its own (see "Do one step per session" below): per chip, a compile
+job for the fast group and one for the slow group, one reference job for all chips, then per chip
+the C model jobs of the two groups, which take the compiles and the references from the test
+cache store and upload the results. The details (workers, time limits, labels) are in
+[Testing Reference](testing_reference.md#ci).
 
 The SR job reaches already-booted boards through a Linux PC with torq-lab; see
 [Testing Reference](testing_reference.md#ci).
@@ -503,17 +510,22 @@ duration matters. The framework has five tools for it:
 - **Do one step per session.** ``--torq-step=compile`` or ``reference`` (``torq.testing.steps``)
   does only the compile or the references of each test, then skips it; ``simulate`` does the
   whole test, with its compile and references from the test cache: one that isn't stored fails
-  the test instead of being computed. The steps can then run in separate jobs, each with the
-  workers and the machine it needs (synaptics-torq/torq-compiler-dev#3459; the CI doesn't use them
-  yet). A test takes part in the compile and reference steps through the fixtures it takes as
-  parameters (``torq_compiled_model``, the fixtures named ``*reference_results``), directly or
-  through other fixtures; one it gets with ``request.getfixturevalue`` is computed in the simulate
-  step.
+  the test instead of being computed, unless a fixture falls back to another result, as in the
+  reference step (e.g. the torch reference when llvm-cpu can't compile the model). Compile
+  options that name a file must name it by a path that is the same in every job, like
+  ``tests/test_torq_wrapper.py`` does: a compile is versioned by its options, and a path in
+  ``tmp_path`` differs between sessions. The C model tests of CI run each step in jobs of their own,
+  each with the workers it needs (``test-cmodel.yml``, synaptics-torq/torq-compiler-dev#3459): the
+  compile jobs of each chip and the reference job, then the simulate jobs, which GitHub Actions
+  starts only if the others passed. A test takes part in the compile and reference steps through
+  the fixtures it takes as parameters (``torq_compiled_model``, the fixtures named
+  ``*reference_results``), directly or through other fixtures; one it gets with
+  ``request.getfixturevalue`` is computed in the simulate step.
 - **Split the tests into a fast and a slow group.** ``--torq-group=slow`` runs only the tests of
   ``tests/slow-compile.txt`` (with ``--torq-step=compile``) or ``tests/slow-simulate.txt`` (with
   ``simulate``), and ``fast`` the others (``torq.testing.ci_groups``), so that the slow or
-  memory-hungry steps can run on a few workers and the others on many
-  (synaptics-torq/torq-compiler-dev#3459; the CI doesn't use them yet). The lists are kept by hand
+  memory-hungry steps can run on a few workers and the others on many: the compile and simulate
+  steps of each chip have a job per group in CI. The lists are kept by hand
   and updated by ``scripts/update_slow_tests.py`` from the step timings (``--torq-step-timings``
   records the time and peak memory of each step, and what each test computed).
 - **Run a case on fewer jobs.** Markers apply to a test function, and all the cases of a test

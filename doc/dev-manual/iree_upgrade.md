@@ -119,8 +119,8 @@ with the CI run of `main` at that same commit (the checkout step of the PR run s
 it merged), not with another PR.
 
 - **Test results:** the same number of passed, skipped and xfailed tests per chip group.
-- **Compile-time estimates:** download the `cmodel_compile_profiling_logs_*` artifacts of both
-  runs (`gh run download`) and compare per test. For 3.13, no test changed by more than 0.5%,
+- **Compile-time estimates:** download the `cmodel_compile_profiling_logs_<chip>_fast` and
+  `_slow` artifacts of both runs (the C model jobs; `gh run download`) and compare per test. For 3.13, no test changed by more than 0.5%,
   apart from a few layers whose estimate also varies between runs on `main`.
 - Before reporting an outlier, check its history over several `main` sessions on the dashboard:
   some estimates move between runs of the same commit.

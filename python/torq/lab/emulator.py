@@ -228,7 +228,7 @@ def _emulator_version(qemu_bin, image, environ=os.environ):
     Test results computed on a board can be shared between sessions whose boards have the same
     version (and the same runner and driver on them).
     """
-    qemu_files =[qemu_bin / _QEMU, qemu_bin / "torq-device-model-server"]
+    qemu_files = [qemu_bin / _QEMU, qemu_bin / "torq-device-model-server"]
     lib = qemu_bin.parent / "lib"
     if lib.is_dir():
         qemu_files += sorted(path for path in lib.rglob("*") if path.is_file())

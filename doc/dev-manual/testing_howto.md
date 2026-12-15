@@ -410,9 +410,10 @@ select. In CI, add the ``run-slow-model-sim`` label to the pull request.
 
 **Update the slow groups.** ``tests/slow-compile.txt`` and ``tests/slow-simulate.txt`` list the
 tests whose compile or run is slow or needs much memory: ``--torq-group=slow`` runs them, and
-``fast`` the others. ``scripts/update_slow_tests.py`` updates them from the step timings of the C
-model jobs of a CI run, or of a local run with ``--torq-step-timings`` (and ``--recompute-cache``,
-so that the steps are computed):
+``fast`` the others. ``scripts/update_slow_tests.py`` updates them from the step timings of the
+compile and C model jobs of a CI run (their ``cmodel_compile_profiling_logs_*`` artifacts), or of
+a local run with ``--torq-step-timings`` (and ``--recompute-cache``, so that the steps are
+computed):
 
 ```
 $ scripts/update_slow_tests.py --run <CI run id>
@@ -421,7 +422,9 @@ $ scripts/update_slow_tests.py --step-timings step_timings.json
 
 It adds a test whose compile or run took at least 60 s, or whose compile peaked at 3.5 GB or more
 (options change the limits); it removes a listed test whose computed steps were all faster, and
-keeps the tests it has no computed step for. Review the diff: the times of a loaded CI job vary.
+keeps the tests it has no computed step for. Review the diff: the times of a loaded CI job vary,
+and the jobs of the slow group run fewer tests at a time, so a slow test there can take less than
+the limit and still be too slow for the fast group.
 
 **A case that doesn't need the FPGA.** To keep one case of an ``fpga_ci`` test function off the
 FPGA job, give the case the ``not_fpga_ci`` marker. For Keras cases, add its name to

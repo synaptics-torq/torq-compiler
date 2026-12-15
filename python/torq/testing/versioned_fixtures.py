@@ -90,12 +90,22 @@ def _test_item(request):
     return getattr(request, "_pyfuncitem", None) or request.node
 
 
+class NotInTestCache(Exception):
+    """
+    A result that must come from the cache (cached_only) isn't stored. An Exception, unlike
+    pytest.fail: a fixture that falls back to another result when one can't be computed (e.g. the
+    torch reference when llvm-cpu can't compile the model) falls back the same way when that result
+    wasn't stored because it couldn't be computed.
+    """
+
+
 @contextmanager
 def cached_only(request):
     """
     In the block, the results of the versioned fixtures of the test must come from the cache, as
-    with --test-cache-require: a result that isn't stored fails the test instead of being computed.
-    The results that are never shared (local_only) are still computed.
+    with --test-cache-require: a result that isn't stored raises NotInTestCache instead of being
+    computed, which fails the test unless a fixture falls back to another result. The results that
+    are never shared (local_only) are still computed.
     """
     item = _test_item(request)
     item.stash[_cached_only_key] = True
@@ -112,9 +122,8 @@ def _require_cached(fun, request):
                     f"session compute it: did the C model job run this test with the same inputs?",
                     pytrace=False)
     if _test_item(request).stash.get(_cached_only_key, False) and not getattr(fun, "local_only", False):
-        pytest.fail(f"{fun.__name__} is not in the test cache, and this session must not compute it: did "
-                    f"the compile and reference steps (--torq-step) run this test with the same inputs?",
-                    pytrace=False)
+        raise NotInTestCache(f"{fun.__name__} is not in the test cache, and this session must not compute it: "
+                             f"did the compile and reference steps (--torq-step) run this test with the same inputs?")
 
 
 def local_only(fun):

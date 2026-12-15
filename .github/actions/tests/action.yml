@@ -95,6 +95,11 @@ inputs:
     required: false
     default: '1'
 
+  emulator_image:
+    description: 'Image directory of the emulated boards (run.sh, kernel, disk image) when start_emulators is true'
+    required: false
+    default: '/opt/emulator/tests/astra_sl_linux'
+
   aws_fpga_chip:
     description: 'Chip configuration for the FPGA backend when start_emulators is true'
     required: false
@@ -132,6 +137,7 @@ runs:
       shell: bash
       env:
         EMULATOR_COUNT: ${{ inputs.emulator_count }}
+        EMULATOR_IMAGE: ${{ inputs.emulator_image }}
         PYTHONPATH: ${{ github.workspace }}/python
       run: |
         # in the background, while the next steps download and install the wheels: "Wait for the
@@ -143,7 +149,7 @@ runs:
             # without --fast-sleep, which keeps a CPU busy for each idle board and gains no time
             timeout 15m python3 -m torq.lab emulator start \
                 --num-instances "$EMULATOR_COUNT" \
-                --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build
+                --image "$EMULATOR_IMAGE" --qemu-bin-dir /opt/emulator/build
           ' > "$RUNNER_TEMP/emulators.out" 2> "$RUNNER_TEMP/emulators.err" < /dev/null
           echo $? > "$RUNNER_TEMP/emulators.rc"
         ) &
@@ -238,6 +244,7 @@ runs:
       env:
         AWS_FPGA_CHIP: ${{ inputs.aws_fpga_chip }}
         EMULATOR_COUNT: ${{ inputs.emulator_count }}
+        EMULATOR_IMAGE: ${{ inputs.emulator_image }}
         PYTHONPATH: ${{ github.workspace }}/python
       run: |
         if [[ -n "$AWS_FPGA_CHIP" ]]; then
@@ -248,7 +255,7 @@ runs:
           export TORQ_BACKEND=aws-fpga TORQ_TIME_SCALE="$time_scale"
           output=$(timeout 15m python3 -m torq.lab emulator start \
               --num-instances "$EMULATOR_COUNT" \
-              --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build)
+              --image "$EMULATOR_IMAGE" --qemu-bin-dir /opt/emulator/build)
           printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
           exit 0
         fi

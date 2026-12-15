@@ -21,188 +21,101 @@ permissions:
     id-token: write
     contents: read
 
-env:
-  GENERATE_STATUS_REPORT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name || '', 'generate-test-status-report') && 'true' || 'false' }}
-  # the release_only tests (the Gemma3 full model) run on pushes, and on pull requests with the
-  # run-release-only label
-  RUN_RELEASE_ONLY: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name || '', 'run-release-only')) && 'true' || 'false' }}
-  # the cases of tests/sim-compile-only.txt run only on pull requests with the run-slow-model-sim
-  # label; otherwise (also in the merge queue and on pushes) they are only compiled
-  RUN_SLOW_MODEL_SIM: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name || '', 'run-slow-model-sim') && 'true' || 'false' }}
-  DASHBOARD_SERVER: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
-
+# The C model tests run in three steps (--torq-step, see python/torq/testing/steps.py), each in
+# jobs of its own (test-cmodel-step.yml), which share their results through the store of the test
+# cache: the compile jobs of each chip, and one reference job for all chips, then the simulate
+# jobs, which take the compiles and the references from the store (a test whose compile or
+# reference isn't there fails) and run the tests on the C model. A failed compile or reference job
+# stops the simulate jobs. The compile and simulate jobs of each chip are split into a fast and a
+# slow group (--torq-group, see python/torq/testing/ci_groups.py): the slow or memory-hungry steps
+# of tests/slow-compile.txt and tests/slow-simulate.txt run on a few workers, the others on many.
+# Without the store (the TEST_CACHE repository variable isn't 'true'), the simulate jobs do every
+# step. Repository variables change the number of workers and boards of each job.
 jobs:
 
-  test_cmodel:
-    name: Test on C model for ${{ matrix.chip }}
-
+  compile:
+    name: Compile for ${{ matrix.chip }} (${{ matrix.group }})
+    if: ${{ vars.TEST_CACHE == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        # one job per chip; the TEST_CHIPS repository variable lists them, e.g.
-        # ["sl2610-v1", "sr200-v1"]
+        # the TEST_CHIPS repository variable lists the chips, e.g. ["sl2610-v1", "sr200-v1"]
         chip: ${{ vars.TEST_CHIPS && fromJSON(vars.TEST_CHIPS) || fromJSON('["sl2610-v1"]') }}
+        group: [fast, slow]
+        include:
+          - group: fast
+            workers: ${{ vars.CMODEL_COMPILE_FAST_WORKERS || '14' }}
+          - group: slow
+            workers: ${{ vars.CMODEL_COMPILE_SLOW_WORKERS || '4' }}
+    uses: ./.github/workflows/test-cmodel-step.yml
+    with:
+      manifest: ${{ inputs.manifest }}
+      image_name: ${{ inputs.image_name }}
+      step: compile
+      chips: ${{ matrix.chip }}
+      group: ${{ matrix.group }}
+      workers: ${{ matrix.workers }}
+      boards: '0'
+      label: ${{ matrix.chip }}_compile_${{ matrix.group }}
+    secrets:
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-    timeout-minutes: 120
+  # the references don't depend on the chip: one job computes them for all
+  reference:
+    name: Compute the references
+    if: ${{ vars.TEST_CACHE == 'true' }}
+    uses: ./.github/workflows/test-cmodel-step.yml
+    with:
+      manifest: ${{ inputs.manifest }}
+      image_name: ${{ inputs.image_name }}
+      step: reference
+      chips: ${{ vars.TEST_CHIPS && join(fromJSON(vars.TEST_CHIPS), ',') || 'sl2610-v1' }}
+      group: all
+      workers: ${{ vars.CMODEL_REFERENCE_WORKERS || '14' }}
+      boards: '0'
+      label: reference
+    secrets:
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-    runs-on: ${{ vars.SELF_HOSTED_RUNNER_LABEL || format('codebuild-{0}-{1}-{2} instance-size:xlarge image:ubuntu-7.0 buildspec-override:true', vars.CODEBUILD_PROJECT_CODEBASE, github.run_id, github.run_attempt) }}
-    
-    container:
-      image: ${{ inputs.image_name }}
-
-    env:
-      # relative to the workspace, where pytest runs and upload-artifact looks: in a container job,
-      # github.workspace is the path on the host, and pytest, which gets it in its arguments,
-      # would write the files outside the workspace mounted in the container
-      TEST_STATUS_REPORT_PATH: host_test_status_${{ matrix.chip }}.json
-      CMODEL_PROFILING_LOGS_PATH: cmodel_compile_profiling_logs_${{ matrix.chip }}
-      QEMU_LOG_DIR: ${{ github.workspace }}/qemu_${{ matrix.chip }}
-      # emulated boards: 18 pytest workers share them, so fewer boards make the tests wait
-      QEMU_COUNT: ${{ vars.CMODEL_QEMU_COUNT || 4 }}
-
-    steps:
-      
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          lfs: true
-          submodules: false
-
-      - name: Mark the workspace as safe for git
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Configure AWS credentials
-        id: forge
-        uses: ./.github/actions/configure-aws-credentials
-        with:
-          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
-          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
-      - name: Setup Forge
-        uses: synaptics-torq/forge/.github/actions/setup-forge@main
-        with:
-          config: ${{ steps.forge.outputs.forge_config }}
-
-      # samples the load and the used memory until the end of the job, to size QEMU_COUNT 
-      # (see "Show the resources used")
-      - name: Sample the resources used
-        run: |
-          echo "CPUs: $(nproc)"
-          nohup bash -c 'while true; do
-              echo "$(date +%T) $(cut -d" " -f1 /proc/loadavg)" \
-                "$(awk "/^MemTotal/ {t=\$2} /^MemAvailable/ {a=\$2} END {print int((t-a)/1048576)}" /proc/meminfo)"
-              sleep 30
-            done' > "$RUNNER_TEMP/resources.txt" 2>&1 &
-
-      - name: Select test cache buckets
-        id: cache-buckets
-        env:
-          SELECTED_CONFIG: ${{ steps.forge.outputs.forge_config }}
-          PROTECTED_CONFIG: ${{ vars.FORGE_CONFIG_PROTECTED }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-
-          def bucket_from_config(name):
-              config = json.loads(os.environ[name])
-              caches = config.get("s3_caches") if isinstance(config, dict) else None
-              if not isinstance(caches, list) or not caches or not isinstance(caches[0], str):
-                  raise SystemExit(f"{name} must contain an S3 cache URI")
-              match = re.match(r"^rw:s3://([^/]+)/", caches[0])
-              if match is None:
-                  raise SystemExit(f"{name}.s3_caches[0] must be a writable S3 URI")
-              return match.group(1)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"selected={bucket_from_config('SELECTED_CONFIG')}", file=output)
-              print(f"protected={bucket_from_config('PROTECTED_CONFIG')}", file=output)
-          PY
-
-      - name: Run C model tests
-        id: run_cmodel_tests
-        uses: ./.github/actions/tests
-        env:
-          # the store of test results shared across jobs (see python/torq/testing/remote_cache.py),
-          # on when the TEST_CACHE repository variable is 'true'. Runs with the protected role
-          # (pushes to main) write their results to the protected config's S3 bucket; the others
-          # (pull requests, merge queue) write theirs to the WIP config's S3 bucket and read the
-          # protected bucket. Both buckets expire their objects 7 days after upload. Tags (releases)
-          # and pull requests with the no-test-cache label compute everything. A tag reads no
-          # store and writes its results to a store of its own run (torq-test-cache/runs/<run id>,
-          # which no other run reads): the FPGA and Astra Machina jobs of the run take its compiles
-          # and C model outputs there.
-          TORQ_REMOTE_CACHE_READ: ${{ vars.TEST_CACHE == 'true' && !startsWith(github.ref, 'refs/tags/') && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && format('s3://{0}/torq-test-cache', steps.cache-buckets.outputs.protected) || '' }}
-          TORQ_REMOTE_CACHE_WRITE: ${{ vars.TEST_CACHE == 'true' && !contains(github.event.pull_request.labels.*.name || '', 'no-test-cache') && (startsWith(github.ref, 'refs/tags/') && format('s3://{0}/torq-test-cache/runs/{1}', steps.cache-buckets.outputs.selected, github.run_id) || format('s3://{0}/torq-test-cache', steps.cache-buckets.outputs.selected)) || '' }}
-        with:
-          manifest: ${{ inputs.manifest }}
-          app_id: ${{ vars.CI_APP_ID }}
-          app_private_key: ${{ secrets.CI_APP_PRIVATE_KEY }}
-          extra_repo: ${{ vars.EXTRAS_REPO }}
-          hf_token: ${{ secrets.HF_TOKEN }}
-          use_bench: true
-          bench_backend: adb
-          start_emulators: true
-          emulator_count: ${{ env.QEMU_COUNT }}
-          pytest_args: >-
-            -m "${{ env.RUN_RELEASE_ONLY == 'true' && 'ci' || 'ci and not release_only' }}"
-            -n ${{ vars.CMODEL_PYTEST_COUNT || 8 }} --dist worksteal --durations=30
-            --show-capture=no --tb=short --check-xfails
-            --torq-runtime-hw-type sim
-            --torq-chips ${{ matrix.chip }}            
-            --tflite-layer-test-generate-full-model-only
-            --torq-compile-time-profiling-output-dir=${{ env.CMODEL_PROFILING_LOGS_PATH }}
-            --torq-step-timings=${{ env.CMODEL_PROFILING_LOGS_PATH }}/step_timings.json
-            --torq-collection-timings=${{ env.CMODEL_PROFILING_LOGS_PATH }}/collection_timings.json
-            --test-cache-summary=$GITHUB_STEP_SUMMARY
-            ${{ env.GENERATE_STATUS_REPORT == 'true' && format('--try-xfails --save-test-status-report-to={0}', env.TEST_STATUS_REPORT_PATH) || '' }}
-            ${{ env.RUN_SLOW_MODEL_SIM == 'true' && '--run-slow-model-sim' || '' }}
-          torq_perf_server: ${{ env.DASHBOARD_SERVER }}
-          ignore_failures: ${{ env.GENERATE_STATUS_REPORT }}
-          batch_name: cmodel-${{ matrix.chip }}
-          s3_hf_cache_bucket: ${{ fromJSON(vars.FORGE_CONFIG_PROTECTED).sccache.SCCACHE_BUCKET }}
-          s3_hf_cache_dir: hf_cache
-
-      - name: Show the resources used
-        if: always()
-        run: |
-          echo "CPUs: $(nproc), boards: $QEMU_COUNT"
-          echo "time, 1-min load, used memory (GB):"
-          cat "$RUNNER_TEMP/resources.txt" || true
-          awk '{n++; l+=$2; if ($2>ml) ml=$2; if ($3>mm) mm=$3}
-               END {if (n) printf "peaks: load %s (mean %.1f), memory %s GB\n", ml, l/n, mm}' \
-              "$RUNNER_TEMP/resources.txt" || true
-
-      - name: Stop emulated boards
-        if: always()
-        run: |
-          PYTHONPATH="$GITHUB_WORKSPACE/python" python3 -m torq.lab emulator stop
-
-      - name: Upload qemu logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: cmodel_qemu_log_${{ matrix.chip }}
-          path: ${{ env.QEMU_LOG_DIR }}/*.log
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Upload host test status report
-        if: env.GENERATE_STATUS_REPORT == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: cmodel_test_status_${{ matrix.chip }}
-          path: ${{ env.TEST_STATUS_REPORT_PATH }}
-          retention-days: 60
-
-      - name: Upload compile time profiling logs
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: cmodel_compile_profiling_logs_${{ matrix.chip }}
-          path: ${{ env.CMODEL_PROFILING_LOGS_PATH }}
-          retention-days: 60
+  test_cmodel:
+    name: Test on C model for ${{ matrix.chip }} (${{ matrix.group }})
+    needs: [compile, reference]
+    # also when the compile and reference jobs are skipped (no store), but not when they fail
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: ${{ vars.TEST_CHIPS && fromJSON(vars.TEST_CHIPS) || fromJSON('["sl2610-v1"]') }}
+        group: [fast, slow]
+        include:
+          # the pytest workers share the emulated boards: fewer boards make the tests wait. Memory
+          # limits both: a worker takes about 1 GiB, a board up to 2 GiB (its guest RAM)
+          - group: fast
+            workers: ${{ vars.CMODEL_SIMULATE_FAST_WORKERS || '16' }}
+            boards: ${{ vars.CMODEL_SIMULATE_FAST_BOARDS || '9' }}
+          - group: slow
+            workers: ${{ vars.CMODEL_SIMULATE_SLOW_WORKERS || '4' }}
+            boards: ${{ vars.CMODEL_SIMULATE_SLOW_BOARDS || '4' }}
+    uses: ./.github/workflows/test-cmodel-step.yml
+    with:
+      manifest: ${{ inputs.manifest }}
+      image_name: ${{ inputs.image_name }}
+      step: ${{ vars.TEST_CACHE == 'true' && 'simulate' || 'all' }}
+      chips: ${{ matrix.chip }}
+      group: ${{ matrix.group }}
+      workers: ${{ matrix.workers }}
+      boards: ${{ matrix.boards }}
+      # the image of each chip's emulated boards (a chip that isn't listed runs on Astra SL boards);
+      # SR200 runs on the Astra SL boards until it has boards of its own. Not a matrix include: an
+      # include for a chip missing from TEST_CHIPS would add a job of its own.
+      board_image: ${{ fromJSON('{"sl2610-v1":"/opt/emulator/tests/astra_sl_linux","sr200-v1":"/opt/emulator/tests/astra_sl_linux"}')[matrix.chip] || '/opt/emulator/tests/astra_sl_linux' }}
+      label: ${{ matrix.chip }}_${{ matrix.group }}
+      batch_name: cmodel-${{ matrix.chip }}-${{ matrix.group }}
+    secrets:
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   # The C model jobs above run on emulated boards (sim), so nothing else runs the C model in the
   # host runtime (host_sim), which developers use locally. This job keeps it working with the few

@@ -62,6 +62,31 @@ def test_entry_stored_first_is_used(tmp_path, is_dir, stored_since_check):
     assert other.write_store is not None
 
 
+@pytest.mark.parametrize("computed_in, fetched_in, elsewhere", [
+    ("1", "1", False),  # another job of the same CI run computed it: its times are reported
+    ("1", "2", True),
+    (None, "1", True),  # computed outside CI
+    ("1", None, True),  # fetched outside CI
+])
+def test_times_measured_elsewhere(tmp_path, monkeypatch, computed_in, fetched_in, elsewhere):
+    def run(run_id):
+        if run_id:
+            monkeypatch.setenv("GITHUB_RUN_ID", run_id)
+        else:
+            monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+
+    run(computed_in)
+    computed = _result(tmp_path / "a", "a", True)
+    RemoteCache([], str(tmp_path / "store")).store("f", "v", computed, True)
+    assert not remote_cache.measured_elsewhere(computed)
+
+    run(fetched_in)
+    fetched = tmp_path / "b"
+    fetched.mkdir()
+    assert RemoteCache([str(tmp_path / "store")], None).fetch("f", "v", fetched, True)
+    assert remote_cache.measured_elsewhere(fetched) == elsewhere
+
+
 def test_own_result_kept_without_use_stored(tmp_path):
     cache = RemoteCache([], str(tmp_path / "store"))
     cache.store("f", "v", _result(tmp_path / "a", "a", False), False)

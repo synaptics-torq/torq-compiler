@@ -18,10 +18,13 @@ fetching the stored MLIR never find.
 Entries are only written for results that were computed successfully. A directory with a
 .no_remote_cache file (e.g. the results of a run on a board) is not written. A directory fetched
 from a store gets a .from_remote_cache file, so that the times measured when it was computed, on
-another machine, are not reported again. Any error of a store disables it for the rest of the
-process, with a warning: the tests then compute what they need.
+another machine, are not reported again (see measured_elsewhere): unless another job of the same
+CI run computed it, e.g. the compile job of a test whose simulate job reports the compile time.
+Any error of a store disables it for the rest of the process, with a warning: the tests then
+compute what they need.
 """
 
+import io
 import logging
 import os
 import shutil
@@ -39,6 +42,20 @@ _EXCLUDED_DIR_ENTRIES = {"phases", "ir", "valid"}
 
 NO_REMOTE_CACHE_MARKER = ".no_remote_cache"
 FROM_REMOTE_CACHE_MARKER = ".from_remote_cache"
+
+# in the archive of a directory computed in a CI run: the id of the run (GITHUB_RUN_ID)
+COMPUTED_IN_RUN_FILE = ".computed_in_run"
+
+
+def measured_elsewhere(dir_path):
+    """True for a directory fetched from a store that was computed outside this CI run: the times
+    measured when it was computed are not this session's to report."""
+    dir_path = Path(dir_path)
+    if not (dir_path / FROM_REMOTE_CACHE_MARKER).exists():
+        return False
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    stamp = dir_path / COMPUTED_IN_RUN_FILE
+    return not (run_id and stamp.exists() and stamp.read_text() == run_id)
 
 
 class EntryExists(Exception):
@@ -134,8 +151,13 @@ def _write_archive(archive, src, is_dir):
     with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
         if is_dir:
             for item in sorted(src.iterdir()):
-                if item.name not in _EXCLUDED_DIR_ENTRIES and not item.name.endswith(".lock"):
+                if (item.name not in _EXCLUDED_DIR_ENTRIES and item.name != COMPUTED_IN_RUN_FILE
+                        and not item.name.endswith(".lock")):
                     tar.add(item, arcname=item.name)
+            if run_id := os.environ.get("GITHUB_RUN_ID"):
+                info = tarfile.TarInfo(COMPUTED_IN_RUN_FILE)
+                info.size = len(run_id.encode())
+                tar.addfile(info, io.BytesIO(run_id.encode()))
         else:
             tar.add(src, arcname="file")
 

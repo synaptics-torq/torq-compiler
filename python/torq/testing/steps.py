@@ -12,7 +12,8 @@ own, with the number of workers and the machine it needs:
   test is skipped.
 - ``simulate``: the whole test, with its compile and its references from the test cache, where
   the compile and reference steps stored them: one that isn't there fails the test instead of
-  being computed (see ``versioned_fixtures.cached_only``).
+  being computed, unless a fixture falls back to another result, as in the reference step (see
+  ``versioned_fixtures.cached_only``).
 - ``all`` (the default): the whole test, computing what isn't in the cache.
 
 A test takes part in the compile and reference steps through the fixtures it takes as parameters,

@@ -4,6 +4,7 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+import hashlib
 import os
 import re
 import shlex
@@ -444,18 +445,36 @@ CSS_LIBRARY_INPUTS = [np.array([1, 3, 5, 7], dtype=np.int8), np.array([2, 4, 6, 
 LINALG_INPUTS = [np.array([-7, -1, 0, 5], dtype=np.int16)]
 
 
+def _stable_path(request, path):
+    """
+    A copy of path whose path is the same in every session and changes with its content. The
+    compiler options name the file, and the test cache versions a compile by its options: with a
+    path in tmp_path, which differs between sessions and workers, the C model job would never find
+    the compile that the compile job stored (--torq-step).
+    """
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    stable = Path(request.config.cache.mkdir("torq_wrapper_files")) / digest / path.name
+    if not stable.exists():
+        stable.parent.mkdir(exist_ok=True)
+        # written under another name first: another session may read it meanwhile
+        partial = stable.with_name(f"{stable.name}.{os.getpid()}")
+        shutil.copyfile(path, partial)
+        partial.replace(stable)
+    return stable
+
+
 # The run tests compile the model with its wrapper and run the wrapped function on the selected
 # runtime through the shared fixtures: case_config gives the files and options of each case.
 @pytest.fixture
 def case_config(request, tmp_path, chip_config, compiler_path):
     model_path = tmp_path / "model.mlir"
     wrapper_path = tmp_path / "wrapper.mlir"
-    options = ["--iree-input-type=linalg-torq", f"--torq-wrapper={wrapper_path}"]
+    options = ["--iree-input-type=linalg-torq"]
     if request.param == "css_library":
         model_path.write_text(CSS_LIBRARY_MODEL)
         wrapper_path.write_text(WRAPPER.replace("bf16", "i16"))
         archive = build_css_library(compiler_path, tmp_path, chip_config.data["target"])
-        options.append(f"--torq-css-library={archive}")
+        options.append(f"--torq-css-library={_stable_path(request, archive)}")
         inputs, outputs = [[4], "i8"], [[8], "i32"]
         io = ([inputs, inputs], [outputs])
     else:
@@ -463,6 +482,7 @@ def case_config(request, tmp_path, chip_config, compiler_path):
         wrapper_path.write_text(LINALG_WRAPPER)
         options += ["--torq-disable-css", "--torq-disable-host"]
         io = ([[[4], "i16"]], [[[4], "i16"]])
+    options.append(f"--torq-wrapper={_stable_path(request, wrapper_path)}")
     return {
         "mlir_model_file": "static_mlir_model_file",
         "static_mlir_model_file": model_path,

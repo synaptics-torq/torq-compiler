@@ -95,6 +95,56 @@ def test_steps_share_their_results(run):
     assert computed == ["run", "other"]
 
 
+# a reference that falls back to another when the first can't be computed, like the llvm-cpu
+# reference of test_torch_ops when llvm-cpu can't compile the model
+_FALLBACK_FILE = """
+import os
+import pytest
+from torq.testing.versioned_fixtures import versioned_cached_data_fixture
+
+def _log(what):
+    with open(os.environ["STEPS_LOG"], "a") as f:
+        f.write(what + "\\n")
+
+@versioned_cached_data_fixture
+def torq_compiled_model_dir(request):
+    _log("compile")
+    return "vmfb"
+
+@versioned_cached_data_fixture
+def first_reference(request):
+    _log("first")
+    raise RuntimeError("can't compute it")
+
+@versioned_cached_data_fixture
+def second_reference(request):
+    _log("second")
+    return [1]
+
+@pytest.fixture
+def fallback_reference_results(request):
+    try:
+        return request.getfixturevalue("first_reference").data
+    except Exception:
+        return request.getfixturevalue("second_reference").data
+
+def test_fallback(torq_compiled_model_dir, fallback_reference_results):
+    _log("run")
+    assert fallback_reference_results == [1]
+"""
+
+
+def test_simulate_falls_back_like_the_reference_step(run, pytester):
+    pytester.makepyfile(test_fallback=_FALLBACK_FILE)
+    run("--torq-step=compile", "--remote-cache-write=STORE", "test_fallback.py")
+    result, computed = run("--torq-step=reference", "--remote-cache-write=STORE", "test_fallback.py")
+    assert computed == ["first", "second"]
+    # the first reference, which wasn't stored, falls back to the stored second one
+    result, computed = run("--torq-step=simulate", "--remote-cache-read=STORE", "test_fallback.py")
+    result.assert_outcomes(passed=1)
+    assert computed == ["run"]
+
+
 @pytest.mark.parametrize("missing", ["compile", "reference"])
 def test_simulate_fails_without_the_earlier_steps(run, missing):
     done = "reference" if missing == "compile" else "compile"
