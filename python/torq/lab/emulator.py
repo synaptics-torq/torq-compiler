@@ -36,6 +36,11 @@ _ROOTFS = "astra_sl_image/eMMCimg/rootfs.subimg"
 _IMAGE_FILES = ("run.sh", "linux", "initramfs.cpio.gz", _ROOTFS)
 # the guest file that records what emulates the board (see _emulator_version)
 EMULATOR_VERSION_FILE = "/run/torq-emulator-version"
+# the SHA-256 of the archive that the QEMU files (next to their bin directory) or the image files
+# were extracted from, which stands for them in the emulator version: the CI test images write it
+# (the hash Forge records for the archive), so that start doesn't hash the 5 GB disk image. Delete
+# it when changing the files.
+ARCHIVE_HASH_FILE = "archive.sha256"
 # the settings of the image's run.sh that change what the board computes or measures
 _RUN_SETTINGS = ("TORQ_BACKEND", "TORQ_TIME_SCALE", "QEMU_ICOUNT", "QEMU_RAM_SIZE", "TORQ_CACHE_EMULATION")
 # systemd's last message when it gives up booting, e.g. when its generators take more than 90 s of
@@ -192,18 +197,9 @@ def _adb(*args, timeout, capture=False):
         return subprocess.CompletedProcess(args, 1, "timed out" if capture else None)
 
 
-def _emulator_version(qemu_bin, image, environ=os.environ):
-    """
-    A hash of what emulates the boards: the QEMU executables and the libraries next to them, the
-    image files and the run.sh settings. Test results computed on a board can be shared between
-    sessions whose boards have the same version (and the same runner and driver on them).
-    """
+def _files_hash(files):
+    """The SHA-256 of the names and contents of those of files that exist."""
     digest = hashlib.sha256()
-    files = [qemu_bin / _QEMU, qemu_bin / "torq-device-model-server"]
-    lib = qemu_bin.parent / "lib"
-    if lib.is_dir():
-        files += sorted(path for path in lib.rglob("*") if path.is_file())
-    files += [image / name for name in (*_IMAGE_FILES, "kernel_cmdline.txt")]
     for path in files:
         if not path.is_file():
             continue
@@ -211,9 +207,45 @@ def _emulator_version(qemu_bin, image, environ=os.environ):
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(block)
+    return digest.hexdigest()
+
+
+def _part_version(directory, files):
+    """
+    The version of the emulator files of directory: the hash of the archive they were extracted
+    from, when directory records it in ARCHIVE_HASH_FILE, else the hash of the files.
+    """
+    recorded = directory / ARCHIVE_HASH_FILE
+    if recorded.is_file():
+        return "archive " + recorded.read_text().strip()
+    return "files " + _files_hash(files)
+
+
+def _emulator_version(qemu_bin, image, environ=os.environ):
+    """
+    A hash of what emulates the boards: the QEMU executables and the libraries next to them, the
+    image files (or the hashes of their archives, see ARCHIVE_HASH_FILE) and the run.sh settings.
+    Test results computed on a board can be shared between sessions whose boards have the same
+    version (and the same runner and driver on them).
+    """
+    qemu_files =[qemu_bin / _QEMU, qemu_bin / "torq-device-model-server"]
+    lib = qemu_bin.parent / "lib"
+    if lib.is_dir():
+        qemu_files += sorted(path for path in lib.rglob("*") if path.is_file())
+    image_files = [image / name for name in (*_IMAGE_FILES, "kernel_cmdline.txt")]
+    digest = hashlib.sha256()
+    for part in (_part_version(qemu_bin.parent, qemu_files), _part_version(image, image_files)):
+        digest.update(part.encode() + b"\0")
     for name in _RUN_SETTINGS:
         digest.update(f"{name}={environ.get(name, '')}\0".encode())
     return digest.hexdigest()
+
+
+def _read_file(path):
+    """Reads a file, which puts it in the host page cache."""
+    with path.open("rb") as stream:
+        while stream.read(1 << 20):
+            pass
 
 
 class _FrozenBoot(RuntimeError):
@@ -359,7 +391,8 @@ def _start(args, log_dir):
     if args.image == _IMAGE and not image.exists():
         raise RuntimeError(f"No cached {_IMAGE} image at {image}; run `torq-lab emulator image pull {_IMAGE}` first")
     _check_image(image)
-    settings = {}
+    # the run.sh settings of every board, which the emulator version includes
+    settings = {"QEMU_ICOUNT": "shift=0,sleep=off" if args.fast_sleep else "shift=0,sleep=on"}
     if args.cache_emulation:
         # an older run.sh would silently ignore the setting
         if "TORQ_CACHE_EMULATION" not in (image / "run.sh").read_text(errors="replace"):
@@ -383,18 +416,18 @@ def _start(args, log_dir):
     stats = _boot_stats.Sampler(log_dir / "boot-stats.log", guests, image / _ROOTFS)
     stats.start()
     try:
-        # Hashing reads every image file, so it also puts the disk image in the host page cache
-        # before the boot. Disk reads during the boot make guest time race ahead with
-        # --fast-sleep, and systemd freezes the boot when its generators take over 90 s of it.
-        hash_start = time.monotonic()
-        version = _emulator_version(qemu_bin, image, {**os.environ, **settings})
-        stats.note(f"hashed the emulator files in {time.monotonic() - hash_start:.0f} s")
+        if args.fast_sleep:
+            # with --fast-sleep, disk reads during the boot make guest time race ahead, and systemd
+            # freezes the boot when its generators take over 90 s of it: the boot must find the
+            # disk image in the host page cache
+            read_start = time.monotonic()
+            _read_file(image / _ROOTFS)
+            stats.note(f"read the disk image in {time.monotonic() - read_start:.0f} s")
         for index, (adb_port, ssh_port) in enumerate(zip(adb_ports, ssh_ports)):
             env = {
                 **os.environ, "QEMU_BUILD_DIR": str(qemu_bin),
                 "ADB_PORT": str(adb_port), "SSH_PORT": str(ssh_port),
             }
-            env["QEMU_ICOUNT"] = "shift=0,sleep=off" if args.fast_sleep else "shift=0,sleep=on"
             env.update(settings)
             log = log_dir / f"{index}.log"
             address = _emulator_serial.socket_path(log_dir, index, create=True)
@@ -403,6 +436,10 @@ def _start(args, log_dir):
             guests.append(guest)
             guest.launch()
 
+        # while the boards boot
+        hash_start = time.monotonic()
+        version = _emulator_version(qemu_bin, image, {**os.environ, **settings})
+        stats.note(f"hashed the emulator files in {time.monotonic() - hash_start:.0f} s")
         deadline = time.monotonic() + args.timeout
         for guest in guests:
             _wait_for_boot(guest, deadline, stats)
@@ -562,7 +599,8 @@ def main(argv=None):
     )
     start.add_argument(
         "--fast-sleep", action="store_true", default=False,
-        help="Run QEMU with -icount shift=0,sleep=off so idle CPUs jump to timers (default: sleep=on)",
+        help="Run QEMU with -icount shift=0,sleep=off so idle CPUs jump to timers (default: sleep=on); "
+             "guest time then runs ahead of the host, and an idle board keeps a host CPU busy",
     )
     start.add_argument(
         "--cache-emulation", action="store_true", default=False,

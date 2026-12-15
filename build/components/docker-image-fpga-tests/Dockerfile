@@ -38,11 +38,16 @@ RUN /workspace/venv/bin/pip install -r /code/requirements.txt && \
     /workspace/venv/bin/python -c "import cv2" && \
     rm -rf /root/.cache
 
+# archive.sha256: the hash of the archive each directory was extracted from (the one Forge records),
+# which stands for its files in the emulator version (torq.lab.emulator.ARCHIVE_HASH_FILE), so that
+# emulator start doesn't hash the 5 GB disk image
 RUN --mount=type=bind,source=docker-artifacts,target=/tmp/emulator-artifacts \
     mkdir -p /opt/emulator/qemu /opt/emulator/tests/astra_sl_linux && \
     tar -xzf /tmp/emulator-artifacts/qemu.tar.gz --strip-components=1 -C /opt/emulator/qemu && \
     ln -s qemu/bin /opt/emulator/build && \
     tar -xzf /tmp/emulator-artifacts/astra-image.tar.gz -C /opt/emulator/tests/astra_sl_linux && \
+    sha256sum /tmp/emulator-artifacts/qemu.tar.gz | cut -d' ' -f1 > /opt/emulator/qemu/archive.sha256 && \
+    sha256sum /tmp/emulator-artifacts/astra-image.tar.gz | cut -d' ' -f1 > /opt/emulator/tests/astra_sl_linux/archive.sha256 && \
     /opt/emulator/qemu/bin/qemu-system-aarch64 --version && \
     test -x /opt/emulator/tests/astra_sl_linux/run.sh && \
     test -s /opt/emulator/tests/astra_sl_linux/linux && \

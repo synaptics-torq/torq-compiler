@@ -572,6 +572,65 @@ def test_emulator_version(tmp_path, monkeypatch):
     (image / "linux").write_text("other kernel")
     assert emulator._emulator_version(qemu_bin, image) != version
 
+    # a directory that records the hash of its archive counts by it, not by its files
+    versions = {emulator._emulator_version(qemu_bin, image)}
+    for directory, changed in ((image, image / "linux"),
+                               (qemu_bin.parent, qemu_bin / "qemu-system-aarch64")):
+        (directory / emulator.ARCHIVE_HASH_FILE).write_text("a" * 64 + "\n")
+        version = emulator._emulator_version(qemu_bin, image)
+        changed.write_text("changed")
+        assert emulator._emulator_version(qemu_bin, image) == version
+        (directory / emulator.ARCHIVE_HASH_FILE).write_text("b" * 64 + "\n")
+        versions |= {version, emulator._emulator_version(qemu_bin, image)}
+    assert len(versions) == 5
+
+
+@pytest.mark.parametrize("fast_sleep", [False, True])
+def test_start_reads_the_disk_image_only_with_fast_sleep(tmp_path, monkeypatch, fast_sleep):
+    """The disk image is read into the page cache before the boot only with --fast-sleep, and the
+    emulator files are hashed while the boards boot, with the icount setting of the boards."""
+    image = tmp_path / "image"
+    rootfs = image / "astra_sl_image/eMMCimg/rootfs.subimg"
+    rootfs.parent.mkdir(parents=True)
+    for path in (rootfs, image / "linux", image / "initramfs.cpio.gz", image / "run.sh"):
+        path.write_text("test")
+    (image / "run.sh").chmod(0o755)
+    qemu_bin = tmp_path / "qemu/bin"
+    qemu_bin.mkdir(parents=True)
+    (qemu_bin / "qemu-system-aarch64").write_text("qemu")
+    (qemu_bin / "qemu-system-aarch64").chmod(0o755)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    calls = []
+
+    class Guest:
+        def __init__(self, index, image, env, log, record, address):
+            self.env, self.record, self.address = env, record, address
+            self.device, self.process = f"127.0.0.1:{env['ADB_PORT']}", None
+
+        def launch(self):
+            calls.append(("launch", self.env["QEMU_ICOUNT"]))
+            self.record.write_text("[]")
+            self.process = types.SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(emulator, "_Guest", Guest)
+    monkeypatch.setattr(emulator._boot_stats, "Sampler", lambda *args: types.SimpleNamespace(
+        start=lambda: None, stop=lambda: None, note=lambda text: None))
+    monkeypatch.setattr(emulator, "_read_file", lambda path: calls.append(("read", path.name)))
+    monkeypatch.setattr(emulator, "_emulator_version",
+                        lambda qemu_bin, image, environ: calls.append(("hash", environ["QEMU_ICOUNT"])) or "0" * 64)
+    monkeypatch.setattr(emulator, "_wait_for_boot", lambda *args: None)
+    monkeypatch.setattr(emulator, "_adb", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, ""))
+    args = types.SimpleNamespace(image=str(image), qemu_bin_dir=qemu_bin, cache_emulation=False,
+                                 num_instances=2, adb_port_base=6000, ssh_port_base=3000,
+                                 fast_sleep=fast_sleep, timeout=5)
+    emulator._start(args, log_dir)
+
+    icount = "shift=0,sleep=off" if fast_sleep else "shift=0,sleep=on"
+    read = [("read", "rootfs.subimg")] if fast_sleep else []
+    assert calls == read + [("launch", icount), ("launch", icount), ("hash", icount)]
+
 
 def test_start_cache_emulation_needs_a_capable_image(tmp_path):
     image = tmp_path / "image"

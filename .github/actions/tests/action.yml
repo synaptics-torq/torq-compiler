@@ -139,9 +139,10 @@ runs:
         rm -f "$RUNNER_TEMP"/emulators.*
         (
           nohup bash -eo pipefail -c '
-            # its output (adb_devices=...) is the step output of "Wait for the emulated Astra SL boards"
+            # its output (adb_devices=...) is the step output of "Wait for the emulated Astra SL boards";
+            # without --fast-sleep, which keeps a CPU busy for each idle board and gains no time
             timeout 15m python3 -m torq.lab emulator start \
-                --num-instances "$EMULATOR_COUNT" --fast-sleep \
+                --num-instances "$EMULATOR_COUNT" \
                 --image /opt/emulator/tests/astra_sl_linux --qemu-bin-dir /opt/emulator/build
           ' > "$RUNNER_TEMP/emulators.out" 2> "$RUNNER_TEMP/emulators.err" < /dev/null
           echo $? > "$RUNNER_TEMP/emulators.rc"

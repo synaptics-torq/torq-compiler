@@ -21,8 +21,8 @@ line per board every second:
   was throttled by its CPU quota (Linux only).
 
 Comment lines give how much of the guest disk image was in the page cache at the start (before
-`start` hashes the image, which reads all of it) and at the end, how long the hash took, and the
-guest uptime of each board when it was ready.
+`start` reads it, with --fast-sleep) and at the end, how long that read and the hash of the
+emulator files took, and the guest uptime of each board when it was ready.
 """
 
 import ctypes

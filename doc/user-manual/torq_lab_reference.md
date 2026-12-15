@@ -292,23 +292,28 @@ Source: `torq-lab emulator <command> --help`.
 | `--image DIR` | `start` | Image directory (default: the installed `astra-sl`) |
 | `--qemu-bin-dir DIR` | `start` | Directory of `qemu-system-aarch64` (default: the installed one) |
 | `--cache-emulation` | `start` | Emulate a CPU data cache that keeps what the NPU writes stale until the guest invalidates it, to find missing cache maintenance (see [Testing How-to Guides](../dev-manual/testing_howto.md#find-missing-cache-maintenance)) |
+| `--fast-sleep` | `start` | Run QEMU with `-icount shift=0,sleep=off`: idle guests jump to their next timer instead of waiting. Guest time then runs ahead of the host (the guest's daily cleanup can delete `/tmp` files after a few hours), and each idle board keeps a host CPU busy. Default: `sleep=on`. |
 | `--timeout SECONDS` | `start` | How long to wait for ADB (default 600) |
 | `--log-dir DIR` | all but `install`, `image` | Logs and process state (default `~/.cache/qemu_logs`); give the same to every command |
 
 Environment variables `QEMU_COUNT`, `ADB_PORT_BASE`, `SSH_PORT_BASE`, `QEMU_BUILD_DIR` and
 `QEMU_LOG_DIR` set the same defaults; options override them.
 
-Before it starts the boards, `start` hashes the emulator files (the version it writes to each
-board), which also puts the disk image in the host's page cache: with `--fast-sleep`, disk reads
-during the boot make guest time race ahead, and the boot can freeze.
+While the boards boot, `start` hashes the emulator files: the version it writes to each board, so
+that test results are shared only between boards with the same emulator. A QEMU or image directory
+with an `archive.sha256` file counts by that hash of the archive it was extracted from instead (the
+CI test images write it); delete the file after changing the files.
+
+With `--fast-sleep`, `start` first reads the disk image into the host's page cache: disk reads
+during the boot would make guest time race ahead, and the boot could freeze.
 
 `start` boots a board again when its boot froze (systemd's `Freezing execution`), at most twice,
 within the `--timeout` limit; the log of each frozen boot is kept as `<ID>.frozen-<N>.log` in the
 log directory. While the boards boot, `start` also writes `boot-stats.log` there: each second,
 the host and guest time of each board, its QEMU's CPU time and disk reads, and the host's I/O and
-CPU pressure and memory (Linux only); then how long the hash took, each board's boot time and
-guest uptime, and how much of the disk image was in the page cache. It helps find out why a boot
-is slow.
+CPU pressure and memory (Linux only); then how long the read and the hash took, each board's boot
+time and guest uptime, and how much of the disk image was in the page cache. It helps find out why
+a boot is slow.
 
 ## boards
 
