@@ -1003,10 +1003,24 @@ static Value applyBlockQuantizedMatmulInput(
     return expandedResult.getResult();
 }
 
+/// Whether `op`, a one-input [K,N] -> [1,K,N] generic, is a copy: its input map is
+/// (d0,d1,..,dn)->(d1,..,dn) and its body only yields its input.
+static bool isUnitBatchCopy(linalg::GenericOp op) {
+    int64_t rank = cast<RankedTensorType>(op.getResultTypes().front()).getRank();
+    return isYieldedBlockArgument(op, 0) &&
+           op.getIndexingMapsArray()[0] ==
+               AffineMap::getMinorIdentityMap(rank, rank - 1, op.getContext());
+}
+
 /// Finds a generic at `input` that lifts its input of rank R to rank R+1 with a new
-/// leading dim of size 1. applyExpandConstantInput replaces it with a tensor.expand_shape.
+/// leading dim of size 1 ([K,N] -> [1,K,N]) and whose input map does not read that dim.
+/// applyDropUnitBatchOfInputGeneric rebuilds it over the trailing dims and expands the
+/// result. A copy (input map (d0,d1,..,dn)->(d1,..,dn), body that only yields its input)
+/// becomes an expand_shape of its source; any other input map (e.g. a transpose) or body
+/// (negf, sitofp, ...) is kept in the rank-reduced generic (#2902), which replaces the
+/// original for all its users: a rank-3 one left in front of any matmul would fail tiling.
 /// Returns null if there is no such generic. Does not change the IR.
-static linalg::GenericOp analyzeExpandConstantInput(Value input) {
+static linalg::GenericOp analyzeDropUnitBatchOfInputGeneric(Value input) {
     auto definingOp = dyn_cast_or_null<linalg::GenericOp>(input.getDefiningOp());
     if (!definingOp) {
         return {};
@@ -1023,71 +1037,86 @@ static linalg::GenericOp analyzeExpandConstantInput(Value input) {
     if (!resultType || !inputType)
         return {};
 
-    if (resultType == inputType)
-        return {};
-
-    // to check if output rank = input rank + 1
-    // output has more dim than input shape
-    auto outputShape = resultType.getShape();
-    auto inputShape = inputType.getShape();
-    if (outputShape.size() != inputShape.size() + 1) {
-        return {};
-    }
-    for (auto it : llvm::zip(inputShape, outputShape.drop_front())) {
-        if (std::get<0>(it) != std::get<1>(it)) {
-            return {};
-        }
-    }
-
     // A tensor.expand_shape can only introduce size-1 dimensions; it preserves
-    // element count and cannot express a broadcast. The reassociation built
-    // below ([[0,1],[2],...]) folds the new leading dimension into the source's
-    // first dimension, so it is only valid when that leading dimension is 1
-    // (a zero-copy reshape, e.g. [K,N] -> [1,K,N]).
+    // element count and cannot express a broadcast. So the new leading dimension
+    // must be 1 (e.g. [K,N] -> [1,K,N]).
     //
-    // When outputShape[0] != 1 the generic is a genuine batch broadcast
-    // ([K,N] -> [B,K,N]). Rewriting it as an expand_shape produces a result
-    // whose element count differs from its source; the greedy rewriter then
-    // constant-folds it (tensor::ExpandShapeOp::fold -> DenseElementsAttr::reshape)
-    // and asserts on the element-count mismatch (see issue #1767). This is true
-    // even when the source is a constant, so leave such broadcasts in place and
-    // let normal lowering materialize them -- mirroring the (already working)
-    // non-constant broadcast-weight path.
-    if (outputShape[0] != 1) {
+    // When it is not, the generic is a genuine batch broadcast ([K,N] -> [B,K,N]).
+    // Rewriting it as an expand_shape produces a result whose element count differs
+    // from its source; the greedy rewriter then constant-folds it
+    // (tensor::ExpandShapeOp::fold -> DenseElementsAttr::reshape) and asserts on the
+    // element-count mismatch (see issue #1767). This is true even when the source is
+    // a constant, so leave such broadcasts in place and let normal lowering
+    // materialize them -- mirroring the (already working) non-constant
+    // broadcast-weight path.
+    int64_t rank = resultType.getRank();
+    if (rank < 2 || rank != inputType.getRank() + 1 || resultType.getDimSize(0) != 1)
         return {};
-    }
+
+    // The result must be a function of the trailing dims only: identity output map,
+    // all-parallel loops, an input map that does not read d0, and a body that reads
+    // neither the init nor the loop indices.
+    AffineMap inputMap = definingOp.getIndexingMapsArray()[0];
+    if (!definingOp.getIndexingMapsArray()[1].isIdentity() || !definingOp.isAllParallelLoops() ||
+        inputMap.isFunctionOfDim(0) || definingOp.hasIndexSemantics() ||
+        definingOp.payloadUsesValueFromOperand(definingOp.getDpsInitOperand(0)))
+        return {};
+
+    // A copy becomes an expand_shape of its source, whatever its shape. The rebuild of
+    // any other generic creates its init from the static result shape.
+    if (!isUnitBatchCopy(definingOp) && !resultType.hasStaticShape())
+        return {};
     return definingOp;
 }
 
-/// Applies a result of analyzeExpandConstantInput and returns the new matmul input.
-static Value applyExpandConstantInput(linalg::GenericOp definingOp, PatternRewriter &rewriter) {
+/// Applies a result of analyzeDropUnitBatchOfInputGeneric and returns the new matmul input.
+static Value
+applyDropUnitBatchOfInputGeneric(linalg::GenericOp definingOp, PatternRewriter &rewriter) {
     auto resultType = cast<RankedTensorType>(definingOp.getResultTypes().front());
-    auto inputType = cast<RankedTensorType>(definingOp.getInputs()[0].getType());
-    auto outputShape = resultType.getShape();
+    int64_t rank = resultType.getRank();
+    MLIRContext *ctx = rewriter.getContext();
+    Location loc = definingOp.getLoc();
 
-    // create a new expandshapeOp to replace the genericOp
-    SmallVector<int64_t> newShape(outputShape.begin(), outputShape.end());
-    auto elementType = inputType.getElementType();
-    auto outType = RankedTensorType::get(newShape, elementType);
+    SmallVector<ReassociationIndices> reassoc = {{0, 1}};
+    for (int64_t i = 2; i < rank; ++i)
+        reassoc.push_back({i});
 
-    SmallVector<ReassociationIndices> reassoc;
-    int rank = outputShape.size();
-    if (rank <= 1) {
-        for (int i = 0; i < rank; ++i)
-            reassoc.push_back({i});
-    }
-    else {
-        reassoc.push_back({0, 1});
-        for (int i = 2; i < rank; ++i) {
-            reassoc.push_back({i});
-        }
+    // A copy: the matmul can read the source directly.
+    if (isUnitBatchCopy(definingOp)) {
+        return tensor::ExpandShapeOp::create(
+                   rewriter, loc, resultType, definingOp.getInputs()[0], reassoc
+        )
+            .getResult();
     }
 
-    auto expandOp = tensor::ExpandShapeOp::create(
-        rewriter, definingOp.getLoc(), outType, definingOp.getInputs()[0], reassoc
+    // Otherwise rebuild once, right after the original so every user is dominated,
+    // and replace the original for all users.
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfter(definingOp);
+    // d0 is unused: renumber d1..dn to d0..dn-1 over rank - 1 dims.
+    SmallVector<AffineExpr> dims = {getAffineConstantExpr(0, ctx)};
+    for (int64_t i = 0; i < rank - 1; ++i)
+        dims.push_back(getAffineDimExpr(i, ctx));
+    AffineMap reducedInputMap =
+        definingOp.getIndexingMapsArray()[0].replaceDimsAndSymbols(dims, {}, rank - 1, 0);
+    auto reducedType =
+        RankedTensorType::get(resultType.getShape().drop_front(), resultType.getElementType());
+    Value init = tensor::EmptyOp::create(
+        rewriter, loc, reducedType.getShape(), reducedType.getElementType()
     );
-
-    return expandOp.getResult();
+    auto reducedOp = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{reducedType}, definingOp.getInputs(), ValueRange{init},
+        SmallVector<AffineMap>{reducedInputMap, AffineMap::getMultiDimIdentityMap(rank - 1, ctx)},
+        SmallVector<utils::IteratorType>(rank - 1, utils::IteratorType::parallel)
+    );
+    rewriter.cloneRegionBefore(
+        definingOp.getRegion(), reducedOp.getRegion(), reducedOp.getRegion().end()
+    );
+    Value reduced = reducedOp.getResult(0);
+    Value expanded =
+        tensor::ExpandShapeOp::create(rewriter, loc, resultType, reduced, reassoc).getResult();
+    rewriter.replaceOp(definingOp, expanded);
+    return expanded;
 }
 
 /// The data input of a link that commutes with a head broadcast
@@ -1367,7 +1396,7 @@ bool detectHeadBroadcastChain(linalg::BatchMatmulOp matmul, HeadBroadcastChain &
 /// dim to [B,K,N] with B >= 2:
 ///   linalg.generic { maps = [(d0,d1,d2)->(d1,d2), (d0,d1,d2)->(d0,d1,d2)] }
 ///                  ins([K,N]) outs([B,K,N]) { yield %in }
-/// This is the form analyzeExpandConstantInput leaves behind for a constant weight once the
+/// This is the form analyzeDropUnitBatchOfInputGeneric leaves behind once the
 /// #1767 fix declines to rewrite the broadcast as an (invalid) expand_shape. Returns
 /// the broadcast input index (0 or 1), or -1; the un-broadcast 2-D source is returned
 /// via `broadcastSource`.
@@ -1402,6 +1431,17 @@ static int detectDirectBatchBroadcastInput(linalg::BatchMatmulOp srcOp, Value &b
     return -1;
 }
 
+/// Whether replaceBatchMatmulWithBroadcastGeneric can express `srcOp`: its body is a
+/// plain mulf + addf, so both inputs and the result must share one float element type.
+/// Integer (e.g. i8 x i8 -> i16) or widening (bf16 x bf16 -> f32) matmuls keep the
+/// batch_matmul and its materialized broadcast (#2902).
+static bool hasBroadcastGenericElementTypes(linalg::BatchMatmulOp srcOp) {
+    Type outType = getElementTypeOrSelf(srcOp.getResult(0).getType());
+    return isa<FloatType>(outType) && llvm::all_of(srcOp.getInputs(), [&](Value input) {
+               return getElementTypeOrSelf(input.getType()) == outType;
+           });
+}
+
 /// Replace a batch_matmul with a broadcast-batch input by a linalg.generic that
 /// performs the matmul with broadcast expressed via indexing maps. This avoids
 /// materializing the broadcast buffer entirely.
@@ -1416,6 +1456,7 @@ static int detectDirectBatchBroadcastInput(linalg::BatchMatmulOp srcOp, Value &b
 static LogicalResult replaceBatchMatmulWithBroadcastGeneric(
     linalg::BatchMatmulOp srcOp, Value broadcastSource, int broadcastIdx, PatternRewriter &rewriter
 ) {
+    assert(hasBroadcastGenericElementTypes(srcOp) && "body is a float multiply-add");
     Location loc = srcOp.getLoc();
 
     // Determine which input is broadcast and which is the "real" batched input
@@ -1596,7 +1637,7 @@ class RaiseUnitBatchMatmulPattern : public OpRewritePattern<linalg::MatmulOp> {
 /// broadcast operations.
 ///
 /// The pattern applies the following optimizations in sequence:
-/// 1. Expands constant inputs that were wrapped in generic operations
+/// 1. Drops the leading unit dim of a [K,N] -> [1,K,N] input generic
 /// 2. Detects broadcast-batch inputs and replaces the batch_matmul with a
 ///    linalg.generic that expresses the broadcast via indexing maps, avoiding
 ///    materialization of the broadcast buffer
@@ -1624,7 +1665,7 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             plan.dequant = *dequant;
             return plan;
         }
-        plan.expand = analyzeExpandConstantInput(input);
+        plan.expand = analyzeDropUnitBatchOfInputGeneric(input);
         return plan;
     }
 
@@ -1633,7 +1674,7 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
         if (plan.dequant)
             return applyBlockQuantizedMatmulInput(*plan.dequant, rewriter, loc);
         if (plan.expand)
-            return applyExpandConstantInput(plan.expand, rewriter);
+            return applyDropUnitBatchOfInputGeneric(plan.expand, rewriter);
         return input;
     }
 
@@ -1650,8 +1691,9 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
         // the broadcast buffer and lets tile-and-fuse handle it naturally.
         Value broadcastSource;
         SmallVector<Operation *> links;
+        bool canBroadcastGeneric = hasDefaultMaps && hasBroadcastGenericElementTypes(srcOp);
         int broadcastIdx =
-            hasDefaultMaps ? detectBroadcastBatchInput(srcOp, broadcastSource, links) : -1;
+            canBroadcastGeneric ? detectBroadcastBatchInput(srcOp, broadcastSource, links) : -1;
         if (broadcastIdx >= 0) {
             // The source map gate only admits a rank-3 [1,K,N] source.
             rewriter.setInsertionPoint(srcOp);
@@ -1712,14 +1754,15 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             }
         }
 
-        // Constant-weight batch broadcast left in place by analyzeExpandConstantInput (the
+        // Constant-weight batch broadcast left in place by analyzeDropUnitBatchOfInputGeneric (the
         // #1767 fix): the matmul input is directly a [K,N] -> [B,K,N] broadcast generic.
         // Absorb it into the matmul via indexing maps instead of materializing the
         // [B,K,N] buffer, by first expanding the source [K,N] -> [1,K,N] (a zero-copy
         // reshape) and reusing the rank-3 broadcast path -- which emits a 3-result
         // (0,k,n) map the TORQ backend (findBatchMatmulBcastIdx) already lowers.
         Value directSource;
-        int directIdx = hasDefaultMaps ? detectDirectBatchBroadcastInput(srcOp, directSource) : -1;
+        int directIdx =
+            canBroadcastGeneric ? detectDirectBatchBroadcastInput(srcOp, directSource) : -1;
         if (directIdx >= 0) {
             auto srcType = cast<RankedTensorType>(directSource.getType());
             SmallVector<int64_t> expShape = {1, srcType.getShape()[0], srcType.getShape()[1]};
@@ -1735,7 +1778,10 @@ class BatchMatmulOpPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
             return failure();
 
         Value input0 = applyInputPlan(plan0, srcOp.getInputs()[0], rewriter, srcOp.getLoc());
-        Value input1 = applyInputPlan(plan1, srcOp.getInputs()[1], rewriter, srcOp.getLoc());
+        // ins(%g, %g): the first apply may already have replaced %g.
+        Value input1 = plan1.expand && plan1.expand == plan0.expand
+                           ? input0
+                           : applyInputPlan(plan1, srcOp.getInputs()[1], rewriter, srcOp.getLoc());
         rewriter.modifyOpInPlace(srcOp, [&]() {
             srcOp->setOperand(0, input0);
             srcOp->setOperand(1, input1);

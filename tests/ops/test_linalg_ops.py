@@ -118,9 +118,20 @@ def case_config(request, runtime_hw_type, chip_config):
         **extra_args
     }
 
+# bf16 matmuls with an op in front of the matmul: np.matmul of the raw inputs would skip it.
+# They accumulate in f32, like the NPU, so the llvm-cpu reference fits.
+_LLVMCPU_REFERENCE_MATMUL_FILES = {
+    "batch-matmul-broadcast-weight-in-bf16-out-f32.mlir",
+    "batch-matmul-unit-batch-negated-rhs-bf16.mlir",
+    "batch-matmul-unit-batch-negated-shared-rhs-bf16.mlir",
+}
+
+
 def _is_bf16_matmul_case(case_config):
     mlir_file = case_config.get("static_mlir_model_file")
-    return mlir_file is not None and "matmul" in mlir_file.name.lower() and "bf16" in mlir_file.name.lower()
+    if mlir_file is None or mlir_file.name in _LLVMCPU_REFERENCE_MATMUL_FILES:
+        return False
+    return "matmul" in mlir_file.name.lower() and "bf16" in mlir_file.name.lower()
 
 
 def _is_sweepconv_bf16_case(case_config):
