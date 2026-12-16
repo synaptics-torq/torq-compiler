@@ -15,6 +15,8 @@ test_keras_app.py::test_keras_app_tflite_torq[full_model_densenet121-*-sr200-v1]
 test_keras_app.py::test_keras_app_tflite_torq[full_model_inceptionv3-*-sl2610-v1]  # simulate 111 s, 2181 MB
 test_keras_app.py::test_keras_app_tflite_torq[full_model_resnet50-*-sl2610-v1]  # simulate 96 s, 1921 MB
 test_keras_app.py::test_keras_app_tflite_torq[full_model_resnet50-*-sr200-v1]  # simulate 110 s, 1957 MB
+test_moonshine_models.py::test_onnx_model_torq[encoder_float_full_model-*-sl2610-v1]  # simulate 43 to 88 s on local emulators, 2238 MB
+test_moonshine_models.py::test_onnx_model_torq[encoder_float_full_model-*-sr200-v1]  # simulate 41 to 95 s on local emulators, 2332 MB
 test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sl2610-v1]  # simulate 120 s
 test_onnx_gemma3.py::test_onnx_model_torq[hybrid_int4_int8_full_model-*-sr200-v1]  # simulate 133 s
 test_onnx_rtdetr.py::test_onnx_rtdetr_model_torq[rtdetr-l_int8_layer_Conv_511-*-sr200-v1]  # simulate 78 s, 1831 MB
