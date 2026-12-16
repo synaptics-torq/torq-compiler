@@ -277,11 +277,15 @@ _code_salts = {}
 
 # torq modules that compute no fixture result: the test cache itself, the timings, the reporting,
 # the bit-exact comparison with the C model, the list of pytest plugins, and the start, stop and
-# control of the boards (what runs the tests on the boards is in the board software key instead,
-# see BoardsControl._read_board_software). The code salt leaves them out (it still follows their
-# imports), so a change to them doesn't compute every result again. Change _CACHE_FORMAT instead
-# when a change makes the results cached before unusable, e.g. how they are stored.
+# control of the boards, with the helpers that only they import (what runs the tests on the boards
+# is in the board software key instead, see BoardsControl._read_board_software). The code salt
+# leaves them out (it still follows their imports, so a helper imported only by them is listed
+# too), so a change to them doesn't compute every result again. Change _CACHE_FORMAT instead when a
+# change makes the results cached before unusable, e.g. how they are stored.
 _NOT_IN_CODE_SALT = {
+    "torq/lab/_boot_stats.py",
+    "torq/lab/_download_artifact.py",
+    "torq/lab/_emulator_serial.py",
     "torq/lab/boards.py",
     "torq/lab/emulator.py",
     "torq/testing/__init__.py",
