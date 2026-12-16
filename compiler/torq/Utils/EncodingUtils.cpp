@@ -541,7 +541,7 @@ RankedTensorType createRankedTensorTypeWithEncoding(
 /// Route XRAM transfers to or from CSS memory through LRAM.
 static Value routeThroughLramIfNeeded(
     OpBuilder &builder, TypedValue<RankedTensorType> value, torq_hl::MemorySpace source,
-    torq_hl::MemorySpace target, Value initValue
+    torq_hl::MemorySpace target
 ) {
     using torq_hl::MemorySpace;
     auto isCssMemory = [](MemorySpace space) {
@@ -550,17 +550,14 @@ static Value routeThroughLramIfNeeded(
     if ((source == MemorySpace::Xram && isCssMemory(target)) ||
         (isCssMemory(source) && target == MemorySpace::Xram)) {
         auto intermediateEncoding = createDenseEncoding(value.getType(), MemorySpace::Lram);
-        return convertTensorToEncoding(
-            builder, value, intermediateEncoding, std::nullopt, initValue
-        );
+        return convertTensorToEncoding(builder, value, intermediateEncoding);
     }
     return value;
 }
 
 Value convertTensorToEncoding(
     OpBuilder &builder, TypedValue<RankedTensorType> value,
-    torq_hl::TensorEncodingAttr encodingAttr,
-    const std::optional<EncodingRequirements> requirements, Value initValue
+    torq_hl::TensorEncodingAttr encodingAttr, const std::optional<EncodingRequirements> requirements
 ) {
 
     assert((encodingAttr || requirements) && "either encoding or requirements must be set");
@@ -576,12 +573,11 @@ Value convertTensorToEncoding(
     }
 
     Value intermediateValue = routeThroughLramIfNeeded(
-        builder, value, origEncoding.getMemSpace(), encodingAttr.getMemSpace(), initValue
+        builder, value, origEncoding.getMemSpace(), encodingAttr.getMemSpace()
     );
 
     auto dstType = createRankedTensorTypeWithEncoding(value.getType(), encodingAttr);
-    Value emptyValue =
-        initValue ? initValue : torq::createInitTensor(builder, value.getLoc(), dstType, value);
+    Value emptyValue = torq::createInitTensor(builder, value.getLoc(), dstType, value);
 
     if (requirements) {
 
@@ -602,8 +598,7 @@ Value convertTensorToEncoding(
 }
 
 Value convertTensorToType(
-    OpBuilder &builder, TypedValue<RankedTensorType> value, RankedTensorType targetType,
-    Value initValue
+    OpBuilder &builder, TypedValue<RankedTensorType> value, RankedTensorType targetType
 ) {
 
     assert(value.getType().getElementType() == targetType.getElementType());
@@ -618,7 +613,7 @@ Value convertTensorToType(
     auto targetEncoding = getEncoding(targetType);
 
     Value intermediateValue = routeThroughLramIfNeeded(
-        builder, value, origEncoding.getMemSpace(), targetEncoding.getMemSpace(), initValue
+        builder, value, origEncoding.getMemSpace(), targetEncoding.getMemSpace()
     );
 
     Value emptyValue = torq::createInitTensor(builder, value.getLoc(), targetType, value);

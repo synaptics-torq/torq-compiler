@@ -60,58 +60,19 @@ namespace mlir::syna::torq {
 
 namespace {
 
-FailureOr<Value>
-findEarliestCompatibleAncestor(TypedValue<ShapedType> val, EncodingRequirements reqs) {
-
-    // check if the parent of this value is a convert op
-    auto parentConvertOp = val.getDefiningOp<torq_hl::ConvertOp>();
-
-    // if it is not a convert op, we try to use it's input as candidate
-    if (!parentConvertOp) {
-        return failure();
-    }
-
-    // check if the input of the parent op was converted from a compatible type
-    auto parentValue = findEarliestCompatibleAncestor(parentConvertOp.getInput(), reqs);
-
-    // if it's the case we return that value
-    if (succeeded(parentValue)) {
-        return parentValue;
-    }
-
-    // otherwise check if the input of the parent op is itself compatible and return that
-    if (checkValueMatchesEncodingRequirements(parentConvertOp.getInput(), reqs)) {
-        return parentConvertOp.getInput();
-    }
-
-    // otherwise we were not able to find any compatible ancestor, we abort
-    return failure();
-}
-
-// Returns all the SSA values that contain the same value as `value` and that match the encoding
-// requirements `req`
-static void findCandidatesForValue(
-    TypedValue<ShapedType> value, torq_hl::TensorEncodingRequirementsAttr req,
-    SmallVectorImpl<Value> &candidates
-) {
-
-    LLVM_DEBUG({
-        llvm::dbgs() << "    Considering value:\n      ";
-        value.dump();
-        llvm::dbgs() << "    with type:\n      ";
-        value.getType().dump();
-        llvm::dbgs() << "    and requirements:\n      ";
-        req.dump();
-        llvm::dbgs() << "\n";
-    });
-
-    if (checkValueMatchesEncodingRequirements(value, req)) {
-        LLVM_DEBUG({ llvm::dbgs() << "    Value matches requirements\n"; });
-        candidates.push_back(value);
-    }
-
-    if (auto convertOp = value.getDefiningOp<torq_hl::ConvertOp>()) {
-        findCandidatesForValue(convertOp.getInput(), req, candidates);
+// The values that hold the same data as `value` and that `accept` takes: `value`, then the
+// input of the convert that defines it, and so on. The earliest one is last.
+static SmallVector<Value> convertChain(Value value, function_ref<bool(Value)> accept) {
+    SmallVector<Value> chain;
+    while (true) {
+        if (accept(value)) {
+            chain.push_back(value);
+        }
+        auto convertOp = value.getDefiningOp<torq_hl::ConvertOp>();
+        if (!convertOp) {
+            return chain;
+        }
+        value = convertOp.getInput();
     }
 }
 
@@ -136,11 +97,6 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             return failure();
         }
 
-        LLVM_DEBUG({
-            llvm::dbgs() << "Considering kernel op:\n";
-            op.dump();
-        });
-
         // get the requirements for this kernel
         auto kr = op.getKernelEncoding();
 
@@ -151,28 +107,12 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
 
             auto ktr = torq_hl::getOperandEncoding(kr, opOperand);
             auto reqAttr = torq_hl::toTensorEncodingRequirementsAttr(ktr).toAttr(op.getContext());
-            auto typedOperand = cast<TypedValue<ShapedType>>(opOperand.get());
             auto &candidates = inputCandidates[opOperand.getOperandNumber()];
 
-            LLVM_DEBUG({
-                llvm::dbgs() << "  Finding candiates for operand #" << opOperand.getOperandNumber()
-                             << ":\n    with type:\n      ";
-                typedOperand.getType().dump();
-                llvm::dbgs() << "    and requirements:\n      ";
-                reqAttr.dump();
-                llvm::dbgs() << "\n";
-            });
-
-            findCandidatesForValue(typedOperand, reqAttr, candidates);
-
-            LLVM_DEBUG({
-                llvm::dbgs() << "  Found " << candidates.size() << " candidates for operand #"
-                             << opOperand.getOperandNumber() << ":\n";
-                for (auto candidate : candidates) {
-                    llvm::dbgs() << "    ";
-                    candidate.dump();
-                }
-                llvm::dbgs() << "\n";
+            candidates = convertChain(opOperand.get(), [&](Value candidate) {
+                return checkValueMatchesEncodingRequirements(
+                    cast<TypedValue<ShapedType>>(candidate), reqAttr
+                );
             });
 
             // Dynamic or unencodable operands have no candidate. Skip folding.
@@ -186,11 +126,6 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             "only a single equal enconding constraint is supported"
         );
 
-        LLVM_DEBUG({
-            llvm::dbgs() << "  Found " << kr.equalEncodingOperands.size()
-                         << " equal encoding constraints\n";
-        });
-
         // for each input that must be the same of another input, remove all candidates for which
         // there is no candidate for the other input with the same encoding
         for (auto &eq : kr.equalEncodingOperands) {
@@ -201,7 +136,7 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             Value bestRhs = inputCandidates[eq.second][0];
 
             // tracks how many converts can be removed by picking this candidate
-            int benefit = 0;
+            size_t benefit = 0;
 
             // for each pair of candidates, check if they have the same encoding and keep track the
             // pair that removes the most converts
@@ -224,42 +159,15 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             inputCandidates[eq.second] = {bestRhs};
         }
 
-        LLVM_DEBUG({
-            llvm::dbgs() << "  After equal encoding constraints:\n";
-            for (auto [idx, candidates] : llvm::enumerate(inputCandidates)) {
-                llvm::dbgs() << "    operand #" << idx << " has " << candidates.size()
-                             << " candidates:\n";
-                for (auto candidate : candidates) {
-                    llvm::dbgs() << "      ";
-                    candidate.dump();
-                    llvm::dbgs() << "\n";
-                }
-            }
-        });
-
         // replace all the inputs with the earliest candidates
         bool changed = false;
 
         for (auto &opOperand : op->getOpOperands()) {
 
-            LLVM_DEBUG({
-                llvm::dbgs() << "  Considering operand #" << opOperand.getOperandNumber() << ":\n";
-            });
-
             auto candidate = inputCandidates[opOperand.getOperandNumber()].back();
 
             if (candidate != opOperand.get()) {
-
-                LLVM_DEBUG({
-                    llvm::dbgs() << "  Substituting operand #" << opOperand.getOperandNumber()
-                                 << "   from value:\n      ";
-                    opOperand.get().dump();
-                    llvm::dbgs() << "    to new value:\n      ";
-                    candidate.dump();
-                });
-
                 rewriter.modifyOpInPlace(op, [&] { opOperand.set(candidate); });
-
                 changed = true;
             }
         }
@@ -435,6 +343,10 @@ class FoldRoundTripConversion : public OpRewritePattern<torq_hl::ConvertOp> {
 
     LogicalResult matchAndRewrite(torq_hl::ConvertOp op, PatternRewriter &rewriter) const override {
 
+        if (!op.getOutput()) {
+            return failure();
+        }
+
         auto inEncoding = getEncoding(op.getInput().getType());
         auto outEncoding = getEncoding(op.getOutput().getType());
 
@@ -452,38 +364,15 @@ class FoldRoundTripConversion : public OpRewritePattern<torq_hl::ConvertOp> {
             return failure();
         }
 
-        // try to find the earliest ancestor of the output value of this op that
-        // is a convert op that produces the same type as the output of this op
-        Value candidateAncestorValue;
-        auto ancestorConvertOp = op;
+        Type outType = op.getOutput().getType();
+        SmallVector<Value> sameType =
+            convertChain(op.getInput(), [&](Value value) { return value.getType() == outType; });
 
-        do {
-
-            // only consider the ancestor is operating on tensors
-            // memref operations may be need to ensure we copy the data for
-            // read-after-write situations
-            if (!ancestorConvertOp.getOutput()) {
-                break;
-            }
-
-            // check if the current ancestor convert op input has the same type
-            // as the output of this convert op, if that's the case we found
-            // a candidate value to use instead of this convert op
-            if (op.getOutput().getType() == ancestorConvertOp.getInput().getType()) {
-                candidateAncestorValue = ancestorConvertOp.getInput();
-            }
-
-            // move to the next ancestor convert op that we can consider
-            ancestorConvertOp = ancestorConvertOp.getInput().getDefiningOp<torq_hl::ConvertOp>();
-
-        } while (ancestorConvertOp);
-
-        // couldn't find a candidate ancestor value
-        if (!candidateAncestorValue) {
+        if (sameType.empty()) {
             return failure();
         }
 
-        rewriter.replaceOp(op, candidateAncestorValue);
+        rewriter.replaceOp(op, sameType.back());
 
         return success();
     }
@@ -509,67 +398,17 @@ class FoldLramToLramConversionChain : public OpRewritePattern<torq_hl::ConvertOp
             return failure();
         }
 
-        LLVM_DEBUG({
-            llvm::dbgs() << "Considering to LRAM convert op:\n";
-            op.dump();
+        SmallVector<Value> inLram = convertChain(op.getInput(), [](Value value) {
+            return getEncoding(cast<ShapedType>(value.getType())).getMemSpace() ==
+                   torq_hl::MemorySpace::Lram;
         });
 
-        Value ancestorInput = op.getInput();
-        torq_hl::ConvertOp ancestorConvertOp = op;
-
-        do {
-
-            // only consider the ancestor is operating on tensors
-            // memref operations may be need to ensure we copy the data for
-            // read-after-write situations
-            if (!ancestorConvertOp.getOutput()) {
-                break;
-            }
-
-            // find the next ancestor convert op
-            auto parentOp = ancestorConvertOp.getInput().getDefiningOp<torq_hl::ConvertOp>();
-
-            // defining op of the input is not a convert op, we stop here
-            if (!parentOp) {
-                LLVM_DEBUG({
-                    llvm::dbgs() << "  Input is from:\n";
-                    ancestorConvertOp.getInput().dump();
-                    llvm::dbgs() << "  No more ancestor convert op found\n";
-                });
-                break;
-            }
-
-            ancestorConvertOp = parentOp;
-
-            LLVM_DEBUG({
-                llvm::dbgs() << "  Found ancestor convert op:\n";
-                ancestorConvertOp.dump();
-            });
-
-            // check if the input of this ancestor convert op is in LRAM, if so
-            // we can use it as the new input to the original convert op
-            auto inEncoding = getEncoding(ancestorConvertOp.getInput().getType());
-            if (inEncoding.getMemSpace() == torq_hl::MemorySpace::Lram) {
-                LLVM_DEBUG({
-                    llvm::dbgs() << "  Ancestor input is in LRAM, we can use it:\n      ";
-                    ancestorConvertOp.getInput().dump();
-                });
-                ancestorInput = ancestorConvertOp.getInput();
-            }
-
-        } while (ancestorConvertOp);
-
         // we didn't find a better option
-        if (ancestorInput == op.getInput()) {
+        if (inLram.empty() || inLram.back() == op.getInput()) {
             return failure();
         }
 
-        LLVM_DEBUG({
-            llvm::dbgs() << "  Replacing input with:\n      ";
-            ancestorInput.dump();
-        });
-
-        rewriter.modifyOpInPlace(op, [&] { op.getInputMutable().set(ancestorInput); });
+        rewriter.modifyOpInPlace(op, [&] { op.getInputMutable().set(inLram.back()); });
 
         return success();
     }

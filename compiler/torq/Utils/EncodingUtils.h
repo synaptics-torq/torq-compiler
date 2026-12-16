@@ -132,20 +132,18 @@ RankedTensorType createRankedTensorTypeWithEncoding(
 // create IR that converts a given Value to a value with given encoding, the inserted conversion
 // will use the encodingAttr or the provided requirements as attributes, when the encodingAttr is
 // nullptr a new encoding will be created that satisfies the requirements
-// If the initValue is not provided the result will be stored in a new empty tensor
+// The result is stored in a new empty tensor
 Value convertTensorToEncoding(
     OpBuilder &builder, TypedValue<RankedTensorType> value,
     torq_hl::TensorEncodingAttr encodingAttr,
-    const std::optional<EncodingRequirements> requirements = std::nullopt,
-    Value initValue = Value(0)
+    const std::optional<EncodingRequirements> requirements = std::nullopt
 );
 
 // creates IR that converts a given Value to a value with the given targetType
 // the targetType must have the same shape and element type as the original value
-// If the initValue is not provided the result will be stored in a new empty tensor
+// The result is stored in a new empty tensor
 Value convertTensorToType(
-    OpBuilder &builder, TypedValue<RankedTensorType> value, RankedTensorType targetType,
-    Value initValue = Value(0)
+    OpBuilder &builder, TypedValue<RankedTensorType> value, RankedTensorType targetType
 );
 
 } // namespace mlir::syna

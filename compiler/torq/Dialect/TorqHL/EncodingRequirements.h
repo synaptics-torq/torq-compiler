@@ -12,8 +12,7 @@ namespace mlir::syna::torq_hl {
 // if the operation there was an error inserting the conversions, or true if any
 // conversions were inserted and false if the op already matched the requirements
 FailureOr<bool> encodeKernelInputOutputs(
-    DestinationStyleOpInterface op, const KernelEncoding &encoding, RewriterBase &rewriter,
-    Value initValue = Value(0)
+    DestinationStyleOpInterface op, const KernelEncoding &encoding, RewriterBase &rewriter
 );
 
 // returns the encoding for a given operand of the specified op (this may be something

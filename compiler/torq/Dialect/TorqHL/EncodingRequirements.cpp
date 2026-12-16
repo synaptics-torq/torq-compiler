@@ -41,8 +41,7 @@ KernelTensorEncoding getOperandEncoding(const KernelEncoding &encoding, OpOperan
 }
 
 FailureOr<bool> encodeKernelInputOutputs(
-    DestinationStyleOpInterface op, const KernelEncoding &encoding, RewriterBase &rewriter,
-    Value initValue
+    DestinationStyleOpInterface op, const KernelEncoding &encoding, RewriterBase &rewriter
 ) {
 
     if (op->getNumResults() != 1) {
@@ -97,7 +96,7 @@ FailureOr<bool> encodeKernelInputOutputs(
         // convert back the output to the original type
         rewriter.setInsertionPointAfter(op);
         auto convertedOutput = convertTensorToType(
-            rewriter, cast<TypedValue<RankedTensorType>>(op->getResult(0)), outType, initValue
+            rewriter, cast<TypedValue<RankedTensorType>>(op->getResult(0)), outType
         );
 
         // ensure all previous users (therefore excluding the newly inserted convert op) use the
