@@ -79,6 +79,19 @@ def make_tied_operands_kv_cache():
     return g.export(y, *(g.op("Identity", c, dtype=BF16, shape=[1, 4, 8, 64]) for c in cache))
 
 
+def make_matmul_scaled_query_key_cache():
+    # Attention scores of a decoder step, as PyTorch exports them: the query and the key cache are
+    # each multiplied by d^-1/4 (d = 36). The compiler moves the scale of the key cache to the
+    # query, so only the query is multiplied, by both scales.
+    g = OnnxGraph(opset=21)
+    query = g.input("query", BF16, [1, 8, 1, 36])
+    key = g.input("key", BF16, [1, 8, 36, 207])
+    scale = g.const(np.full([1], 36**-0.25), BF16)
+    query = g.op("Mul", query, scale, dtype=BF16, shape=[1, 8, 1, 36])
+    key = g.op("Mul", key, scale, dtype=BF16, shape=[1, 8, 36, 207])
+    return g.export(g.op("MatMul", query, key, dtype=BF16, shape=[1, 8, 1, 207]))
+
+
 def _rescale(g, product, scale, weight_scale, shape):
     """The f32 result of a MatMulInteger product: product * (input scale * weight scale)."""
     return g.op("Mul", g.op("Cast", product, to=1), g.op("Mul", scale, weight_scale), dtype=F32,
@@ -219,6 +232,7 @@ CASES = {
     "matmul_collapsed_batch_equal_n": partial(
         _make_matmul, [2, 97, 8, 256], [97, 256, 194], weight_value=0.0625
     ),
+    "matmul-scaled-query-key-cache-1x8x1x36x207-bf16": make_matmul_scaled_query_key_cache,
 }
 
 # matmulinteger: ONNX DynamicQuantizeLinear tensors are always f32, so the DQL -> MatMulInteger
@@ -230,6 +244,12 @@ CONFIG = {
     "matmul-notile-m7-k113-n80-bf16": {"reference": "onnx_fp32_reference_results"},
     # K-split repros. Positive inputs keep cancellation noise from dominating the comparison.
     "matmul-1x128x3072x768-bf16": {
+        "input_range": [0, 2],
+        "reference": "onnx_fp32_reference_results",
+    },
+    # Positive inputs as well: with inputs in (-40, 40), cancellation in the 36-term sums puts 13 to
+    # 14 % of the outputs over 1 % from fp32, with the key scale on the key or on the query.
+    "matmul-scaled-query-key-cache-1x8x1x36x207-bf16": {
         "input_range": [0, 2],
         "reference": "onnx_fp32_reference_results",
     },

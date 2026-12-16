@@ -73,6 +73,10 @@ void populateCollapseBroadcastWeightBatchMatmulPatterns(
 // product of their operands.
 void populateFoldScalarMatmulPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// When both operands of a float matmul are multiplied by a scalar, multiply only the smaller one
+// by both scalars (the key and query scales of attention).
+void populateMoveMatmulScaleToSmallerOperandPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 // Rewrite a tensor.pad that appends a scalar constant along one axis into a
 // tensor.concat of the source and a constant-filled tensor.
 void populatePadToConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);

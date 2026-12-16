@@ -256,6 +256,8 @@ class OptimizeLinalgForTorqPass
             // a matmul kernel.
             populateFoldScalarMatmulPatterns(ctx, patterns);
 
+            populateMoveMatmulScaleToSmallerOperandPatterns(ctx, patterns);
+
             populateOptimizeElementwiseBinaryOpPatterns(ctx, patterns);
 
             populateFuseDecomposedGeluPatterns(ctx, patterns);
