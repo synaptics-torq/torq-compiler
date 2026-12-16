@@ -31,9 +31,9 @@ CONV_MAXPOOL_CASE = "conv2d_k3x3_same_21x21x8_oc16_maxpool_k3x3_s2x2_valid"
 # the transpose reads rows that both slices of the pool wrote.
 MAXPOOL_CASE = "maxpool_k4_s1_pad12_16x16x8"
 
-# A matmul that SL2610 splits on rows over the two slices, with a tail tile of 2 rows. The tail
-# tile reads its init from the result of the 56 rows before it.
-MATMUL_TAIL_MODEL = MODELS_DIR / "tosa_ops" / "matmul-in-int8-out-int32-noalign.mlir"
+# A matmul that SL2610 splits on rows over the two slices, with a tail tile of 7 rows: 207 rows do
+# not split evenly. The tail tile reads its init from the result of the 200 rows before it.
+MATMUL_TAIL_MODEL = MODELS_DIR / "tosa_ops" / "matmul-in-bf16-out-fp32_207x207.mlir"
 
 # A torq_hl.convert: the type of its output, then the type of its input.
 CONVERT_RE = re.compile(

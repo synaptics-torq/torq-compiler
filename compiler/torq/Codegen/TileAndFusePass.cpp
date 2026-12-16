@@ -1153,8 +1153,8 @@ class TileAndFusePass : public impl::TileAndFuseBase<TileAndFusePass> {
     std::unique_ptr<PassManager> assignAddressesPipelineNotOptimized_;
     // The optimized pipeline with the slices of each scf.forall sharing their
     // buffers, as the real pipeline's first attempt does (see FoldConvert). Used
-    // only while probing weight-heavy convs dual-sliced, see
-    // probeWithSharedSliceBuffers_.
+    // only while probing weight-heavy convs dual-sliced and batched matmul tiles,
+    // see probeWithSharedSliceBuffers_.
     std::unique_ptr<PassManager> assignAddressesPipelineSharedSlices_;
     bool probeWithSharedSliceBuffers_ = false;
 
@@ -3846,6 +3846,17 @@ std::optional<llvm::SmallPtrSet<Operation *, 8>> TileAndFusePass::findUnfusedPro
     return unfused;
 }
 
+// Whether the tile of `tiOp` is a batched matmul: under its M split both slices read one B tile.
+static bool isBatchedMatmulTile(
+    TilingInterface tiOp, const SetVector<Operation *> &producerOps,
+    ArrayRef<int64_t> iterDomainConstSizes
+) {
+    return getBatchedMatmulRootDomains(
+               findTiledMatmul(tiOp, producerOps), tiOp, iterDomainConstSizes
+    )
+        .has_value();
+}
+
 // Find a tile size that fits `tiOp` and `producerOps` in memory. Sets
 // `heavyConvs` to the convs modeled with dual slicing, or clears it for
 // single-slice execution.
@@ -3853,7 +3864,8 @@ std::optional<llvm::SmallPtrSet<Operation *, 8>> TileAndFusePass::findUnfusedPro
 // With slicing enabled on a multi-slice target, heavy convs are first tiled for
 // dual-slice execution. The real pipeline tries loading their input once for
 // all slices (FoldConvert's slice-buffer sharing; LinalgSlicing leaves the input
-// producer outside the forall for it). Probe with the same sharing so this fit
+// producer outside the forall for it), and so do batched matmuls for the B tile
+// both slices read under an M split. Probe with the same sharing so this fit
 // matches the real pipeline's first attempt. With slicing disabled or one slice,
 // fit directly with single-slice channel alignment and no shared slice buffers.
 TileFit TileAndFusePass::fitSliceTile(
@@ -3878,7 +3890,8 @@ TileFit TileAndFusePass::fitSliceTile(
         );
     }
     heavyConvs = collectHeavyConvs(tiOp, producerOps, this->sliceCount);
-    probeWithSharedSliceBuffers_ = !heavyConvs.empty();
+    probeWithSharedSliceBuffers_ =
+        !heavyConvs.empty() || isBatchedMatmulTile(tiOp, producerOps, iterDomainConstSizes);
     llvm::scope_exit stopSharingSliceBuffers([&] { probeWithSharedSliceBuffers_ = false; });
     TilingInfo dualTilingInfo = getAlignedTilingInfo(
         tiOp, tilingInfo, producerOps, heavyConvs, this->sliceCount, iterDomainConstSizes

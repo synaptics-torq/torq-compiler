@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include "MatmulTilingHeuristics.h"
 #include "PassesDetail.h"
 #include "TilingUtils.h"
 
@@ -532,10 +533,19 @@ static bool preferNSlicing(linalg::LinalgOp matmulOp) {
            groupOutputHasMatmulLayout(matmulOp) && !resultFeedsComputeOp(matmulOp);
 }
 
-// The iteration-domain dimension MatmulSlicePattern slices `op` on, or nullopt (with the reason)
-// when it leaves `op` on one slice.
-static std::optional<int64_t> getMatmulSlicingDim(Operation *op, StringRef *reason) {
-    auto skip = [&](StringRef why) -> std::optional<int64_t> {
+// The root iteration domain MatmulSlicePattern slices `op` on, and the grouping of the slices.
+struct MatmulSlicing {
+    int64_t rootDomain;
+    int64_t grouping;
+};
+
+// How MatmulSlicePattern slices `op` over `sliceCount` slices, or nullopt (with the reason). The
+// first of batch (whole matrices per slice) and, for a batch_matmul, M (whole output rows) that
+// splits evenly wins, ungrouped; otherwise N (preferNSlicing), or a batch_matmul's first output
+// dimension of at least 2 * kGrouping, grouped by kGrouping.
+static std::optional<MatmulSlicing>
+getMatmulSlicingDim(Operation *op, int64_t sliceCount, StringRef *reason) {
+    auto skip = [&](StringRef why) -> std::optional<MatmulSlicing> {
         if (reason)
             *reason = why;
         return std::nullopt;
@@ -560,34 +570,38 @@ static std::optional<int64_t> getMatmulSlicingDim(Operation *op, StringRef *reas
     if (!outputType.hasStaticShape())
         return skip("output shape is not static");
 
+    bool isBatch = isa<linalg::BatchMatmulOp>(op);
+    Operation *root = getGroupOutputOp(op);
+    auto rootOp = dyn_cast<linalg::LinalgOp>(root);
+    std::optional<MatmulRootDomains> roles = getMatmulRootDomains(op, root);
+    if (rootOp && roles && rootOp.hasPureTensorSemantics()) {
+        SmallVector<int64_t> ranges = rootOp.getStaticLoopRanges();
+        auto splitsEvenly = [&](int64_t domain) {
+            return !ShapedType::isDynamic(ranges[domain]) && ranges[domain] % sliceCount == 0;
+        };
+        for (int64_t domain : roles->batch)
+            if (splitsEvenly(domain))
+                return MatmulSlicing{domain, 1};
+        if (isBatch && splitsEvenly(roles->m))
+            return MatmulSlicing{roles->m, 1};
+    }
+
     ArrayRef<int64_t> outputShape = outputType.getShape();
     if (!outputDimsInLoopOrder(matmulOp))
         return skip("output dims are not in loop order");
-
-    auto isLargeEnough = [](int64_t size) { return size >= 2 * kGrouping; };
-    bool isBatch = isa<linalg::BatchMatmulOp>(op);
-
-    if (isBatch && isLargeEnough(outputShape.front()))
-        return 0;
     if (preferNSlicing(matmulOp))
-        return outputShape.size() - 1;
+        return MatmulSlicing{int64_t(outputShape.size()) - 1, kGrouping};
     if (isBatch) {
-        for (auto [i, size] : llvm::enumerate(outputShape)) {
-            if (isLargeEnough(size))
-                return i;
-        }
+        for (auto [i, size] : llvm::enumerate(outputShape))
+            if (size >= 2 * kGrouping)
+                return MatmulSlicing{int64_t(i), kGrouping};
     }
     return skip("no suitable output dimension to slice");
 }
 
 // Matmul pattern, for linalg.batch_matmul and linalg.matmul:
 //   C[(batch,) M, N] = A[(batch,) M, K] x B[(batch,) K, N]
-// - A batch_matmul with a batch of at least 2 * kGrouping is sliced along the batch: each slice
-//   gets its own operands.
-// - Otherwise the op is sliced along N when that pays (see preferNSlicing): each slice loads its
-//   half of B (usually the weight), and both read one copy of A (FoldConvert).
-// - Otherwise a batch_matmul is sliced along the first dimension that is large enough, and a
-//   linalg.matmul stays on one slice.
+// sliced as getMatmulSlicingDim chooses; a linalg.matmul that N does not suit stays on one slice.
 template <typename MatmulOpTy> struct MatmulSlicePattern : public OpRewritePattern<MatmulOpTy> {
     int64_t sliceCount_;
 
@@ -596,10 +610,12 @@ template <typename MatmulOpTy> struct MatmulSlicePattern : public OpRewritePatte
 
     LogicalResult matchAndRewrite(MatmulOpTy matmulOp, PatternRewriter &rewriter) const override {
         StringRef reason;
-        std::optional<int64_t> slicingIter = getMatmulSlicingDim(matmulOp, &reason);
-        if (!slicingIter)
+        std::optional<MatmulSlicing> slicing = getMatmulSlicingDim(matmulOp, sliceCount_, &reason);
+        if (!slicing)
             return rewriter.notifyMatchFailure(matmulOp, reason);
-        return peelAndSlice(rewriter, matmulOp, *slicingIter, kGrouping, sliceCount_);
+        return peelAndSlice(
+            rewriter, matmulOp, slicing->rootDomain, slicing->grouping, sliceCount_
+        );
     }
 }; // class MatmulSlicePattern
 

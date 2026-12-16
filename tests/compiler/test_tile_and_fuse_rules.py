@@ -758,3 +758,43 @@ def test_lookup_after_conv_fuse_group(torq_compiler, tmp_path, variant, joins):
     assert lookup_in_conv_group(dump) == joins, (
         f"the {variant} lookup {'is not' if joins else 'is'} in the fuse group of the conv:\n{dump}"
     )
+
+
+def batch_matmul(batch, m, k, n):
+    return f"""
+module {{
+  func.func @main(%a: tensor<{batch}x{m}x{k}xbf16>, %b: tensor<{batch}x{k}x{n}xbf16>) -> tensor<{batch}x{m}x{n}xbf16> {{
+    %c = arith.constant 0.0 : bf16
+    %e = tensor.empty() : tensor<{batch}x{m}x{n}xbf16>
+    %i = linalg.fill ins(%c : bf16) outs(%e : tensor<{batch}x{m}x{n}xbf16>) -> tensor<{batch}x{m}x{n}xbf16>
+    %r = linalg.batch_matmul ins(%a, %b : tensor<{batch}x{m}x{k}xbf16>, tensor<{batch}x{k}x{n}xbf16>) outs(%i : tensor<{batch}x{m}x{n}xbf16>) -> tensor<{batch}x{m}x{n}xbf16>
+    return %r : tensor<{batch}x{m}x{n}xbf16>
+  }}
+}}
+"""
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    "shape,lhs,out",
+    [
+        # Moonshine encoder MatMul_111: the batch tile splits evenly, so each slice takes whole
+        # matrices; no M split peels 207 rows into 200 + 7.
+        ((8, 207, 36, 207), "2x207x36", "2x207x207"),
+        # RT-DETR MatMul_877: one matrix per tile, split along M so each slice stores whole rows.
+        ((8, 400, 32, 400), "1x200x32", "1x200x400"),
+    ],
+)
+def test_batched_matmul_is_sliced_evenly(torq_compiler, tmp_path, shape, lhs, out):
+    """A batched matmul tile is split between the slices along the first of batch and M that
+    splits evenly, with no peeled remainder."""
+    dump = dispatch_dump_after(
+        torq_compiler, tmp_path, batch_matmul(*shape), "torq-linalg-slicing"
+    )
+    sliced = in_forall(dump, "linalg.batch_matmul")
+    assert sliced and all(sliced), f"a batch_matmul runs outside the slice loop:\n{dump}"
+    assert re.search(
+        rf"linalg\.batch_matmul .*ins\(%\S+, %\S+ : tensor<{lhs}xbf16>, .*-> tensor<{out}xbf16>",
+        dump,
+    ), f"no slice computes a {out} tile from a {lhs} LHS:\n{dump}"
+

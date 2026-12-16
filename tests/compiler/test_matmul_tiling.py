@@ -123,3 +123,79 @@ def test_matmul_whose_budget_tile_splits_rows_stays_whole(torq_compiler, tmp_pat
     ir = _tile(torq_compiler, tmp_path, "matmul-rows-fit-lram-over-budget", extra=ONE_SLICE)
     assert _loop_steps(ir) == [192]
     assert "tensor.extract_slice %arg0[" not in ir
+
+
+def _tiled_batch_matmul_operands(torq_compiler, tmp_path, fixture, hw="SL2610"):
+    # Full pipeline: the isolated harness above sees a different LRAM budget for
+    # this shape. Read the tiled operand shapes off the IR after tile-and-fuse.
+    result = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(MODELS_DIR / "tiling" / f"{fixture}.mlir"),
+            f"--torq-hw={hw}", "--torq-disable-host", "--torq-disable-css",
+            "--mlir-print-ir-after=torq-tile-and-fuse",
+            "-o", str(tmp_path / f"{fixture}.vmfb"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    shapes = re.findall(
+        r"linalg\.batch_matmul .*?ins\(.*?: tensor<([\dx?]+)xbf16>, tensor<([\dx?]+)xbf16>\)",
+        result.stderr,
+    )
+    assert shapes, result.stderr[-2000:]
+    return [tuple(None if d == "?" else int(d) for d in dims.split("x")) for dims in shapes[0]]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("hw", ["SL2610", "SR200"])
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        "batch-matmul-attention-qk",
+        "batch-matmul-attention-av",
+        # The tile is rooted on the head-merge transpose that consumes the matmul.
+        "batch-matmul-transposed-output",
+    ],
+)
+def test_batched_matmul_cuts_batch_first(torq_compiler, tmp_path, fixture, hw):
+    # A batch cut re-streams nothing; an M or N cut re-streams the other operand. One matrix of
+    # each product (640 KB) exceeds LRAM, and a batch-1 tile with the whole N keeps its B resident
+    # across its M tiles, so no tile may span two batches.
+    lhs, rhs = _tiled_batch_matmul_operands(torq_compiler, tmp_path, fixture, hw)
+    assert lhs[0] == 1 and rhs[0] == 1, (lhs, rhs)
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("hw", ["SL2610", "SR200"])
+def test_transposed_matmul_aligns_n_to_the_vector(torq_compiler, tmp_path, hw):
+    # N is the matmul's RHS-only loop, not the last dim of the transposed root (that is M): the
+    # N tile must be whole bf16 vectors (32 columns).
+    lhs, rhs = _tiled_batch_matmul_operands(
+        torq_compiler, tmp_path, "batch-matmul-transposed-n", hw
+    )
+    assert rhs[2] is not None and rhs[2] % 32 == 0, (lhs, rhs)
+
+
+@pytest.mark.ci
+def test_batched_matmul_m_tile_splits_evenly_between_slices(torq_compiler, tmp_path):
+    # LinalgSlicing splits this batch-1 tile along M: the tiler keeps the M tile even (103 rows
+    # otherwise), and the probe models the B tile both slices share (1 row otherwise).
+    result = subprocess.run(
+        [
+            str(torq_compiler.file_path),
+            str(MODELS_DIR / "tiling" / "batch-matmul-2x1024x128x1024.mlir"),
+            "--torq-hw=SL2610", "--torq-disable-host", "--torq-disable-css",
+            "--mlir-print-ir-after=torq-tile-and-fuse",
+            "-o", str(tmp_path / "out.vmfb"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    constants = dict(re.findall(r"(%[\w]+) = arith.constant (\d+) : index", result.stderr))
+    m_steps = re.findall(r"scf.for %\w+ = %\w+ to %c1024 step (%\w+)", result.stderr)
+    assert m_steps, result.stderr[-2000:]
+    m_tile = int(constants[m_steps[0]])
+    assert m_tile > 1 and m_tile % 2 == 0, m_tile

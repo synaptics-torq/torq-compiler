@@ -29,11 +29,13 @@ using namespace mlir;
 
 namespace mlir::syna::torq {
 
+extern llvm::cl::opt<bool> clDisableSlicing;
+
 // Escape hatches for A/B-ing each heuristic.
 static llvm::cl::opt<bool> clDisableMatmulSizeOrder(
     "torq-disable-matmul-size-order",
     llvm::cl::desc("Consider a matmul's parallel domains for tiling in index order rather than "
-                   "largest-first."),
+                   "batch first, then largest first."),
     llvm::cl::init(false)
 );
 
@@ -166,6 +168,86 @@ int64_t getStreamedBitWidth(Value input, const llvm::SetVector<Operation *> &fus
 
 } // namespace
 
+std::optional<MatmulRootDomains> getMatmulRootDomains(Operation *matmul, Operation *root) {
+    auto matmulOp = dyn_cast_if_present<linalg::LinalgOp>(matmul);
+    if (!matmulOp || matmulOp.getNumDpsInputs() != 2 || matmulOp.getNumDpsInits() != 1)
+        return std::nullopt;
+    AffineMap lhsMap = matmulOp.getMatchingIndexingMap(matmulOp.getDpsInputOperand(0));
+    AffineMap rhsMap = matmulOp.getMatchingIndexingMap(matmulOp.getDpsInputOperand(1));
+    AffineMap outMap = matmulOp.getMatchingIndexingMap(matmulOp.getDpsInitOperand(0));
+    if (!outMap.isProjectedPermutation())
+        return std::nullopt;
+
+    // Classify the matmul's loops; batch, M and N are named by their output dimension.
+    SmallVector<int64_t> batch;
+    std::optional<int64_t> m, n;
+    for (auto [outDim, expr] : llvm::enumerate(outMap.getResults())) {
+        int64_t loop = cast<AffineDimExpr>(expr).getPosition();
+        bool inLhs = lhsMap.isFunctionOfDim(loop);
+        bool inRhs = rhsMap.isFunctionOfDim(loop);
+        if (inLhs && inRhs)
+            batch.push_back(outDim);
+        else if (inLhs && !m)
+            m = outDim;
+        else if (inRhs && !n)
+            n = outDim;
+        else
+            return std::nullopt;
+    }
+    if (!m || !n)
+        return std::nullopt;
+
+    // Follow the output down to `root`: dims[i] is the dimension of `value` that matmul output
+    // dimension i became, and loops[i] the loop of `op` that iterates it.
+    MLIRContext *ctx = matmul->getContext();
+    auto loopsOf = [](AffineMap map, ArrayRef<int64_t> dims) {
+        return llvm::map_to_vector(dims, [&](int64_t dim) {
+            return int64_t(cast<AffineDimExpr>(map.getResult(dim)).getPosition());
+        });
+    };
+    SmallVector<int64_t> dims = llvm::to_vector(llvm::seq<int64_t>(0, outMap.getNumResults()));
+    SmallVector<int64_t> loops = loopsOf(outMap, dims);
+    Value value = matmul->getResult(0);
+    for (Operation *op = matmul; op != root;) {
+        // One user, which may read the value more than once with the same map (x * sigmoid(x)).
+        if (value.use_empty())
+            return std::nullopt;
+        OpOperand &use = *value.getUses().begin();
+        auto user = dyn_cast<linalg::LinalgOp>(use.getOwner());
+        if (!user || user.getNumDpsInits() != 1)
+            return std::nullopt;
+        AffineMap useMap = user.getMatchingIndexingMap(&use);
+        if (llvm::any_of(value.getUses(), [&](OpOperand &other) {
+                return other.getOwner() != user || user.isDpsInit(&other) ||
+                       user.getMatchingIndexingMap(&other) != useMap;
+            }))
+            return std::nullopt;
+        AffineMap userOut = user.getMatchingIndexingMap(user.getDpsInitOperand(0));
+        if (!useMap.isPermutation() || !userOut.isPermutation())
+            return std::nullopt;
+        loops = loopsOf(useMap, dims);
+        for (auto [dim, loop] : llvm::zip_equal(dims, loops))
+            dim = *userOut.getResultPosition(getAffineDimExpr(loop, ctx));
+        value = user->getResult(0);
+        op = user;
+    }
+
+    MatmulRootDomains domains{{}, loops[*m], loops[*n]};
+    for (int64_t outDim : batch)
+        domains.batch.push_back(loops[outDim]);
+    return domains;
+}
+
+std::optional<MatmulRootDomains>
+getBatchedMatmulRootDomains(Operation *matmul, Operation *root, ArrayRef<int64_t> rootSizes) {
+    if (!isa_and_nonnull<linalg::BatchMatmulOp>(matmul))
+        return std::nullopt;
+    std::optional<MatmulRootDomains> roles = getMatmulRootDomains(matmul, root);
+    if (!roles || !llvm::any_of(roles->batch, [&](int64_t d) { return rootSizes[d] > 1; }))
+        return std::nullopt;
+    return roles;
+}
+
 Operation *findTiledMatmul(Operation *op, const llvm::SetVector<Operation *> &fusedProducers) {
     if (isMatmulKernel(op))
         return op;
@@ -208,14 +290,30 @@ void applyMatmulTilingHeuristics(
     if (hasExtract || isConvOrPool)
         return;
 
-    // Consider the largest parallel domain first, so the shrink pass cuts it
-    // first and the grow-back re-inflates it last: the search settles near the
-    // maximum-area (minimum tile count) tile instead of a thin slab.
+    std::optional<MatmulRootDomains> roles = getMatmulRootDomains(matmulOp, op.getOperation());
+
+    // LinalgSlicing splits a batched tile along M when M splits evenly: keep the M tile a
+    // multiple of the slice count, as applySliceAlignedTiles does for other ops.
+    int64_t sliceCount = TorqHw::get().getSliceCount();
+    if (std::optional<MatmulRootDomains> batched =
+            getBatchedMatmulRootDomains(matmulOp, op.getOperation(), iterDomainSizes);
+        batched && !clDisableSlicing && sliceCount > 1 &&
+        iterDomainSizes[batched->m] % sliceCount == 0)
+        tilingInfo.adjustSize[batched->m] = composeSizeAdjustments(
+            [=](int64_t size) { return size > sliceCount ? size - size % sliceCount : size; },
+            tilingInfo.adjustSize[batched->m]
+        );
+
+    // Batch first (a batch cut re-streams nothing, an M or N cut re-streams B or A), then
+    // largest first: the grow-back restores the batch last, and when this order drives the
+    // shrink the batch is cut first.
     if (!clDisableMatmulSizeOrder) {
         SmallVector<int64_t> domains(tilingInfo.tilingOrder.begin(), tilingInfo.tilingOrder.end());
-        llvm::stable_sort(domains, [&](int64_t a, int64_t b) {
-            return iterDomainSizes[a] > iterDomainSizes[b];
-        });
+        SmallVector<int64_t> batchDomains = roles ? roles->batch : SmallVector<int64_t>{};
+        auto key = [&](int64_t d) {
+            return std::make_pair(llvm::is_contained(batchDomains, d), iterDomainSizes[d]);
+        };
+        llvm::stable_sort(domains, [&](int64_t a, int64_t b) { return key(a) > key(b); });
         tilingInfo.tilingOrder.clear();
         tilingInfo.tilingOrder.insert(domains.begin(), domains.end());
     }
@@ -228,7 +326,7 @@ void applyMatmulTilingHeuristics(
     if (clDisableMatmulVectorAlign)
         return;
     int64_t vectorWidth = getMatmulAluVectorWidth(matmulOp);
-    std::optional<int64_t> nDomain = getInnermostOutputDomain(op);
+    std::optional<int64_t> nDomain = roles ? std::optional(roles->n) : getInnermostOutputDomain(op);
     if (vectorWidth <= 1 || !nDomain || !tilingInfo.tilingOrder.contains(*nDomain))
         return;
     int64_t domainSize = iterDomainSizes[*nDomain];
@@ -275,33 +373,14 @@ SmallVector<int64_t> chooseMatmulLoopInterchange(
         outType && outType.getElementType().isIntOrFloat())
         bitsOut = outType.getElementType().getIntOrFloatBitWidth();
 
-    // The anchor domains carrying the matmul's M and N: its own for a bare
-    // matmul, else the last two output dimensions, guarded by extent equality so
-    // a reshaping or transposing chain keeps the default order.
-    int64_t mDomain, nDomain;
-    if (op == matmulOp.getOperation()) {
-        if (tileSizes.size() != 3)
-            return {};
-        mDomain = 0;
-        nDomain = 1;
-    }
-    else {
-        auto anchor = dyn_cast<linalg::LinalgOp>(op);
-        if (!anchor || anchor.getNumDpsInits() != 1 || anchor.getNumLoops() != tileSizes.size())
-            return {};
-        AffineMap outMap = anchor.getMatchingIndexingMap(anchor.getDpsInitOperand(0));
-        if (outMap.getNumResults() < 2)
-            return {};
-        auto mExpr = dyn_cast<AffineDimExpr>(outMap.getResult(outMap.getNumResults() - 2));
-        auto nExpr = dyn_cast<AffineDimExpr>(outMap.getResult(outMap.getNumResults() - 1));
-        if (!mExpr || !nExpr)
-            return {};
-        mDomain = mExpr.getPosition();
-        nDomain = nExpr.getPosition();
-        SmallVector<int64_t> ranges = anchor.getStaticLoopRanges();
-        if (ranges[mDomain] != M || ranges[nDomain] != N)
-            return {};
-    }
+    // The domains of `op` carrying the matmul's M and N; keep the default order when the chain
+    // from the matmul to `op` does not map them (e.g. a reshape).
+    std::optional<MatmulRootDomains> roles = getMatmulRootDomains(matmulOp, op);
+    auto tilingOp = dyn_cast<TilingInterface>(op);
+    if (!roles || !tilingOp || tilingOp.getLoopIteratorTypes().size() != tileSizes.size())
+        return {};
+    const int64_t mDomain = roles->m;
+    const int64_t nDomain = roles->n;
 
     // A tile size of 0 means "not tiled", i.e. the whole dimension.
     auto extent = [](OpFoldResult ofr, int64_t whole) {
