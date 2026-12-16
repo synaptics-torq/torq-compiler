@@ -1446,7 +1446,13 @@ collectResultLoads(OpResult result, scf::ForallOp forallOp, const SwapExtractAnd
         return failure();
     int64_t bytes = type.getNumElements() * llvm::divideCeil(type.getElementTypeBitWidth(), 8);
     SmallVector<Operation *> loads;
-    for (Operation *user : result.getUsers()) {
+    for (OpOperand &use : result.getUses()) {
+        Operation *user = use.getOwner();
+        // SwapAliasingOpAndConvert applies these to the LRAM result
+        if (getAliasedSource(user) == &use) {
+            llvm::append_range(loads, user->getResult(0).getUsers());
+            continue;
+        }
         auto extract = dyn_cast<tensor::ExtractSliceOp>(user);
         if (!extract) {
             loads.push_back(user);
@@ -1534,13 +1540,15 @@ class SinkSliceOutputConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         );
 
         // The kernel will write straight into its part of the shared tensor, so the subview
-        // must meet its output encoding. A padded output would spill into the next slice's part.
+        // must meet its output encoding. A part that needs padding would spill into the next
+        // slice's part.
         auto kernel = op.getInput().getDefiningOp<torq_hl::KernelInterface>();
         if (!kernel) {
             return failure();
         }
         torq_hl::KernelTensorEncoding outEncoding = kernel.getKernelEncoding().outputEncoding;
-        if (outEncoding.paddingAlign != 0 ||
+        int64_t partElements = cast<RankedTensorType>(op.getInput().getType()).getNumElements();
+        if ((outEncoding.paddingAlign != 0 && partElements % outEncoding.paddingAlign != 0) ||
             !checkTypeMatchesEncodingRequirements(
                 lramType, torq_hl::toTensorEncodingRequirementsAttr(outEncoding)
             )) {
