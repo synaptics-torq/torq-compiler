@@ -55,3 +55,43 @@ func.func @reshape(%x: tensor<1x2x16x1xbf16, #torq_hl<enc mem_space = lram>>) ->
   %loaded = torq_hl.convert out(%e1 : tensor<1x4x8x1xbf16, #torq_hl<enc mem_space = lram>>) in(%reshaped : tensor<1x4x8x1xbf16>) {encoding = #torq_hl<enc mem_space = lram>} -> tensor<1x4x8x1xbf16, #torq_hl<enc mem_space = lram>>
   return %loaded : tensor<1x4x8x1xbf16, #torq_hl<enc mem_space = lram>>
 }
+
+// -----
+
+// A bitcast keeps the shape, so the bitcast of the LRAM tensor keeps the counts and strides of its
+// source.
+
+// CHECK-LABEL: func.func @bitcast_strided
+// CHECK-SAME:      (%[[X:[^:]+]]: tensor<4x16xi16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>)
+// CHECK-NOT:     torq_hl.convert
+// CHECK:         %[[R:.+]] = "torq_hl.bitcast"(%[[X]])
+// CHECK-SAME:      -> tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>
+// CHECK-NOT:     torq_hl.convert
+// CHECK:         return %[[R]]
+func.func @bitcast_strided(%x: tensor<4x16xi16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>) -> tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>> {
+  %e0 = tensor.empty() : tensor<4x16xi16>
+  %stored = torq_hl.convert out(%e0 : tensor<4x16xi16>) in(%x : tensor<4x16xi16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>) {encoding = #torq_hl<enc mem_space = xram>} -> tensor<4x16xi16>
+  %cast = "torq_hl.bitcast"(%stored) : (tensor<4x16xi16>) -> tensor<4x16xbf16>
+  %e1 = tensor.empty() : tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>
+  %loaded = torq_hl.convert out(%e1 : tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>) in(%cast : tensor<4x16xbf16>) {encoding = #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>} -> tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>
+  return %loaded : tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>
+}
+
+// -----
+
+// The counts and strides of the source are of its rank and don't describe a result of another
+// shape, so the collapse of a strided LRAM tensor still runs in XRAM.
+
+// CHECK-LABEL: func.func @collapse_strided
+// CHECK:         torq_hl.convert {{.*}}encoding = #torq_hl<enc mem_space = xram>
+// CHECK:         tensor.collapse_shape
+// CHECK-SAME:      into tensor<64xbf16>
+// CHECK:         torq_hl.convert {{.*}}encoding = #torq_hl<enc mem_space = lram>
+func.func @collapse_strided(%x: tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>) -> tensor<64xbf16, #torq_hl<enc mem_space = lram>> {
+  %e0 = tensor.empty() : tensor<4x16xbf16>
+  %stored = torq_hl.convert out(%e0 : tensor<4x16xbf16>) in(%x : tensor<4x16xbf16, #torq_hl<enc mem_space = lram counts = [4, 16] strides = [32, 1]>>) {encoding = #torq_hl<enc mem_space = xram>} -> tensor<4x16xbf16>
+  %collapsed = tensor.collapse_shape %stored [[0, 1]] : tensor<4x16xbf16> into tensor<64xbf16>
+  %e1 = tensor.empty() : tensor<64xbf16, #torq_hl<enc mem_space = lram>>
+  %loaded = torq_hl.convert out(%e1 : tensor<64xbf16, #torq_hl<enc mem_space = lram>>) in(%collapsed : tensor<64xbf16>) {encoding = #torq_hl<enc mem_space = lram>} -> tensor<64xbf16, #torq_hl<enc mem_space = lram>>
+  return %loaded : tensor<64xbf16, #torq_hl<enc mem_space = lram>>
+}

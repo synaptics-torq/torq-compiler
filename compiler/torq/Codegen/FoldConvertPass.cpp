@@ -168,6 +168,12 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             auto candidate = inputCandidates[opOperand.getOperandNumber()].back();
 
             if (candidate != opOperand.get()) {
+                LLVM_DEBUG(
+                    llvm::dbgs() << "FoldConvertChainWithKernel: " << op->getName() << " at "
+                                 << op->getLoc() << ", operand #" << opOperand.getOperandNumber()
+                                 << ": " << opOperand.get().getType() << " -> "
+                                 << candidate.getType() << "\n"
+                );
                 rewriter.modifyOpInPlace(op, [&] { opOperand.set(candidate); });
                 changed = true;
             }
@@ -208,20 +214,6 @@ class FoldConvertOfEmpty : public OpRewritePattern<torq_hl::ConvertOp> {
     }
 };
 
-// The tensor operand of `op` whose buffer the result of `op` is a view of, or null when `op` is
-// not one of the ops SwapAliasingOpAndConvert applies to an LRAM tensor.
-static OpOperand *getAliasedSource(Operation *op) {
-    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op))
-        return &collapseOp.getSrcMutable();
-    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op))
-        return &expandOp.getSrcMutable();
-    if (auto reshapeOp = dyn_cast<tensor::ReshapeOp>(op))
-        return &reshapeOp.getSourceMutable();
-    if (auto bitcastOp = dyn_cast<torq_hl::BitcastOp>(op))
-        return &bitcastOp.getSourceMutable();
-    return nullptr;
-}
-
 // The LRAM type of a result of type `resultType` that aliases an LRAM source of type `srcType`,
 // or failure when the encoding of the source does not describe the result.
 //
@@ -247,8 +239,8 @@ lramResultType(RankedTensorType srcType, RankedTensorType resultType) {
 
 // Apply an op to a dense LRAM tensor in place instead of moving the tensor to XRAM for it:
 //   op(convert(xram, x: lram)) -> convert(xram, op(x: lram))
-// for an op whose result aliases its source (getAliasedSource), so applied to the LRAM value
-// it moves no data. The "convert back to the original type" step of kernel
+// for an op whose result is a view of its whole source (getFullViewSource), so applied to the
+// LRAM value it moves no data. The "convert back to the original type" step of kernel
 // encoding (see encodeKernelInputOutputs) stores every kernel output into XRAM for its external
 // users; a consumer that loads the op's result back to LRAM then makes the data DMA the
 // LRAM -> XRAM -> LRAM round trip per boundary. The swap leaves the op's result type unchanged
@@ -262,7 +254,7 @@ class SwapAliasingOpAndConvert : public RewritePattern {
         : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx) {}
 
     LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
-        OpOperand *source = getAliasedSource(op);
+        OpOperand *source = getFullViewSource(op);
         if (!source)
             return failure();
         auto convertOp = source->get().getDefiningOp<torq_hl::ConvertOp>();
@@ -1435,10 +1427,11 @@ static bool runsRightAfter(Operation *first, Operation *second) {
     return true;
 }
 
-// The loads of `result`, the XRAM result of the slice forall `forallOp`: its users, and the users
-// of the slices of it that the slices of the next forall take. Fails when such a slice would
-// still go through XRAM with the result in LRAM (`swap` turns down reading it in place), or when
-// a kernel runs between the two foralls, which would keep the whole result live in LRAM.
+// The loads of `result`, the XRAM result of the slice forall `forallOp`: its users, the users of
+// a view of it (getFullViewSource), and the users of the slices of it that the slices of the next
+// forall take. Fails when such a slice would still go through XRAM with the result in LRAM
+// (`swap` turns down reading it in place), when a kernel runs between the two foralls, which would
+// keep the whole result live in LRAM, or when the result has more than one view.
 static FailureOr<SmallVector<Operation *>>
 collectResultLoads(OpResult result, scf::ForallOp forallOp, const SwapExtractAndConvert &swap) {
     auto type = cast<RankedTensorType>(result.getType());
@@ -1446,10 +1439,16 @@ collectResultLoads(OpResult result, scf::ForallOp forallOp, const SwapExtractAnd
         return failure();
     int64_t bytes = type.getNumElements() * llvm::divideCeil(type.getElementTypeBitWidth(), 8);
     SmallVector<Operation *> loads;
+    bool hasView = false;
     for (OpOperand &use : result.getUses()) {
         Operation *user = use.getOwner();
-        // SwapAliasingOpAndConvert applies these to the LRAM result
-        if (getAliasedSource(user) == &use) {
+        // SwapAliasingOpAndConvert applies a view to the LRAM result only when the view is the
+        // only user of the store after the forall. The loads and slices of the result fold away,
+        // so one view gets there, but two never do.
+        if (getFullViewSource(user) == &use) {
+            if (hasView)
+                return failure();
+            hasView = true;
             llvm::append_range(loads, user->getResult(0).getUsers());
             continue;
         }
@@ -1547,11 +1546,12 @@ class SinkSliceOutputConvert : public OpRewritePattern<torq_hl::ConvertOp> {
             return failure();
         }
         torq_hl::KernelTensorEncoding outEncoding = kernel.getKernelEncoding().outputEncoding;
-        int64_t partElements = cast<RankedTensorType>(op.getInput().getType()).getNumElements();
-        if ((outEncoding.paddingAlign != 0 && partElements % outEncoding.paddingAlign != 0) ||
-            !checkTypeMatchesEncodingRequirements(
-                lramType, torq_hl::toTensorEncodingRequirementsAttr(outEncoding)
-            )) {
+        auto partType = cast<RankedTensorType>(op.getInput().getType());
+        bool partNeedsPadding = outEncoding.paddingAlign != 0 &&
+                                (!partType.hasStaticShape() ||
+                                 partType.getNumElements() % outEncoding.paddingAlign != 0);
+        auto outRequirements = torq_hl::toTensorEncodingRequirementsAttr(outEncoding);
+        if (partNeedsPadding || !checkTypeMatchesEncodingRequirements(lramType, outRequirements)) {
             return failure();
         }
         // The kernel writes its part densely, so the part must be one contiguous block of the

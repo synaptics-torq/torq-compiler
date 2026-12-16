@@ -57,6 +57,11 @@ OpOperand &getDerivedMemRefBase(Operation *op);
 // ViewLikeOpInterface ops (if any) in the reverse use-def chain.
 Value getViewBase(Value value);
 
+// The tensor operand whose whole buffer the result of `op` is a view of: the source of a
+// tensor.collapse_shape, tensor.expand_shape, tensor.reshape or torq_hl.bitcast. Null for any
+// other op, for a null op, and for a tensor.extract_slice, whose result views a part of its source.
+OpOperand *getFullViewSource(Operation *op);
+
 // The buffer accesses `op` may perform in `memorySpace` (every space when nullopt),
 // normalized to AsyncAccess.
 SmallVector<torq_hl::AsyncAccess>

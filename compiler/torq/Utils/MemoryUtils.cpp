@@ -370,6 +370,18 @@ Value getViewBase(Value value) {
     return value;
 }
 
+OpOperand *getFullViewSource(Operation *op) {
+    if (auto collapseOp = dyn_cast_or_null<tensor::CollapseShapeOp>(op))
+        return &collapseOp.getSrcMutable();
+    if (auto expandOp = dyn_cast_or_null<tensor::ExpandShapeOp>(op))
+        return &expandOp.getSrcMutable();
+    if (auto reshapeOp = dyn_cast_or_null<tensor::ReshapeOp>(op))
+        return &reshapeOp.getSourceMutable();
+    if (auto bitcastOp = dyn_cast_or_null<torq_hl::BitcastOp>(op))
+        return &bitcastOp.getSourceMutable();
+    return nullptr;
+}
+
 int getAlignmentByType(int bytes, mlir::Type type) {
     return bytes / std::ceil(1.0 * type.getIntOrFloatBitWidth() / 8);
 }

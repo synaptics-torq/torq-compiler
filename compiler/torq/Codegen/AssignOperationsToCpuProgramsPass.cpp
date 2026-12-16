@@ -272,23 +272,6 @@ static void fuseScalarConstantsInGroups(SmallVector<OutliningGroup> &groups) {
     }
 }
 
-// Return the source tensor when `op` is a non-slice view op in noOutlineOps, or a null Value.
-static Value getNonSliceViewSource(Operation *op) {
-    if (auto collapseOp = dyn_cast_or_null<tensor::CollapseShapeOp>(op)) {
-        return collapseOp.getSrc();
-    }
-    if (auto expandOp = dyn_cast_or_null<tensor::ExpandShapeOp>(op)) {
-        return expandOp.getSrc();
-    }
-    if (auto reshapeOp = dyn_cast_or_null<tensor::ReshapeOp>(op)) {
-        return reshapeOp.getSource();
-    }
-    if (auto bitcastOp = dyn_cast_or_null<torq_hl::BitcastOp>(op)) {
-        return bitcastOp.getSource();
-    }
-    return {};
-}
-
 // True when `value` (walking through tensor views and torq_hl.convert) originates from a constant
 // or an LRAM tensor.
 static bool isConstantOrLramOrigin(Value value) {
@@ -309,8 +292,8 @@ static bool isConstantOrLramOrigin(Value value) {
             value = sliceOp.getSource();
             continue;
         }
-        if (Value viewSrc = getNonSliceViewSource(defOp)) {
-            value = viewSrc;
+        if (OpOperand *viewSrc = getFullViewSource(defOp)) {
+            value = viewSrc->get();
             continue;
         }
         return false;
@@ -337,12 +320,12 @@ static bool isExclusiveCssInput(Value value, Operation *consumer) {
         if (auto sliceOp = dyn_cast_or_null<tensor::ExtractSliceOp>(defOp)) {
             return !isConstantOrLramOrigin(sliceOp.getSource());
         }
-        if (Value viewSrc = getNonSliceViewSource(defOp)) {
-            if (isConstantOrLramOrigin(viewSrc)) {
+        if (OpOperand *viewSrc = getFullViewSource(defOp)) {
+            if (isConstantOrLramOrigin(viewSrc->get())) {
                 return false;
             }
             consumer = defOp;
-            value = viewSrc;
+            value = viewSrc->get();
             continue;
         }
         auto convertOp = dyn_cast_or_null<torq_hl::ConvertOp>(defOp);
