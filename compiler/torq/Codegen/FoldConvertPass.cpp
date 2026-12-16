@@ -22,6 +22,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
@@ -207,82 +208,83 @@ class FoldConvertOfEmpty : public OpRewritePattern<torq_hl::ConvertOp> {
     }
 };
 
-// Collapse a dense LRAM tensor in place instead of moving it to XRAM for the collapse:
-//   collapse(convert(xram, x: lram)) -> convert(xram, collapse(x: lram))
-// When the user of the collapse converts it back to LRAM, FoldRoundTripConversion then removes
-// both conversions. SplitSmallChannelTranspose leaves such a collapse between two transposes
-// and their consumer, in each tile.
-class SwapCollapseAndConvert : public OpRewritePattern<tensor::CollapseShapeOp> {
-  public:
-    using OpRewritePattern::OpRewritePattern;
+// The tensor operand of `op` whose buffer the result of `op` is a view of, or null when `op` is
+// not one of the ops SwapAliasingOpAndConvert applies to an LRAM tensor.
+static OpOperand *getAliasedSource(Operation *op) {
+    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op))
+        return &collapseOp.getSrcMutable();
+    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op))
+        return &expandOp.getSrcMutable();
+    if (auto reshapeOp = dyn_cast<tensor::ReshapeOp>(op))
+        return &reshapeOp.getSourceMutable();
+    if (auto bitcastOp = dyn_cast<torq_hl::BitcastOp>(op))
+        return &bitcastOp.getSourceMutable();
+    return nullptr;
+}
 
-    LogicalResult
-    matchAndRewrite(tensor::CollapseShapeOp op, PatternRewriter &rewriter) const override {
-        auto convertOp = op.getSrc().getDefiningOp<torq_hl::ConvertOp>();
-        if (!convertOp || !convertOp.getOutput() || !convertOp->hasOneUse())
-            return failure();
-        auto src = dyn_cast<TypedValue<RankedTensorType>>(convertOp.getInput());
-        if (!src)
-            return failure();
-        // Only for an encoding without counts and strides: the buffer of the collapse keeps the
-        // encoding of its source, and counts or strides of the source rank don't describe it
-        auto srcEncoding = getEncoding(src.getType());
-        if (srcEncoding.getMemSpace() != torq_hl::MemorySpace::Lram ||
-            !srcEncoding.getCounts().empty() || !srcEncoding.getStrides().empty())
-            return failure();
-        RankedTensorType resultType = op.getResultType();
-        if (getEncoding(resultType).getMemSpace() == torq_hl::MemorySpace::Lram)
-            return failure();
-
-        // The backing buffer keeps its tail padding
-        auto lramType = createRankedTensorTypeWithEncoding(
-            resultType,
-            createDenseEncoding(resultType, torq_hl::MemorySpace::Lram, srcEncoding.getPadding())
+// The LRAM type of a result of type `resultType` that aliases an LRAM source of type `srcType`,
+// or failure when the encoding of the source does not describe the result.
+//
+// A result of the same shape has the same element size, since it is the same buffer, so the
+// encoding of the source describes it. A result of another shape keeps the tail padding of the
+// backing buffer, and only an encoding without counts and strides, which are of the source rank,
+// describes it.
+static FailureOr<RankedTensorType>
+lramResultType(RankedTensorType srcType, RankedTensorType resultType) {
+    auto srcEncoding = getEncoding(srcType);
+    if (srcType.getShape() == resultType.getShape()) {
+        return RankedTensorType::get(
+            resultType.getShape(), resultType.getElementType(), srcEncoding
         );
-        auto collapsed = tensor::CollapseShapeOp::create(
-            rewriter, op.getLoc(), lramType, src, op.getReassociationIndices()
-        );
-        rewriter.replaceOp(op, convertTensorToType(rewriter, collapsed.getResult(), resultType));
-        return success();
     }
-};
+    if (!srcEncoding.getCounts().empty() || !srcEncoding.getStrides().empty())
+        return failure();
+    return createRankedTensorTypeWithEncoding(
+        resultType,
+        createDenseEncoding(resultType, torq_hl::MemorySpace::Lram, srcEncoding.getPadding())
+    );
+}
 
-// View a dense LRAM tensor in place instead of moving it to XRAM for the bitcast:
-//   bitcast(convert(xram, x: lram)) -> convert(xram, bitcast(x: lram))
-// The "convert back to the original type" step of kernel encoding (see
-// encodeKernelInputOutputs) stores every kernel output into XRAM for its
-// external users; a consumer that loads the bitcast back to LRAM then makes
-// the data DMA the LRAM -> XRAM -> LRAM round trip per boundary. The swap
-// leaves the bitcast's result type unchanged (so no consumer sees a
-// different encoding) and restores the round trip to a convert chain,
-// which FoldRoundTripConversion folds to the free LRAM view: mid-chain the
-// kernel's XRAM -> LRAM load and the new convert cancel, and the revert dies
-// with the old bitcast; output-boundary the result insert (a convert to
-// LRAM) folds the same way and the dispatch store reads the view directly.
-class SwapBitcastAndConvert : public OpRewritePattern<torq_hl::BitcastOp> {
+// Apply an op to a dense LRAM tensor in place instead of moving the tensor to XRAM for it:
+//   op(convert(xram, x: lram)) -> convert(xram, op(x: lram))
+// for an op whose result aliases its source (getAliasedSource), so applied to the LRAM value
+// it moves no data. The "convert back to the original type" step of kernel
+// encoding (see encodeKernelInputOutputs) stores every kernel output into XRAM for its external
+// users; a consumer that loads the op's result back to LRAM then makes the data DMA the
+// LRAM -> XRAM -> LRAM round trip per boundary. The swap leaves the op's result type unchanged
+// (so no consumer sees a different encoding) and restores the round trip to a convert chain,
+// which FoldRoundTripConversion folds: mid-chain the kernel's XRAM -> LRAM load and the new
+// convert cancel, and the revert dies with the old op; output-boundary the result insert (a
+// convert to LRAM) folds the same way and the dispatch store reads the LRAM result directly.
+class SwapAliasingOpAndConvert : public RewritePattern {
   public:
-    using OpRewritePattern::OpRewritePattern;
+    SwapAliasingOpAndConvert(MLIRContext *ctx)
+        : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx) {}
 
-    LogicalResult matchAndRewrite(torq_hl::BitcastOp op, PatternRewriter &rewriter) const override {
-        auto convertOp = op.getSource().getDefiningOp<torq_hl::ConvertOp>();
+    LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
+        OpOperand *source = getAliasedSource(op);
+        if (!source)
+            return failure();
+        auto convertOp = source->get().getDefiningOp<torq_hl::ConvertOp>();
         if (!convertOp || !convertOp.getOutput() || !convertOp->hasOneUse())
             return failure();
         auto src = dyn_cast<TypedValue<RankedTensorType>>(convertOp.getInput());
         if (!src || getEncoding(src.getType()).getMemSpace() != torq_hl::MemorySpace::Lram)
             return failure();
-        auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+        auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
         if (!resultType || getEncoding(resultType).getMemSpace() == torq_hl::MemorySpace::Lram)
             return failure();
+        FailureOr<RankedTensorType> lramType = lramResultType(src.getType(), resultType);
+        if (failed(lramType))
+            return failure();
 
-        // The verifier guarantees the shape and element bit width match, so
-        // the LRAM encoding of the source applies to the view
-        auto lramType = RankedTensorType::get(
-            resultType.getShape(), resultType.getElementType(), getEncoding(src.getType())
-        );
-        auto view = torq_hl::BitcastOp::create(rewriter, op.getLoc(), lramType, src);
+        IRMapping mapping;
+        mapping.map(source->get(), src);
+        Operation *lramOp = rewriter.clone(*op, mapping);
+        rewriter.modifyOpInPlace(lramOp, [&] { lramOp->getResult(0).setType(*lramType); });
         rewriter.replaceOp(
             op, convertTensorToType(
-                    rewriter, cast<TypedValue<RankedTensorType>>(view.getResult()), resultType
+                    rewriter, cast<TypedValue<RankedTensorType>>(lramOp->getResult(0)), resultType
                 )
         );
         return success();
@@ -1611,8 +1613,7 @@ void FoldConvertPass::runOnOperation() {
     patterns.add<FoldConvertChainWithKernel>(ctx);
     patterns.add<FoldConvertOfEmpty>(ctx);
     patterns.add<FoldRoundTripConversion>(ctx);
-    patterns.add<SwapCollapseAndConvert>(ctx);
-    patterns.add<SwapBitcastAndConvert>(ctx);
+    patterns.add<SwapAliasingOpAndConvert>(ctx);
     patterns.add<SwapInputBitcastAndConvert>(ctx);
     patterns.add<FoldLramToLramConversionChain>(ctx);
     // KeepConcatInLram and SwapExtractAndConvert size each op against the tile budget of its
