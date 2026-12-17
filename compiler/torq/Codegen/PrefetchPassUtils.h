@@ -25,6 +25,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 
+#include <limits>
+
 namespace mlir::syna::torq {
 
 /// One compute step: a start_program and the wait_program that collects it.
@@ -44,6 +46,40 @@ Value resolveMemRefBase(Value memref);
 
 /// Returns the allocation backing `memref`, or null if it has no alloc base.
 memref::AllocOp getBaseAlloc(Value memref);
+
+/// The element range of its base buffer that a memref view covers, or the whole
+/// buffer when the layout is not static.
+struct Extent {
+    Value base;
+    int64_t lo = 0, hi = std::numeric_limits<int64_t>::max();
+};
+
+/// The extent `view` covers in its base buffer.
+Extent extentOf(Value view);
+
+/// Whether two extents share an element.
+bool overlaps(const Extent &a, const Extent &b);
+
+/// A read or a write of an extent.
+struct Access {
+    Extent extent;
+    bool write;
+};
+
+/// What a program touches in LRAM, from its start_program.
+SmallVector<Access> programAccesses(torq_hl::StartProgramOp startOp);
+
+/// Moves the wait of each slice program, with the stores after it, past the loads and the start
+/// of the next programs, as long as their slices are free and the LRAM buffers in use (allocation
+/// to last use) still fit in `lramSize`. An unrolled scf.forall waits for all its slices before
+/// the next one loads anything; with two slices, the first load of the next tile then waits for
+/// the second slice too, instead of overlapping its compute:
+///   load0 start0 load1 start1 wait0 store0 wait1 store1 | load0' start0' load1' start1' ...
+/// becomes
+///   load0 start0 load1 start1 wait0 store0 | load0' start0' wait1 store1 load1' start1' ...
+/// A wait does not move past an op that reads or writes what its program or stores write, or
+/// writes what they read. Returns whether an op moved.
+bool staggerSliceWaits(Block &block, int64_t lramSize);
 
 /// Collects matched start/wait program pairs in the supplied operation order.
 SmallVector<Program> collectPrograms(ArrayRef<Operation *> order);

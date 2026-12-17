@@ -388,7 +388,7 @@ clone) what the order costs:
 
 ```mermaid
 flowchart TD
-    G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is\nand with the constant-load moves] --> L
+    G[build StreamGraph\nprice the input order: inputPredicted,\nand after allocation as it is,\nwith the constant-load moves\nand with staggered slice waits] --> L
     subgraph L [chooseSchedule: one run over the caps]
       direction TB
       a1[for cap in 100%, 85%, 70% of usable LRAM:\nthe plain schedule, then the safe-prefetch\nschedule if the plain one needs swaps] --> a2[listSchedule]
@@ -397,7 +397,7 @@ flowchart TD
       a3 -- yes --> a4{same schedule as\nan earlier one?}
       a4 -- yes: take its\nneeds-swaps answer --> a1
       a4 -- no --> a5[real allocator on a clone:\nmeasureRealAllocation\nmakespan, swaps or no swaps]
-      a5 --> a6{faster than the input order\nafter allocation, as it is and\nwith the constant-load moves?}
+      a5 --> a6{faster than the input order\nafter allocation, at its best?}
       a6 -- no --> a1
       a6 -- yes, with swaps --> b1[keep the fastest: bestSwapped]
       b1 --> a1
@@ -407,7 +407,7 @@ flowchart TD
     F -- no --> DONE[commit order + slice ids]
     L -- no cap placed and won --> LO{bestSwapped?}
     LO -- yes --> K[commit bestSwapped]
-    LO -- no --> IN[keep the input order,\nwith the constant-load moves if they are faster]
+    LO -- no --> IN[keep the input order at its best:\nas it is, with the constant-load moves\nor with staggered slice waits]
 ```
 
 - The pass takes the first schedule that the allocator places without a single swap and
@@ -451,6 +451,22 @@ flowchart TD
   add swaps: a 1x1 conv (14x14x96 to 576, SR200) takes 111609 cycles as it is and 172582
   cycles with the moves. When the moves are faster, the input order gets them
   (inceptionresnetv2 conv2d_173 on SR200: 3238991 cycles, 3721596 without).
+- The pass also prices the input order with **staggered slice waits**
+  (`staggerSliceWaits`, `--torq-stagger-slice-waits`, on by default). An op sliced over
+  the slices is a slice loop per tile, and the unrolled loop waits for all its slices
+  before the next tile loads anything. The staggered order moves the wait of each slice
+  program, with its stores, after the loads and the start of the next program on a free
+  slice: `load0 start0 load1 start1 wait0 store0 | load0' start0' wait1 store1 load1'
+  start1'`, so the load of the next tile overlaps the compute of the slice still running.
+  A wait moves only past views, allocations, program setup, loads and slice starts that
+  do not access what its program or stores write (nor write what they read), and only
+  while the LRAM buffers in use (allocation to last use) still fit. The real allocator has
+  the last word: the staggered order is kept only if it places and is faster. A byte count
+  cannot see fragmentation (a resnet18 conv of `test_torch_zoo_turbine` does not place
+  staggered, with 24 KB more free than the 105 KB it allocates), and the list schedules
+  rarely find this order: on the RT-DETR layer `MatMul_883` (`[8,400,400]x[8,400,32]` bf16,
+  SL2610), every list schedule is slower than the input order (765 us), and the staggered
+  order takes 641 us.
 
 ### The safe-prefetch test
 

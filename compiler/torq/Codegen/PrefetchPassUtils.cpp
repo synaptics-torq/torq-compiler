@@ -280,4 +280,57 @@ int64_t dmaCyclesForLoad(torq_hl::LoadOp loadOp) {
     return 0;
 }
 
+Extent extentOf(Value view) {
+    Extent e;
+    e.base = resolveMemRefBase(view);
+    auto type = dyn_cast<MemRefType>(view.getType());
+    if (!type || !type.hasStaticShape()) {
+        return e;
+    }
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (failed(type.getStridesAndOffset(strides, offset)) || ShapedType::isDynamic(offset)) {
+        return e;
+    }
+    int64_t hi = offset;
+    for (auto [size, stride] : llvm::zip(type.getShape(), strides)) {
+        if (ShapedType::isDynamic(stride) || stride < 0) {
+            return e;
+        }
+        if (size == 0) {
+            return e;
+        }
+        hi += (size - 1) * stride;
+    }
+    e.lo = offset;
+    e.hi = hi;
+    return e;
+}
+
+bool overlaps(const Extent &a, const Extent &b) {
+    return a.base == b.base && a.lo <= b.hi && b.lo <= a.hi;
+}
+
+/// What a program touches in LRAM, from its start_program.
+SmallVector<Access> programAccesses(torq_hl::StartProgramOp startOp) {
+    SmallVector<Access> accesses;
+    std::optional<ArrayAttr> kinds = startOp.getArgAccesses();
+    for (auto [i, arg] : llvm::enumerate(startOp.getArgs())) {
+        if (!isa<MemRefType>(arg.getType())) {
+            continue;
+        }
+        bool write = true;
+        if (kinds && i < kinds->size()) {
+            if (auto kind = dyn_cast<torq_hl::ArgAccessBitfieldAttr>((*kinds)[i])) {
+                write = bitEnumContainsAny(kind.getValue(), torq_hl::ArgAccessBitfield::Write);
+            }
+        }
+        accesses.push_back({extentOf(arg), write});
+    }
+    for (Value code : startOp.getCodeSections()) {
+        accesses.push_back({extentOf(code), false});
+    }
+    return accesses;
+}
+
 } // namespace mlir::syna::torq

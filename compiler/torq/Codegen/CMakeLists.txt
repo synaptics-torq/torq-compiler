@@ -62,6 +62,7 @@ set(sources
     PeelTileLoopsPass.cpp
     PrefetchInputsPass.cpp
     PrefetchPassUtils.cpp
+    StaggerSliceWaits.cpp
     Pool.cpp
     PrefetchConstantLoadsPass.cpp
     ProfilingPass.cpp

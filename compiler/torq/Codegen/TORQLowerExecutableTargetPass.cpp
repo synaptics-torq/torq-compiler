@@ -292,7 +292,7 @@ void addCpuPasses(OpPassManager &pm, int budgetPercent = 100) {
 // runAfterTileAndFuse can run them again on one function.
 void addNssFuncPassesUpToAssignLramAddresses(
     OpPassManager &funcPm, bool optimizeForTileAndFuse, bool isRealPipeline, int budgetPercent,
-    SliceBufferSharing sliceBufferSharing
+    SliceBufferSharing sliceBufferSharing, bool prefetchRoom = false
 ) {
     if (!clFromPreBufferizedIR) {
 
@@ -343,9 +343,12 @@ void addNssFuncPassesUpToAssignLramAddresses(
     // weight columns of a matmul sliced along N for each of its row tiles.
     const bool acrossSliceLoops =
         sliceBufferSharing == SliceBufferSharing::InputsAndOutputsAcrossLoops;
+    // With `prefetchRoom`, a kept buffer leaves room for the next tile's load (see
+    // keepFasterVariant).
     funcPm.addPass(createEliminateRedundantLramLoadsPass(
         acrossSliceLoops ? RedundantLramLoadsMode::BlockAndTagSliceLoops
-                         : RedundantLramLoadsMode::Block
+                         : RedundantLramLoadsMode::Block,
+        prefetchRoom
     ));
     funcPm.addPass(createUnrollForallLoopsPass());
     if (acrossSliceLoops)
@@ -645,7 +648,7 @@ struct TORQLowerExecutableTargetPass
     }
 
     // The passes before the NSS passes, then the NSS passes, up to LRAM address assignment.
-    // When loads kept across slice loops are to be compared with the stream model,
+    // When kept loads are to be compared with the stream model (keepFasterVariant),
     // `beforeNss` receives the module between the two. The model needs the slice cycles that
     // only the PrefetchInputs (stream-schedule) pipeline annotates: with another prefetch
     // algorithm, kept loads stay without a comparison.
@@ -673,46 +676,54 @@ struct TORQLowerExecutableTargetPass
         });
     }
 
-    // The functions where EliminateRedundantLramLoads kept loads across slice loops. Clears
-    // the mark.
-    SmallVector<func::FuncOp> takeSliceLoopLoadsReused() {
-        SmallVector<func::FuncOp> funcOps;
+    // The names of the functions EliminateRedundantLramLoads marked with `attr`. Clears the
+    // mark.
+    SmallVector<std::string> takeMarked(StringRef attr) {
+        SmallVector<std::string> names;
         for (auto funcOp : getOperation().getOps<func::FuncOp>())
-            if (funcOp->removeAttr(kSliceLoopLoadsReusedAttr))
-                funcOps.push_back(funcOp);
-        return funcOps;
+            if (funcOp->removeAttr(attr))
+                names.push_back(funcOp.getSymName().str());
+        return names;
     }
 
-    // Run the NSS passes without loads kept across slice loops on the copy of `funcOp` in
-    // `beforeNss`, and replace `funcOp` with it when the NSS stream model (the one
-    // PrefetchInputs schedules with) predicts it faster. A kept buffer takes the LRAM
-    // PrefetchInputs would load the next tile into, so the copy can be faster despite moving
-    // more bytes. The NSS passes only change the function they run on.
-    void keepFasterOfSliceLoopReuse(func::FuncOp funcOp, ModuleOp beforeNss) {
-        auto copy = beforeNss.lookupSymbol<func::FuncOp>(funcOp.getSymName());
-        if (!copy)
+    // Run the NSS passes with `sharing` and `prefetchRoom` on a copy of function `name` from
+    // `beforeNss`, and replace the function with it when the NSS stream model (the one
+    // PrefetchInputs schedules with) predicts it faster. A buffer kept for a later load takes
+    // the LRAM PrefetchInputs would load the next tile into, so the copy can be faster despite
+    // moving more bytes: without loads kept across slice loops (InputsAndOutputs sharing), or
+    // with every kept buffer leaving room for the largest one (prefetchRoom). The NSS passes
+    // only change the function they run on.
+    void keepFasterVariant(
+        StringRef name, ModuleOp beforeNss, SliceBufferSharing sharing, bool prefetchRoom
+    ) {
+        OwningOpRef<ModuleOp> variant = beforeNss.clone();
+        auto funcOp = getOperation().lookupSymbol<func::FuncOp>(name);
+        auto copy = variant->lookupSymbol<func::FuncOp>(name);
+        if (!funcOp || !copy)
             return;
         PassManager pm(getOperation().getContext(), func::FuncOp::getOperationName());
         addNssFuncPassesUpToAssignLramAddresses(
-            pm, false, /*isRealPipeline=*/true, 100, SliceBufferSharing::InputsAndOutputs
+            pm, false, /*isRealPipeline=*/true, 100, sharing, prefetchRoom
         );
         if (failed(mlir::applyPassManagerCLOptions(pm)))
             return;
-        Attempt without = holdingDiagnostics([&] { return pm.run(copy); });
-        if (failed(without.result))
+        Attempt attempt = holdingDiagnostics([&] { return pm.run(copy); });
+        if (failed(attempt.result))
             return;
-        const int64_t reuseCycles = simulateStream(funcOp);
+        const int64_t keptCycles = simulateStream(funcOp);
         const int64_t cycles = simulateStream(copy);
         LLVM_DEBUG(
-            llvm::dbgs() << funcOp.getSymName() << ": predicted cycles with loads kept across "
-                         << "slice loops " << reuseCycles << ", without " << cycles << "\n"
+            llvm::dbgs() << name << ": predicted cycles " << keptCycles << ", with sharing "
+                         << static_cast<int>(sharing) << " and prefetch room " << prefetchRoom
+                         << " " << cycles << "\n"
         );
-        if (cycles >= reuseCycles)
+        if (cycles >= keptCycles)
             return;
         copy->removeAttr(kSliceLoopLoadsReusedAttr);
+        copy->removeAttr(kPrefetchRoomDiffersAttr);
         OpBuilder(funcOp).clone(*copy.getOperation());
         funcOp.erase();
-        emitDiagnostics(without);
+        emitDiagnostics(attempt);
     }
 
     // Run TileAndFuse on one function at a time. With several exports, the export that loads the
@@ -751,10 +762,11 @@ struct TORQLowerExecutableTargetPass
     // TileAndFuse picked its tiles without it, so on rare occasions LRAM planning then fails.
     // Only the real planner can tell, so in that case run again from the same IR with less
     // sharing. Loads kept across slice loops and shared outputs are what add residency, so
-    // drop them first, in that order, and keep the shared inputs, which save LRAM. Loads kept
-    // across slice loops can also cost prefetch overlap, so with stream-schedule prefetching,
-    // each function that kept some is also lowered without them, and the faster version is
-    // kept.
+    // drop them first, in that order, and keep the shared inputs, which save LRAM. Kept loads
+    // can also cost prefetch overlap, so with stream-schedule prefetching, each function that
+    // kept loads across slice loops is also lowered without them, each function where a kept
+    // buffer leaves less room than the largest buffer is also lowered with that room, and the
+    // faster version is kept (keepFasterVariant).
     LogicalResult runAfterTileAndFuse(RunPipelineFn runPipeline) {
         ModuleOp moduleOp = getOperation();
         OwningOpRef<ModuleOp> original = moduleOp.clone();
@@ -779,9 +791,18 @@ struct TORQLowerExecutableTargetPass
             if (failed(attempt.result))
                 return failure();
 
-            for (func::FuncOp funcOp : takeSliceLoopLoadsReused())
-                if (beforeNss)
-                    keepFasterOfSliceLoopReuse(funcOp, *beforeNss);
+            SmallVector<std::string> reused = takeMarked(kSliceLoopLoadsReusedAttr);
+            SmallVector<std::string> roomDiffers = takeMarked(kPrefetchRoomDiffersAttr);
+            if (beforeNss) {
+                for (StringRef name : reused)
+                    keepFasterVariant(
+                        name, *beforeNss, SliceBufferSharing::InputsAndOutputs, false
+                    );
+                for (StringRef name : roomDiffers)
+                    keepFasterVariant(
+                        name, *beforeNss, SliceBufferSharing::InputsAndOutputsAcrossLoops, true
+                    );
+            }
 
             return runPipeline(addNssPostAssignLramAddressesPasses);
         }

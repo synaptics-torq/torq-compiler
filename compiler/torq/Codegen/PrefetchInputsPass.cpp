@@ -22,7 +22,10 @@
 //
 // A schedule the real allocator places without swaps is kept. If none does (the
 // input order itself is over LRAM), every schedule is priced after allocation, swaps
-// included, and the fastest is kept if it beats the input order. A schedule that needs
+// included, and the fastest is kept if it beats the input order. The input order is
+// priced as it is, with the PrefetchConstantLoads moves, and with staggered slice waits:
+// each slice program waited for only when its slice is needed again
+// (staggerSliceWaits), so the slices of consecutive tiles overlap. A schedule that needs
 // swaps is built again with the safe-prefetch test: a load goes early only if the rest
 // of the input order, played on a copy of the LRAM addresses, still places as well.
 //
@@ -77,77 +80,20 @@ static llvm::cl::opt<bool> clListSafePrefetch(
     llvm::cl::init(true)
 );
 
+static llvm::cl::opt<bool> clStaggerSliceWaits(
+    "torq-stagger-slice-waits",
+    llvm::cl::desc("also price the input order with each slice program waited for only when its "
+                   "slice is needed again (staggerSliceWaits), so that a slice loads and starts "
+                   "its next program while the other slices still run"),
+    llvm::cl::init(true)
+);
+
 static llvm::cl::opt<int> clListUrgentStarts(
     "torq-list-urgent-starts",
     llvm::cl::desc("loads for this many upcoming programs may use the full cap"), llvm::cl::init(4)
 );
 
 namespace {
-
-/// The element range of its base buffer that a memref view covers, or the whole
-/// buffer when the layout is not static.
-struct Extent {
-    Value base;
-    int64_t lo = 0, hi = std::numeric_limits<int64_t>::max();
-};
-
-Extent extentOf(Value view) {
-    Extent e;
-    e.base = resolveMemRefBase(view);
-    auto type = dyn_cast<MemRefType>(view.getType());
-    if (!type || !type.hasStaticShape()) {
-        return e;
-    }
-    SmallVector<int64_t> strides;
-    int64_t offset;
-    if (failed(type.getStridesAndOffset(strides, offset)) || ShapedType::isDynamic(offset)) {
-        return e;
-    }
-    int64_t hi = offset;
-    for (auto [size, stride] : llvm::zip(type.getShape(), strides)) {
-        if (ShapedType::isDynamic(stride) || stride < 0) {
-            return e;
-        }
-        if (size == 0) {
-            return e;
-        }
-        hi += (size - 1) * stride;
-    }
-    e.lo = offset;
-    e.hi = hi;
-    return e;
-}
-
-bool overlaps(const Extent &a, const Extent &b) {
-    return a.base == b.base && a.lo <= b.hi && b.lo <= a.hi;
-}
-
-struct Access {
-    Extent extent;
-    bool write;
-};
-
-/// What a program touches in LRAM, from its start_program.
-SmallVector<Access> programAccesses(torq_hl::StartProgramOp startOp) {
-    SmallVector<Access> accesses;
-    std::optional<ArrayAttr> kinds = startOp.getArgAccesses();
-    for (auto [i, arg] : llvm::enumerate(startOp.getArgs())) {
-        if (!isa<MemRefType>(arg.getType())) {
-            continue;
-        }
-        bool write = true;
-        if (kinds && i < kinds->size()) {
-            if (auto kind = dyn_cast<torq_hl::ArgAccessBitfieldAttr>((*kinds)[i])) {
-                write = bitEnumContainsAny(kind.getValue(), torq_hl::ArgAccessBitfield::Write);
-            }
-        }
-        accesses.push_back({extentOf(arg), write});
-    }
-    for (Value code : startOp.getCodeSections()) {
-        accesses.push_back({extentOf(code), false});
-    }
-    return accesses;
-}
 
 torq_hl::CreateInvocationOp invocationOf(torq_hl::StartProgramOp startOp) {
     return startOp.getInvocation().getDefiningOp<torq_hl::CreateInvocationOp>();
@@ -1007,8 +953,9 @@ bool beatsOutcome(const AllocOutcome &schedule, const AllocOutcome &baseline) {
     return schedule.ok && (!baseline.ok || schedule.simulatedMakespan < baseline.simulatedMakespan);
 }
 
-/// The cost of the input order after allocation, as it is or with the PrefetchConstantLoads
-/// moves, whichever is faster: the cost a schedule has to beat.
+/// The cost of the input order after allocation, as it is, with the PrefetchConstantLoads moves
+/// or with staggered slice waits (staggerSliceWaits), whichever is fastest: the cost a schedule
+/// has to beat.
 struct InputOrderBaseline {
     AllocOutcome best;
     SmallVector<Operation *> movedOrder; // empty when the input order is kept as it is
@@ -1023,16 +970,44 @@ struct InputOrderBaseline {
         SmallVector<Operation *> order = constantLoadsOrder(funcOp, &moved, poolSize);
         if (order.empty() || llvm::equal(order, inputOrder)) {
             LLVM_DEBUG(llvm::dbgs() << "[prefetch] input order: no constant-load moves\n");
-            return;
         }
-        LLVM_DEBUG(
-            llvm::dbgs() << "[prefetch] input order with constant-load moves: " << cyclesText(moved)
-                         << " cyc\n"
-        );
-        if (beatsOutcome(moved, best)) {
-            best = moved;
+        else {
+            LLVM_DEBUG(
+                llvm::dbgs() << "[prefetch] input order with constant-load moves: "
+                             << cyclesText(moved) << " cyc\n"
+            );
+            keepIfFaster(moved, std::move(order));
+        }
+        if (clStaggerSliceWaits) {
+            keepStaggeredWaitsIfFaster(funcOp, inputOrder, poolSize);
+        }
+    }
+
+  private:
+    void keepIfFaster(const AllocOutcome &outcome, SmallVector<Operation *> order) {
+        if (beatsOutcome(outcome, best)) {
+            best = outcome;
             movedOrder = std::move(order);
         }
+    }
+
+    /// Prices the input order with staggered slice waits; puts the input order back.
+    void keepStaggeredWaitsIfFaster(
+        FunctionOpInterface funcOp, ArrayRef<Operation *> inputOrder, int64_t poolSize
+    ) {
+        Block &block = funcOp.getFunctionBody().front();
+        if (!staggerSliceWaits(block, poolSize - HwInfo::nss_max_program_size * 2)) {
+            return;
+        }
+        SmallVector<Operation *> order =
+            llvm::map_to_vector(block, [](Operation &op) { return &op; });
+        AllocOutcome staggered = measureRealAllocation(funcOp, poolSize);
+        applyOrderToBlock(inputOrder);
+        LLVM_DEBUG(
+            llvm::dbgs() << "[prefetch] input order with staggered slice waits: "
+                         << cyclesText(staggered) << " cyc\n"
+        );
+        keepIfFaster(staggered, std::move(order));
     }
 };
 

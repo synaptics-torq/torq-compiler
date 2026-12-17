@@ -1,5 +1,6 @@
 // RUN: iree-opt %s --split-input-file --torq-hw=SL2610 --pass-pipeline="builtin.module(func.func(torq-eliminate-redundant-lram-loads{mode=across-slice-loops}))" | FileCheck %s
 // RUN: iree-opt %s --split-input-file --torq-hw=SL2610 --pass-pipeline="builtin.module(func.func(torq-eliminate-redundant-lram-loads{mode=block-and-tag-slice-loops}))" | FileCheck %s --check-prefix=TAG
+// RUN: iree-opt %s --split-input-file --torq-hw=SL2610 --pass-pipeline="builtin.module(func.func(torq-eliminate-redundant-lram-loads{mode=block-and-tag-slice-loops prefetch-room=true}))" | FileCheck %s --check-prefix=ROOM
 
 // Each function loads the same weight columns twice, as two unrolled slice loops (torq.slice_loop_id)
 // do. The stores read the loaded buffers back to XRAM.
@@ -145,5 +146,181 @@ func.func @tag(%w: memref<8x32xbf16>, %b: memref<16xbf16>, %o: memref<8x32xbf16>
     scf.forall.in_parallel {
     }
   }
+  return
+}
+
+// -----
+
+#lram = #torq_hl<enc mem_space = lram>
+
+// The second slice loop loads, on each slice, what the first one loaded: the AcrossSliceLoops run
+// will keep these loads (2 x 200000 bytes) from the first loop on. Before the unroll, the LRAM-size
+// guard counts them as in use, and keeps room for the largest buffer (the bias, 100000 bytes) to
+// be loaded ahead: the bias loaded before and after the loops is not kept across them.
+
+// TAG-LABEL: func.func @no_reuse_across_repeating_slice_loops
+// TAG:         torq_hl.load %arg0
+// TAG:         scf.forall
+// TAG:         scf.forall
+// TAG:         torq_hl.load %arg0
+func.func @no_reuse_across_repeating_slice_loops(%b: memref<50000xbf16>, %w: memref<200000xbf16>, %o: memref<200000xbf16>, %ob: memref<100000xbf16>) {
+  %c0 = memref.alloc() : memref<50000xbf16, #lram>
+  torq_hl.load %b : memref<50000xbf16> to %c0 : memref<50000xbf16, #lram> {element_size_bytes = 100000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb0 = memref.subview %ob[0] [50000] [1] : memref<100000xbf16> to memref<50000xbf16, strided<[1]>>
+  torq_hl.store %c0 : memref<50000xbf16, #lram> to %sb0 : memref<50000xbf16, strided<[1]>> {element_size_bytes = 100000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  scf.forall (%i) = (0) to (200000) step (100000) {
+    %s = memref.subview %w[%i] [100000] [1] : memref<200000xbf16> to memref<100000xbf16, strided<[1], offset: ?>>
+    %a = memref.alloc() : memref<100000xbf16, #lram>
+    torq_hl.load %s : memref<100000xbf16, strided<[1], offset: ?>> to %a : memref<100000xbf16, #lram> {element_size_bytes = 200000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+    %so = memref.subview %o[%i] [100000] [1] : memref<200000xbf16> to memref<100000xbf16, strided<[1], offset: ?>>
+    torq_hl.store %a : memref<100000xbf16, #lram> to %so : memref<100000xbf16, strided<[1], offset: ?>> {element_size_bytes = 200000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+    scf.forall.in_parallel {
+    }
+  }
+  scf.forall (%i) = (0) to (200000) step (100000) {
+    %s = memref.subview %w[%i] [100000] [1] : memref<200000xbf16> to memref<100000xbf16, strided<[1], offset: ?>>
+    %a = memref.alloc() : memref<100000xbf16, #lram>
+    torq_hl.load %s : memref<100000xbf16, strided<[1], offset: ?>> to %a : memref<100000xbf16, #lram> {element_size_bytes = 200000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+    %so = memref.subview %o[%i] [100000] [1] : memref<200000xbf16> to memref<100000xbf16, strided<[1], offset: ?>>
+    torq_hl.store %a : memref<100000xbf16, #lram> to %so : memref<100000xbf16, strided<[1], offset: ?>> {element_size_bytes = 200000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+    scf.forall.in_parallel {
+    }
+  }
+  %c1 = memref.alloc() : memref<50000xbf16, #lram>
+  torq_hl.load %b : memref<50000xbf16> to %c1 : memref<50000xbf16, #lram> {element_size_bytes = 100000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb1 = memref.subview %ob[50000] [50000] [1] : memref<100000xbf16> to memref<50000xbf16, strided<[1], offset: 50000>>
+  torq_hl.store %c1 : memref<50000xbf16, #lram> to %sb1 : memref<50000xbf16, strided<[1], offset: 50000>> {element_size_bytes = 100000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  return
+}
+
+// -----
+
+#lram = #torq_hl<enc mem_space = lram>
+
+// The same with small buffers: the bias fits next to the loads the AcrossSliceLoops run will
+// keep, and is kept across the loops.
+
+// TAG-LABEL: func.func @reuse_across_repeating_slice_loops
+// TAG:         torq_hl.load %arg0
+// TAG-NOT:     torq_hl.load %arg0
+// TAG:         return
+func.func @reuse_across_repeating_slice_loops(%b: memref<16xbf16>, %w: memref<8x32xbf16>, %o: memref<8x32xbf16>, %ob: memref<2x16xbf16>) {
+  %c0 = memref.alloc() : memref<16xbf16, #lram>
+  torq_hl.load %b : memref<16xbf16> to %c0 : memref<16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb0 = memref.subview %ob[0, 0] [1, 16] [1, 1] : memref<2x16xbf16> to memref<16xbf16, strided<[1]>>
+  torq_hl.store %c0 : memref<16xbf16, #lram> to %sb0 : memref<16xbf16, strided<[1]>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[32, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[32, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  %c1 = memref.alloc() : memref<16xbf16, #lram>
+  torq_hl.load %b : memref<16xbf16> to %c1 : memref<16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb1 = memref.subview %ob[1, 0] [1, 16] [1, 1] : memref<2x16xbf16> to memref<16xbf16, strided<[1], offset: 16>>
+  torq_hl.store %c1 : memref<16xbf16, #lram> to %sb1 : memref<16xbf16, strided<[1], offset: 16>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  return
+}
+
+// -----
+
+#lram = #torq_hl<enc mem_space = lram>
+
+// The slice loops load different columns: none of their loads can be kept, and the bias is kept
+// across them.
+
+// TAG-LABEL: func.func @reuse_across_other_slice_loops
+// TAG:         torq_hl.load %arg0
+// TAG-NOT:     torq_hl.load %arg0
+// TAG:         return
+func.func @reuse_across_other_slice_loops(%b: memref<16xbf16>, %w: memref<8x64xbf16>, %o: memref<8x32xbf16>, %ob: memref<2x16xbf16>) {
+  %c0 = memref.alloc() : memref<16xbf16, #lram>
+  torq_hl.load %b : memref<16xbf16> to %c0 : memref<16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb0 = memref.subview %ob[0, 0] [1, 16] [1, 1] : memref<2x16xbf16> to memref<16xbf16, strided<[1]>>
+  torq_hl.store %c0 : memref<16xbf16, #lram> to %sb0 : memref<16xbf16, strided<[1]>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w[0, %i] [8, 16] [1, 1] : memref<8x64xbf16> to memref<8x16xbf16, strided<[64, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[64, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 128>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  %w1 = memref.subview %w[0, 32] [8, 32] [1, 1] : memref<8x64xbf16> to memref<8x32xbf16, strided<[64, 1], offset: 32>>
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w1[0, %i] [8, 16] [1, 1] : memref<8x32xbf16, strided<[64, 1], offset: 32>> to memref<8x16xbf16, strided<[64, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[64, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 128>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  %c1 = memref.alloc() : memref<16xbf16, #lram>
+  torq_hl.load %b : memref<16xbf16> to %c1 : memref<16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb1 = memref.subview %ob[1, 0] [1, 16] [1, 1] : memref<2x16xbf16> to memref<16xbf16, strided<[1], offset: 16>>
+  torq_hl.store %c1 : memref<16xbf16, #lram> to %sb1 : memref<16xbf16, strided<[1], offset: 16>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  return
+}
+
+// -----
+
+#lram = #torq_hl<enc mem_space = lram>
+
+// The slice loops repeat their loads, but these save less than 10% of the DMA-in bytes: the
+// AcrossSliceLoops run will keep none of them, so no LRAM is reserved for them, and the large
+// bias (300000 bytes) is kept across the loops. It then leaves less LRAM free than its own size,
+// so the function is marked for a comparison with prefetch-room, which loads the bias again.
+
+// TAG-LABEL: func.func @reuse_when_slice_loop_reserves_save_little
+// TAG-SAME:    attributes {torq.prefetch_room_differs}
+// TAG:         torq_hl.load %arg0
+// TAG-NOT:     torq_hl.load %arg0
+// TAG:         return
+
+// ROOM-LABEL: func.func @reuse_when_slice_loop_reserves_save_little
+// ROOM-NOT:     torq.prefetch_room_differs
+// ROOM:         torq_hl.load %arg0
+// ROOM:         torq_hl.load %arg0
+func.func @reuse_when_slice_loop_reserves_save_little(%b: memref<150000xbf16>, %w: memref<8x32xbf16>, %o: memref<8x32xbf16>, %ob: memref<2x150000xbf16>) {
+  %c0 = memref.alloc() : memref<150000xbf16, #lram>
+  torq_hl.load %b : memref<150000xbf16> to %c0 : memref<150000xbf16, #lram> {element_size_bytes = 300000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb0 = memref.subview %ob[0, 0] [1, 150000] [1, 1] : memref<2x150000xbf16> to memref<150000xbf16, strided<[1]>>
+  torq_hl.store %c0 : memref<150000xbf16, #lram> to %sb0 : memref<150000xbf16, strided<[1]>> {element_size_bytes = 300000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[32, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  scf.forall (%i) = (0) to (32) step (16) {
+    %s = memref.subview %w[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    %a = memref.alloc() : memref<8x16xbf16, #lram>
+    torq_hl.load %s : memref<8x16xbf16, strided<[32, 1], offset: ?>> to %a : memref<8x16xbf16, #lram> {element_size_bytes = 32 : i64, input_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    %so = memref.subview %o[0, %i] [8, 16] [1, 1] : memref<8x32xbf16> to memref<8x16xbf16, strided<[32, 1], offset: ?>>
+    torq_hl.store %a : memref<8x16xbf16, #lram> to %so : memref<8x16xbf16, strided<[32, 1], offset: ?>> {element_size_bytes = 32 : i64, output_strides_bytes = array<i64: 64>, shape = array<i64: 8>}
+    scf.forall.in_parallel {
+    }
+  }
+  %c1 = memref.alloc() : memref<150000xbf16, #lram>
+  torq_hl.load %b : memref<150000xbf16> to %c1 : memref<150000xbf16, #lram> {element_size_bytes = 300000 : i64, input_strides_bytes = array<i64>, shape = array<i64>}
+  %sb1 = memref.subview %ob[1, 0] [1, 150000] [1, 1] : memref<2x150000xbf16> to memref<150000xbf16, strided<[1], offset: 150000>>
+  torq_hl.store %c1 : memref<150000xbf16, #lram> to %sb1 : memref<150000xbf16, strided<[1], offset: 150000>> {element_size_bytes = 300000 : i64, output_strides_bytes = array<i64>, shape = array<i64>}
   return
 }

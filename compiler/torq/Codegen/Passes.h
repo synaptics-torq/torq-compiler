@@ -114,8 +114,17 @@ inline constexpr llvm::StringLiteral kSliceLoopLoadsReusedAttr = "torq.slice_loo
 // each function that keeps some a second time without them, which costs compile time.
 inline constexpr int64_t kMinSliceLoopReuseSavedPercent = 10;
 
-std::unique_ptr<InterfacePass<FunctionOpInterface>>
-createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode = RedundantLramLoadsMode::Block);
+// Unit attribute a BlockAndTagSliceLoops run without prefetchRoom sets on a function
+// where a kept buffer leaves less LRAM free than the largest buffer of its block: with
+// stream-schedule prefetching, TORQLowerExecutableTarget lowers it a second time with
+// prefetchRoom, and keeps the faster version.
+inline constexpr llvm::StringLiteral kPrefetchRoomDiffersAttr = "torq.prefetch_room_differs";
+
+// With `prefetchRoom`, every buffer kept for a later load leaves room for the largest buffer of
+// its block, so that the next tile can be loaded while the slices compute.
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createEliminateRedundantLramLoadsPass(
+    RedundantLramLoadsMode mode = RedundantLramLoadsMode::Block, bool prefetchRoom = false
+);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createMergeEmptyTensorPairsPass();
 

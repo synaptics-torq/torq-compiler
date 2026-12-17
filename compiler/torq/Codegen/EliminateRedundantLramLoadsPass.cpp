@@ -50,7 +50,12 @@
 // body has its own view ops). The loads of the slices of one forall are never
 // merged, and untagged loads are left to the first run. It removes the tags. It
 // keeps loads across slice loops only when they save at least
-// kMinSliceLoopReuseSavedPercent of the function's DMA-in bytes.
+// kMinSliceLoopReuseSavedPercent of the function's DMA-in bytes. To leave it the LRAM
+// it needs, the LRAM-size guard of the first run counts the loads it will keep as in use
+// (findSliceLoopReserves): e.g. a matmul sliced along M then keeps the row halves that
+// the slices reload for every column tile, rather than a weight tile from one row tile
+// to the next. When these loads save less than kMinSliceLoopReuseSavedPercent, the second
+// run keeps none of them, so the first run reserves nothing.
 
 #include "PassesDetail.h"
 
@@ -215,8 +220,9 @@ static void tagSliceLoopLoads(FunctionOpInterface funcOp) {
 
 // True when `a` and `b` are the same value, or are computed by equivalent pure ops (views,
 // index arithmetic, constants) from the same values.
-static bool sameSource(Value a, Value b, int depth = 0) {
-    if (a == b)
+// With `ivs`, the first induction variable in `a` stands for the second one in `b`.
+static bool sameSource(Value a, Value b, std::pair<Value, Value> ivs = {}, int depth = 0) {
+    if (a == b || (ivs.first && a == ivs.first && b == ivs.second))
         return true;
     Operation *defA = a.getDefiningOp();
     Operation *defB = b.getDefiningOp();
@@ -229,9 +235,118 @@ static bool sameSource(Value a, Value b, int depth = 0) {
     if (!isPure(defA))
         return false;
     return OperationEquivalence::isEquivalentTo(
-        defA, defB, [&](Value x, Value y) { return success(sameSource(x, y, depth + 1)); },
+        defA, defB, [&](Value x, Value y) { return success(sameSource(x, y, ivs, depth + 1)); },
         /*markEquivalent=*/nullptr, OperationEquivalence::IgnoreLocations
     );
+}
+
+// The loads of the body of `loop` that depend on its induction variable (see tagSliceLoopLoads).
+static SmallVector<torq_hl::LoadOp> perSliceLoads(scf::ForallOp loop) {
+    Block *body = loop.getBody();
+    Value iv = loop.getInductionVar(0);
+    return llvm::filter_to_vector(body->getOps<torq_hl::LoadOp>(), [&](torq_hl::LoadOp load) {
+        return dependsOn(load.getInput(), iv, body);
+    });
+}
+
+// The bytes a load moves.
+static int64_t loadBytes(torq_hl::LoadOp load) {
+    int64_t bytes = load.getElementSizeBytes();
+    for (int64_t size : load.getShape())
+        bytes *= size;
+    return bytes;
+}
+
+// The DMA-in bytes of `funcOp`. The loads of slice program code are left out: they still have
+// their reserved size here, which torq-size-slice-code-sections later shrinks to the compiled
+// code's.
+static int64_t dmaInBytes(FunctionOpInterface funcOp) {
+    int64_t total = 0;
+    funcOp->walk([&](torq_hl::LoadOp load) {
+        if (!getViewBase(load.getInput()).getDefiningOp<torq_hl::CreateInvocationOp>())
+            total += loadBytes(load);
+    });
+    return total;
+}
+
+// LRAM that the AcrossSliceLoops run will need: `bytes` kept from slice loop `from` to `to`,
+// which then doesn't load `savedBytes`.
+struct SliceLoopReserve {
+    Operation *from;
+    Operation *to;
+    int64_t bytes = 0;
+    int64_t savedBytes = 0;
+};
+
+// The per-slice loads of `loop` that read, on each slice, the same data as one of `earlier`:
+// after the unroll, the AcrossSliceLoops run can keep them from `earlier` on.
+static SliceLoopReserve repeatedLoads(scf::ForallOp loop, scf::ForallOp earlier) {
+    SliceLoopReserve reserve{earlier, loop};
+    if (loop.getStaticLowerBound() != earlier.getStaticLowerBound() ||
+        loop.getStaticUpperBound() != earlier.getStaticUpperBound() ||
+        loop.getStaticStep() != earlier.getStaticStep())
+        return reserve;
+    std::pair<Value, Value> ivs{loop.getInductionVar(0), earlier.getInductionVar(0)};
+    SmallVector<torq_hl::LoadOp> earlierLoads = perSliceLoads(earlier);
+    int64_t tripCount =
+        (loop.getStaticUpperBound()[0] - loop.getStaticLowerBound()[0]) / loop.getStaticStep()[0];
+    for (torq_hl::LoadOp load : perSliceLoads(loop)) {
+        if (llvm::any_of(earlierLoads, [&](torq_hl::LoadOp other) {
+                return load.getOutput().getType() == other.getOutput().getType() &&
+                       sameLoadShape(load, other) &&
+                       sameSource(load.getInput(), other.getInput(), ivs);
+            })) {
+            reserve.bytes +=
+                tripCount * getEncodedTotalSizeBytes(cast<MemRefType>(load.getOutput().getType()));
+            reserve.savedBytes += tripCount * loadBytes(load);
+        }
+    }
+    return reserve;
+}
+
+// The LRAM to reserve in `block` for the loads the AcrossSliceLoops run will keep: for each slice
+// loop, the per-slice loads that repeat those of one of the few slice loops before it, from that
+// loop on.
+static SmallVector<SliceLoopReserve> findSliceLoopReserves(Block &block) {
+    constexpr size_t kMaxCompared = 4;
+    SmallVector<scf::ForallOp> previous;
+    SmallVector<SliceLoopReserve> reserves;
+    for (auto forallOp : block.getOps<scf::ForallOp>()) {
+        if (forallOp.getRank() != 1 || perSliceLoads(forallOp).empty())
+            continue;
+        for (scf::ForallOp earlier : llvm::reverse(ArrayRef(previous).take_back(kMaxCompared))) {
+            SliceLoopReserve reserve = repeatedLoads(forallOp, earlier);
+            if (reserve.bytes) {
+                reserves.push_back(reserve);
+                break;
+            }
+        }
+        previous.push_back(forallOp);
+    }
+    return reserves;
+}
+
+// The reserves of each of `blocks` (findSliceLoopReserves), or none when the loads they keep save
+// less than kMinSliceLoopReuseSavedPercent of the DMA-in bytes of `funcOp`: the AcrossSliceLoops
+// run then keeps no load (sliceLoopReusesWorthIt), and the reserved LRAM would be lost.
+static SmallVector<SmallVector<SliceLoopReserve>>
+findSliceLoopReservesWorthIt(FunctionOpInterface funcOp, ArrayRef<Block *> blocks) {
+    SmallVector<SmallVector<SliceLoopReserve>> reserves;
+    int64_t saved = 0;
+    for (Block *block : blocks) {
+        reserves.push_back(findSliceLoopReserves(*block));
+        for (const SliceLoopReserve &reserve : reserves.back())
+            saved += reserve.savedBytes;
+    }
+    int64_t total = dmaInBytes(funcOp);
+    LLVM_DEBUG(
+        llvm::dbgs() << "EliminateRedundantLramLoads: slice loop reserves would save " << saved
+                     << " of " << total << " DMA-in bytes\n"
+    );
+    if (saved * 100 < kMinSliceLoopReuseSavedPercent * total)
+        for (SmallVector<SliceLoopReserve> &blockReserves : reserves)
+            blockReserves.clear();
+    return reserves;
 }
 
 // A candidate reuse: `load`'s destination `dst` can be replaced by the already
@@ -241,6 +356,15 @@ struct ReuseCandidate {
     torq_hl::LoadOp load;
     Value keep;
     Value dst;
+};
+
+// The LRAM-size guard of one block (see filterByLramSize).
+struct LramGuard {
+    int64_t lramSize;                    // the usable LRAM; non-positive: no guard
+    ArrayRef<SliceLoopReserve> reserves; // LRAM the AcrossSliceLoops run will need
+    bool prefetchRoom = false;           // every kept buffer leaves room for the largest one
+    // Set when a kept buffer leaves less than that room (prefetchRoom off).
+    bool roomDiffers = false;
 };
 
 // The bytes an LRAM buffer occupies over its live interval [begin, end] in
@@ -320,8 +444,12 @@ struct LramOccupancyTree {
 // it stays swappable there. Large buffers whose reuse spans other large operands
 // raise the peak and are left to stream (reloaded), matching the address
 // allocator's own reload from the source.
+// A buffer kept over the LRAM reserved for the AcrossSliceLoops run, or any kept buffer with
+// `guard.prefetchRoom`, must leave room for the largest buffer of the block: the next tile's
+// operand can then still be loaded while the slices compute.
 static SmallVector<ReuseCandidate>
-filterByLramSize(Block &block, ArrayRef<ReuseCandidate> candidates, int64_t lramSize) {
+filterByLramSize(Block &block, ArrayRef<ReuseCandidate> candidates, LramGuard &guard) {
+    const int64_t lramSize = guard.lramSize;
     // Index every op and collect the LRAM buffers allocated in the block.
     llvm::DenseMap<Operation *, int> idx;
     SmallVector<memref::AllocOp> lramAllocs;
@@ -346,8 +474,24 @@ filterByLramSize(Block &block, ArrayRef<ReuseCandidate> candidates, int64_t lram
         intervals[alloc.getResult()] = {begin, end, size};
         occ.rangeAdd(begin, end, size);
     }
+    // The buffers a slice loop body allocates are not tracked here: a reserve ends before the
+    // loop that keeps it, where it would count twice in a chain of reserves.
+    SmallVector<std::pair<int, int>> reserved;
+    for (const SliceLoopReserve &reserve : guard.reserves) {
+        reserved.push_back({idx[reserve.from], idx[reserve.to] - 1});
+        occ.rangeAdd(reserved.back().first, reserved.back().second, reserve.bytes);
+    }
 
     int64_t ceiling = std::max<int64_t>(lramSize, occ.peak());
+    int64_t largest = 0;
+    for (auto &entry : intervals)
+        largest = std::max(largest, entry.second.size);
+    auto ceilingFor = [&](int begin, int end) {
+        bool leaveRoom = guard.prefetchRoom || llvm::any_of(reserved, [&](std::pair<int, int> r) {
+                             return r.first <= end && begin <= r.second;
+                         });
+        return leaveRoom ? std::min(ceiling, lramSize - largest) : ceiling;
+    };
 
     SmallVector<ReuseCandidate> kept;
     for (const ReuseCandidate &c : candidates) {
@@ -379,7 +523,8 @@ filterByLramSize(Block &block, ArrayRef<ReuseCandidate> candidates, int64_t lram
         occ.rangeAdd(oldEnd + 1, keepInterval.end, keepInterval.size);
         occ.rangeAdd(dstInterval.begin, dstInterval.end, -dstInterval.size);
 
-        if (occ.peak() <= ceiling) {
+        if (occ.peak() <= ceilingFor(oldEnd + 1, keepInterval.end)) {
+            guard.roomDiffers |= occ.peak() > lramSize - largest;
             kept.push_back(c);
         }
         else {
@@ -453,9 +598,10 @@ findSliceLoopResident(torq_hl::LoadOp load, ArrayRef<torq_hl::LoadOp> residents)
 //
 // With `acrossSliceLoops`, only tagged loads are considered, and a load reuses an
 // earlier load of another slice loop that reads the same data (see the file comment).
+// The lramSize filter counts `guard.reserves` as in use (see findSliceLoopReserves).
 static SmallVector<ReuseCandidate> collectReuses(
     Block &block, llvm::DenseMap<Operation *, llvm::DenseSet<unsigned>> &progCache,
-    int64_t lramSize, bool acrossSliceLoops
+    bool acrossSliceLoops, LramGuard &guard
 ) {
     // Whole-block set of written base buffers (used for resident-buffer safety).
     llvm::DenseSet<Value> writtenBases;
@@ -529,32 +675,21 @@ static SmallVector<ReuseCandidate> collectReuses(
     }
 
     // Phase 2: drop reuses that would exceed lramSize.
-    if (lramSize > 0 && !candidates.empty())
-        candidates = filterByLramSize(block, candidates, lramSize);
+    if (guard.lramSize > 0 && !candidates.empty())
+        candidates = filterByLramSize(block, candidates, guard);
     return candidates;
 }
 
-static int64_t loadBytes(torq_hl::LoadOp load) {
-    int64_t bytes = load.getElementSizeBytes();
-    for (int64_t size : load.getShape())
-        bytes *= size;
-    return bytes;
-}
-
-// Whether the loads kept across slice loops save enough of the DMA-in bytes of `funcOp`. Below,
-// the saving is not worth comparing (see TORQLowerExecutableTarget) and the loads are left alone.
-// The loads of slice program code are left out: they still have their reserved size here, which
-// torq-size-slice-code-sections later shrinks to the compiled code's.
+// Whether the loads kept across slice loops save enough of the DMA-in bytes of `funcOp`
+// (dmaInBytes). Below, the saving is not worth comparing (see TORQLowerExecutableTarget) and the
+// loads are left alone.
 static bool
 sliceLoopReusesWorthIt(FunctionOpInterface funcOp, ArrayRef<SmallVector<ReuseCandidate>> reuses) {
-    int64_t saved = 0, total = 0;
+    int64_t saved = 0;
     for (const SmallVector<ReuseCandidate> &blockReuses : reuses)
         for (const ReuseCandidate &c : blockReuses)
             saved += loadBytes(c.load);
-    funcOp->walk([&](torq_hl::LoadOp load) {
-        if (!getViewBase(load.getInput()).getDefiningOp<torq_hl::CreateInvocationOp>())
-            total += loadBytes(load);
-    });
+    int64_t total = dmaInBytes(funcOp);
     LLVM_DEBUG(
         llvm::dbgs() << "EliminateRedundantLramLoads: loads kept across slice loops save " << saved
                      << " of " << total << " DMA-in bytes\n"
@@ -565,9 +700,13 @@ sliceLoopReusesWorthIt(FunctionOpInterface funcOp, ArrayRef<SmallVector<ReuseCan
 class EliminateRedundantLramLoadsPass
     : public impl::EliminateRedundantLramLoadsBase<EliminateRedundantLramLoadsPass> {
   public:
-    explicit EliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode) { this->mode = mode; }
+    EliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode, bool prefetchRoom) {
+        this->mode = mode;
+        this->prefetchRoom = prefetchRoom;
+    }
     EliminateRedundantLramLoadsPass(const EliminateRedundantLramLoadsPass &other) {
         this->mode = other.mode.getValue();
+        this->prefetchRoom = other.prefetchRoom.getValue();
     }
 
     void runOnOperation() override {
@@ -584,10 +723,16 @@ class EliminateRedundantLramLoadsPass
         llvm::DenseMap<Operation *, llvm::DenseSet<unsigned>> progCache;
         bool acrossSliceLoops = mode == RedundantLramLoadsMode::AcrossSliceLoops;
         unsigned total = 0;
+        bool roomDiffers = false;
         SmallVector<SmallVector<ReuseCandidate>> sliceLoopReuses;
-        for (Block *b : blocks) {
+        SmallVector<SmallVector<SliceLoopReserve>> reserves(blocks.size());
+        if (mode == RedundantLramLoadsMode::BlockAndTagSliceLoops)
+            reserves = findSliceLoopReservesWorthIt(funcOp, blocks);
+        for (auto [b, blockReserves] : llvm::zip_equal(blocks, reserves)) {
+            LramGuard guard{lramSize, blockReserves, prefetchRoom};
             SmallVector<ReuseCandidate> reuses =
-                collectReuses(*b, progCache, lramSize, acrossSliceLoops);
+                collectReuses(*b, progCache, acrossSliceLoops, guard);
+            roomDiffers |= guard.roomDiffers;
             if (acrossSliceLoops)
                 sliceLoopReuses.push_back(std::move(reuses));
             else
@@ -599,6 +744,8 @@ class EliminateRedundantLramLoadsPass
 
         if (mode == RedundantLramLoadsMode::BlockAndTagSliceLoops)
             tagSliceLoopLoads(funcOp);
+        if (roomDiffers && mode == RedundantLramLoadsMode::BlockAndTagSliceLoops)
+            funcOp->setAttr(kPrefetchRoomDiffersAttr, UnitAttr::get(funcOp->getContext()));
         if (acrossSliceLoops) {
             funcOp->walk([](torq_hl::LoadOp load) { load->removeAttr(kSliceLoopAttr); });
             if (total)
@@ -612,8 +759,8 @@ class EliminateRedundantLramLoadsPass
 } // namespace
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>>
-createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode) {
-    return std::make_unique<EliminateRedundantLramLoadsPass>(mode);
+createEliminateRedundantLramLoadsPass(RedundantLramLoadsMode mode, bool prefetchRoom) {
+    return std::make_unique<EliminateRedundantLramLoadsPass>(mode, prefetchRoom);
 }
 
 } // namespace mlir::syna::torq

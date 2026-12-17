@@ -1009,7 +1009,10 @@ def EliminateRedundantLramLoads :
                               "for a later across-slice-loops run"),
                    clEnumValN(mlir::syna::torq::RedundantLramLoadsMode::AcrossSliceLoops,
                               "across-slice-loops",
-                              "after the unroll, reuse a tagged load in a later slice loop"))}]>
+                              "after the unroll, reuse a tagged load in a later slice loop"))}]>,
+          Option<"prefetchRoom", "prefetch-room", "bool", /*default=*/"false",
+                 "Keep a buffer for a later load only if it leaves room for the largest buffer of "
+                 "its block, so that the next tile can be loaded while the slices compute">
         ];
         let dependentDialects = [
             "syna::torq_hl::TorqHLDialect"
