@@ -544,7 +544,8 @@ def test_two_stage_verdict_and_bundle(tmp_path):
     assert stage1 == ["--mlir-elide-elementsattrs-if-larger=8", "--torq-show-pass-progress"]
     # Stage 2 (bundle): the bundle set with the crash reproducer, no elision.
     debug = pipe.debug_dir
-    assert stage2 == [*_BUNDLE_FLAGS, f"--mlir-pass-pipeline-crash-reproducer={debug / 'crash-repro.mlir'}"]
+    assert stage2 == [*_BUNDLE_FLAGS, f"--mlir-pass-pipeline-crash-reproducer={debug / 'crash-repro.mlir'}",
+                      "--torq-disable-resource-blob-release"]
     # raw-stderr.txt is the stage-1 full stderr.
     raw = debug / "raw-stderr.txt"
     assert raw.read_text() == stderr
@@ -682,11 +683,14 @@ def test_bisect_classifies_each_onnx_layer(tmp_path, monkeypatch):
     onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]),
               str(pipe.config.model_path))
 
+    layer_options = []
+
     class _StubPipeline:
         """The Erf layer compiles; every other layer asserts."""
 
         def __init__(self, config, remote=None):
             self.config = config
+            layer_options.append(config.compiler_options)
 
         def compile(self):
             if "Erf" not in self.config.model_path.name:
@@ -698,6 +702,9 @@ def test_bisect_classifies_each_onnx_layer(tmp_path, monkeypatch):
     assert [(e["layer"], e["cls"]) for e in diag.bisect] == [
         ("layer_Erf_0", "ok"), ("layer_Div_1", "assert"), ("layer_Softmax_2", "assert"),
     ]
+    assert len(layer_options) == 3
+    for options in layer_options:
+        assert "--torq-disable-resource-blob-release" in options
     assert diag.bisect[0]["message"] is None
     assert diag.bisect[1]["message"].startswith("Assertion")
 

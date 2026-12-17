@@ -340,6 +340,15 @@ _DISPLAY_FLAGS = ("--torq-show-pass-progress", "--mlir-elide-elementsattrs-if-la
 _BUNDLE_FLAGS = ("--mlir-disable-threading", "--mlir-print-ir-after-failure", "--mlir-print-debuginfo")
 
 
+def _crash_repro_flags(path: Path) -> List[str]:
+    """Flags that write a crash reproducer to ``path``.
+
+    The release of unreferenced resource blobs stays off: the reproducer's copy
+    of the input module still references them.
+    """
+    return [f"--mlir-pass-pipeline-crash-reproducer={path}", "--torq-disable-resource-blob-release"]
+
+
 def _add_flags(base: List[str], flags: Tuple[str, ...]) -> List[str]:
     """Append the flags the user did not already pass (in any = form)."""
     opts = list(base)
@@ -773,7 +782,7 @@ def _bisect_layer(pipe, bisect_dir: Path, layer_name: str, layer, onnx,
         chip=pipe.config.chip,
         runtime_hw_type=pipe.config.runtime_hw_type,
         compiler_options=[*_strip_elision(base_options), *_BUNDLE_FLAGS,
-                          f"--mlir-pass-pipeline-crash-reproducer={layer_dir / 'debug' / 'crash-repro.mlir'}"],
+                          *_crash_repro_flags(layer_dir / "debug" / "crash-repro.mlir")],
         timeout=pipe.config.timeout,
     )
     layer_pipe = ModelPipeline(layer_config)
@@ -935,9 +944,9 @@ def _diagnose(pipe, base_options: List[str], probe: bool, bisect: bool) -> Diagn
     # Stage 2 is best effort: whatever artifacts it produced are used.
     stage2_output = None
     if cmd is not None and rc is not None and diagnosis.cls != "memory":
-        crash_repro_flag = f"--mlir-pass-pipeline-crash-reproducer={pipe.debug_dir / 'crash-repro.mlir'}"
         pipe.config.compiler_options = (
-            _add_flags(_strip_elision(base_options), _BUNDLE_FLAGS) + [crash_repro_flag]
+            _add_flags(_strip_elision(base_options), _BUNDLE_FLAGS)
+            + _crash_repro_flags(pipe.debug_dir / "crash-repro.mlir")
         )
         try:
             result = pipe.compile()

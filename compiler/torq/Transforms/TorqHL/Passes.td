@@ -110,6 +110,28 @@ def InlineDenseResources :
 
 }
 
+def ReleaseUnreferencedResourceBlobs :
+    Pass<"torq-release-unreferenced-resource-blobs", "mlir::ModuleOp"> {
+
+  let summary = "Release the data of resource blobs that no attribute references";
+
+  let description = [{
+    Releases the data of the builtin resource blobs that no attribute in the
+    module references anymore, such as the blobs left by the torch-mlir
+    onnx.Constant lowering and by torq-inline-dense-resources. The blob entries
+    stay in the MLIRContext with empty data.
+  }];
+
+  let statistics = [
+    Statistic<"numReleasedBlobs", "released-blobs",
+              "Number of resource blobs whose data was released">
+  ];
+
+  let constructor =
+      "mlir::syna::torq_hl::createReleaseUnreferencedResourceBlobsPass()";
+
+}
+
 def LegacyOnnxQuantization :
     InterfacePass<"torq-legacy-onnx-quantization", "mlir::FunctionOpInterface"> {
 

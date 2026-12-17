@@ -4,6 +4,7 @@ set(sources
     InlineDenseResourcesPass.cpp
     LegacyOnnxQuantizationPass.cpp
     Passes.cpp
+    ReleaseUnreferencedResourceBlobsPass.cpp
     TorqHLOptimizeSegmentationPass.cpp
 )
 

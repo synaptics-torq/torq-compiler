@@ -130,6 +130,10 @@ void buildTorchTransformPassPipeline(OpPassManager &passManager) {
     // See torch-mlir issue #3840 for the upstream dense_resource problem.
     passManager.addPass(createInlineDenseResourcesPass());
 
+    // Release the data of the resource blobs that are no longer referenced, including the ones
+    // left by the onnx.Constant lowering of TorchOnnxToTorch.
+    passManager.addPass(createReleaseUnreferencedResourceBlobsPass());
+
     // Turn shape computations on tensors (onnx.Shape -> Gather -> Mul ...) into
     // scalar index math. With a dynamic dim they would otherwise stay tensor
     // ops whose contents feed a dynamic size, which dispatch formation cannot
