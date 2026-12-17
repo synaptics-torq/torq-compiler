@@ -1,4 +1,5 @@
 // RUN: iree-opt %s --torq-hw=SL2610 --torq-list-cap-percent=2 --pass-pipeline="builtin.module(func.func(torq-prefetch-inputs))" | FileCheck %s
+// RUN: iree-opt %s --torq-hw=SL2610 --torq-list-cap-percent=1 --pass-pipeline="builtin.module(func.func(torq-prefetch-inputs))" | FileCheck %s
 
 // Two tiles of an op sliced over the two slices of SL2610: each tile loads and starts its two
 // slice programs, then waits for both and stores their results. A load takes 1000 cycles and a
@@ -6,7 +7,8 @@
 // slice waits, the wait of slice 1 moves after the load and the start of the next tile's slice 0
 // program, whose load then overlaps the compute of slice 1; the allocator places that order and
 // it is faster than the input order, so it is kept. (With an LRAM cap of 2%, the list schedules
-// are not faster.)
+// are not faster. A cap of 1% gives caps of 0 bytes, 85% and 70% of it rounded down, which are
+// skipped.)
 
 #lram = #torq_hl<enc mem_space = lram>
 

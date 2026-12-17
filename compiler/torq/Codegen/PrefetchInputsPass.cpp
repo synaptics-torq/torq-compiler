@@ -1026,13 +1026,18 @@ bool sameSchedule(const ScheduleCandidate &a, const ScheduleCandidate &b) {
 }
 
 /// Runs listSchedule for `capPercent` of the `usable` LRAM and returns the schedule when it
-/// has all `numOps` ops of the block and a prediction below `inputBar`.
+/// has all `numOps` ops of the block and a prediction below `inputBar`. A cap of no bytes
+/// (e.g. 85% of --torq-list-cap-percent=1, rounded down) holds no buffer: nothing is built.
 std::optional<ScheduleCandidate> buildScheduleCandidate(
     const StreamGraph &graph, size_t numOps, int64_t usable, int64_t capPercent, int64_t inputBar,
     bool safe
 ) {
     ListScheduleParams params;
     params.cap = usable * capPercent / 100;
+    if (params.cap <= 0) {
+        LLVM_DEBUG(llvm::dbgs() << "[prefetch] cap " << capPercent << "%: no LRAM; skipped\n");
+        return std::nullopt;
+    }
     params.prefetchCap = params.cap * clListPrefetchPercent / 100;
     params.urgentStarts = clListUrgentStarts;
     params.safePrefetch = safe;

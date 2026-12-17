@@ -589,7 +589,7 @@ algorithm flag itself.
 | `--torq-prefetch-algorithm` | `auto` | `stream-schedule` (this pass and the tile budgets of section 9), `constant-loads` (`torq-prefetch-constant-loads`), or `none`. `auto` is `stream-schedule` |
 | `--torq-prefetch-tile-budget-percent` | 100 | percent of LRAM the tile-fit probe may use for a loop that is not a matmul, in a function whose constants do not fit in LRAM. FoldConvert uses it too (section 9) |
 | `--torq-prefetch-matmul-tile-budget-percent` | 40 | percent of LRAM for a matmul tile loop in a function whose constants do not fit in LRAM (section 9) |
-| `--torq-list-cap-percent` | 100 | first cap, in % of usable LRAM (then x0.85 and x0.70) |
+| `--torq-list-cap-percent` | 100 | first cap, in % of usable LRAM (then x0.85 and x0.70, rounded down; a cap of 0 bytes is skipped) |
 | `--torq-list-prefetch-percent` | 40 | `prefetchCap`, in % of `cap`, for loads of far programs |
 | `--torq-list-urgent-starts` | 4 | how many upcoming programs count as near |
 | `--torq-list-safe-prefetch` | true | when a schedule needs swaps, build it again with the safe-prefetch test (section 8) |
