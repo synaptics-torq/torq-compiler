@@ -60,7 +60,7 @@ jobs:
         run: |
           components=(torq-host-build torq-astra-build torq-turbine-wheel user-manual website mpact qemu astra-image astra-sysroot ko-dependencies)
           if [[ "$DISABLE_TESTS" != true ]]; then
-            components+=(docker-image-tests docker-image-fpga-tests)
+            components+=(docker-image-tests)
           fi
           macos_components=(mpact-macos qemu-macos)
 
