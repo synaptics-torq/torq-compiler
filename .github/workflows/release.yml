@@ -125,6 +125,59 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  release_localdev_image:
+    name: Publish local development Docker image
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: ./.github/actions/configure-aws-credentials
+        with:
+          forge_config_protected: ${{ vars.FORGE_CONFIG_PROTECTED }}
+          forge_config_wip: ${{ vars.FORGE_CONFIG_WIP }}
+
+      - name: Docker meta (generate tags)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/synaptics-torq/torq-compiler/builder
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.github_token }}
+
+      - name: Publish cached local development image
+        env:
+          MANIFEST: ${{ needs.build.outputs.x86 }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          : "${TAGS:?Docker metadata produced no tags}"
+          image=$(jq -er '.["docker-image-localdev"].image | select(type == "string" and length > 0)' <<< "$MANIFEST")
+          registry=${image%%/*}
+          if [[ ! "$registry" =~ ^[0-9]{12}\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?$ ]]; then
+            echo "::error::Invalid ECR image reference: $image"
+            exit 1
+          fi
+          aws ecr get-login-password --region "${BASH_REMATCH[1]}" | docker login --username AWS --password-stdin "$registry"
+          docker pull "$image"
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker tag "$image" "$tag"
+            docker push "$tag"
+          done <<< "$TAGS"
+
   release_image:
     name: Build and push release Docker image
     needs: [build, prepare_wheels]

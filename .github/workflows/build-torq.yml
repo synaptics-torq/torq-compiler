@@ -58,7 +58,7 @@ jobs:
         env:
           DISABLE_TESTS: ${{ vars.DISABLE_TESTS }}
         run: |
-          components=(torq-host-build torq-astra-build torq-turbine-wheel user-manual website mpact qemu astra-image astra-sysroot ko-dependencies)
+          components=(torq-host-build torq-astra-build torq-turbine-wheel user-manual website mpact qemu astra-image astra-sysroot ko-dependencies docker-image-localdev)
           if [[ "$DISABLE_TESTS" != true ]]; then
             components+=(docker-image-tests)
           fi
