@@ -95,3 +95,48 @@ func.func @collapse_strided(%x: tensor<4x16xbf16, #torq_hl<enc mem_space = lram 
   %loaded = torq_hl.convert out(%e1 : tensor<64xbf16, #torq_hl<enc mem_space = lram>>) in(%collapsed : tensor<64xbf16>) {encoding = #torq_hl<enc mem_space = lram>} -> tensor<64xbf16, #torq_hl<enc mem_space = lram>>
   return %loaded : tensor<64xbf16, #torq_hl<enc mem_space = lram>>
 }
+
+// -----
+
+// The result of the reshape is inserted into an XRAM tensor: FoldConvert applies the reshape to
+// the LRAM tensor, so that the store writes it into the destination instead of a copy doing so.
+
+// CHECK-LABEL: func.func @collapse_inserted
+// CHECK-SAME:      (%[[X:[^:]+]]: tensor<1x8x4x4xi8, #torq_hl<enc mem_space = lram>>
+// CHECK:         %[[C:.+]] = tensor.collapse_shape %[[X]] {{\[\[}}0, 1], [2, 3]]
+// CHECK-SAME:      into tensor<8x16xi8, #torq_hl<enc mem_space = lram>>
+// CHECK:         %[[S:.+]] = torq_hl.convert {{.*}} in(%[[C]] :
+// CHECK:         tensor.insert_slice %[[S]]
+func.func @collapse_inserted(%x: tensor<1x8x4x4xi8, #torq_hl<enc mem_space = lram>>, %dest: tensor<8x20xi8>) -> tensor<8x20xi8> {
+  %e0 = tensor.empty() : tensor<1x8x4x4xi8>
+  %stored = torq_hl.convert out(%e0 : tensor<1x8x4x4xi8>) in(%x : tensor<1x8x4x4xi8, #torq_hl<enc mem_space = lram>>) {encoding = #torq_hl<enc mem_space = xram>} -> tensor<1x8x4x4xi8>
+  %collapsed = tensor.collapse_shape %stored [[0, 1], [2, 3]] : tensor<1x8x4x4xi8> into tensor<8x16xi8>
+  %inserted = tensor.insert_slice %collapsed into %dest[0, 0] [8, 16] [1, 1] : tensor<8x16xi8> into tensor<8x20xi8>
+  return %inserted : tensor<8x20xi8>
+}
+
+// -----
+
+// The result of the reshape is only read in XRAM, here by a CPU program: FoldConvert leaves the
+// reshape in XRAM, since applying it to the LRAM tensor would move the same data and keep the
+// tensor in LRAM longer.
+
+// CHECK-LABEL: func.func @expand_read_in_xram
+// CHECK-SAME:      (%[[X:[^:]+]]: tensor<16xf32, #torq_hl<enc mem_space = lram>>)
+// CHECK:         %[[S:.+]] = torq_hl.convert {{.*}} in(%[[X]] :
+// CHECK:         %[[E:.+]] = tensor.expand_shape %[[S]] {{\[\[}}0, 1, 2]]
+// CHECK-SAME:      : tensor<16xf32> into tensor<16x1x1xf32>
+// CHECK:         linalg.generic {{.*}} ins(%[[E]] :
+#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+func.func @expand_read_in_xram(%x: tensor<16xf32, #torq_hl<enc mem_space = lram>>) -> tensor<16x1x1xf32> {
+  %e0 = tensor.empty() : tensor<16xf32>
+  %stored = torq_hl.convert out(%e0 : tensor<16xf32>) in(%x : tensor<16xf32, #torq_hl<enc mem_space = lram>>) {encoding = #torq_hl<enc mem_space = xram>} -> tensor<16xf32>
+  %expanded = tensor.expand_shape %stored [[0, 1, 2]] output_shape [16, 1, 1] : tensor<16xf32> into tensor<16x1x1xf32>
+  %e1 = tensor.empty() : tensor<16x1x1xf32>
+  %r = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel"]} ins(%expanded : tensor<16x1x1xf32>) outs(%e1 : tensor<16x1x1xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %y = math.rsqrt %in : f32
+    linalg.yield %y : f32
+  } -> tensor<16x1x1xf32>
+  return %r : tensor<16x1x1xf32>
+}

@@ -237,6 +237,40 @@ lramResultType(RankedTensorType srcType, RankedTensorType resultType) {
     );
 }
 
+// Whether SwapAliasingOpAndConvert should apply the op that has the result `value` to the LRAM
+// tensor: when `value`, a slice of it or a view of it is loaded to LRAM (the store and the load
+// fold away), inserted into another tensor (the store writes it in place instead of a copy) or
+// returned. A reader of XRAM, such as a CPU program, gains nothing from the swap: it only moves
+// the store after the op, or into the loop that slices the result, and keeps the tensor in LRAM
+// until then (torch MobileNetV2 lost 0.5% on SL2610 from the batch norm parameters).
+static bool isWorthSwapping(Value value) {
+    for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
+        if (isa<torq_hl::ConvertOp>(user)) {
+            auto type = dyn_cast<RankedTensorType>(user->getResult(0).getType());
+            if (type && getEncoding(type).getMemSpace() == torq_hl::MemorySpace::Lram)
+                return true;
+            continue;
+        }
+        if (isa<func::ReturnOp, mlir::iree_compiler::IREE::TensorExt::DispatchTensorStoreOp>(user))
+            return true;
+        if (auto insert = dyn_cast<tensor::InsertSliceOp>(user)) {
+            if (&use == &insert.getSourceMutable())
+                return true;
+            continue;
+        }
+        if (auto insert = dyn_cast<tensor::ParallelInsertSliceOp>(user)) {
+            if (&use == &insert.getSourceMutable())
+                return true;
+            continue;
+        }
+        if ((isa<tensor::ExtractSliceOp>(user) || getFullViewSource(user) == &use) &&
+            isWorthSwapping(user->getResult(0)))
+            return true;
+    }
+    return false;
+}
+
 // Apply an op to a dense LRAM tensor in place instead of moving the tensor to XRAM for it:
 //   op(convert(xram, x: lram)) -> convert(xram, op(x: lram))
 // for an op whose result is a view of its whole source (getFullViewSource), so applied to the
@@ -248,6 +282,7 @@ lramResultType(RankedTensorType srcType, RankedTensorType resultType) {
 // which FoldRoundTripConversion folds: mid-chain the kernel's XRAM -> LRAM load and the new
 // convert cancel, and the revert dies with the old op; output-boundary the result insert (a
 // convert to LRAM) folds the same way and the dispatch store reads the LRAM result directly.
+// Only done when the result is loaded back to LRAM, inserted or returned (isWorthSwapping).
 class SwapAliasingOpAndConvert : public RewritePattern {
   public:
     SwapAliasingOpAndConvert(MLIRContext *ctx)
@@ -265,6 +300,8 @@ class SwapAliasingOpAndConvert : public RewritePattern {
             return failure();
         auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
         if (!resultType || getEncoding(resultType).getMemSpace() == torq_hl::MemorySpace::Lram)
+            return failure();
+        if (!isWorthSwapping(op->getResult(0)))
             return failure();
         FailureOr<RankedTensorType> lramType = lramResultType(src.getType(), resultType);
         if (failed(lramType))
