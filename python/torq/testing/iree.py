@@ -53,8 +53,6 @@ from .versioned_fixtures import VersionedUncachedData, content_hash, local_only
 from .remote_cache import NO_REMOTE_CACHE_MARKER
 from .versioned_fixtures import VersionedFile, versioned_unhashable_object_fixture, versioned_static_file_fixture, versioned_generated_file_fixture, \
                                 versioned_cached_data_fixture, versioned_hashable_object_fixture, versioned_unhashable_object_fixture, versioned_generated_directory_fixture
-from torq.lab.profiling.annotate import DebugInfoCache, annotate_host_profile_from_files
-from torq.lab.profiling.report import generate_html
 from torq.testing.performance import (
     append_measurements,
     clear_measurements,
@@ -1112,6 +1110,8 @@ def torq_results_dir(versioned_dir, request, torq_compiled_model, torq_input_dat
 
     # Check if profile annotation should be skipped (can be configured via case_config)
     if enable_runtime_profiling and not skip_profile_annotation and torq_compiled_model_debug_info.exists() and (host_profile_path.exists() or run_profiles):
+        from torq.lab.profiling.annotate import DebugInfoCache, annotate_host_profile_from_files
+
         logger.debug("Starting profile annotation...")
 
         target_frequency_mhz = chip_config.get("npu_frequency_mhz")
@@ -1274,6 +1274,8 @@ def torq_results(request, torq_results_dir, mlir_io_spec, benchmark_output_dir,
         # Generate combined HTML report with all profiling artifacts
         pb_files = sorted(profiling_output_dir.glob('*.pb'))
         if pb_files:
+            from torq.lab.profiling.report import generate_html
+
             html_content = generate_html(pb_files)
             html_output_path = profiling_output_dir / 'perfetto_viewer.html'
             with open(html_output_path, 'w', encoding='utf-8') as f:

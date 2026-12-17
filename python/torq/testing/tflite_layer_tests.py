@@ -4,7 +4,6 @@ from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import List, Optional
 from filelock import FileLock
-import tensorflow as tf
 import numpy as np
 
 
@@ -13,11 +12,13 @@ from torq.testing.tensorflow import run_with_tflite
 
 # Import the direct TFLite layer extractor (preserves quantization)
 from torq.testing.tflite_layer_extractor import extract_all_layers, TFLiteTensorOutputExporter
-
+from torq.testing._lazy_import import lazy_import
 from torq.testing.versioned_fixtures import (    
     versioned_unhashable_object_fixture, versioned_cached_data_fixture,
     versioned_generated_file_fixture, VersionedUncachedData, _hash_data, _hash_file
 )
+
+tf = lazy_import("tensorflow")
 
 
 @dataclass

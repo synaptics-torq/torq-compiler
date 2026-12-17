@@ -14,9 +14,9 @@ machinery from ``torq.testing.torch``.
 
 import contextlib
 
-import torch
 import pytest
 
+from ._lazy_import import lazy_import
 from .torch import (
     TorchLayerCase,
     _find_layer_by_name,
@@ -25,13 +25,7 @@ from .torch import (
 )
 from .versioned_fixtures import VersionedUncachedData
 
-try:
-    import iree.turbine.aot as _aot
-    _HAS_TURBINE = True
-except ImportError as _turbine_import_err:
-    _aot = None
-    _HAS_TURBINE = False
-    _TURBINE_IMPORT_ERR = _turbine_import_err
+torch = lazy_import("torch")
 
 
 @contextlib.contextmanager
@@ -75,14 +69,17 @@ def export_submodule_with_turbine(submodule, example_inputs, example_kwargs=None
     Returns:
         The MLIR module text as a string.
     """
-    if not _HAS_TURBINE:
+    # Imported here, not when the plugin loads: iree.turbine.aot imports torch.
+    try:
+        import iree.turbine.aot as aot
+    except ImportError as e:
         raise ImportError(
             "iree-turbine is required for torch_turbine export. "
             "Install it with: pip install iree-turbine"
-        ) from _TURBINE_IMPORT_ERR
+        ) from e
 
     with _bfloat16_numpy_workaround():
-        export_output = _aot.export(
+        export_output = aot.export(
             submodule, args=example_inputs, kwargs=example_kwargs or None
         )
     return str(export_output.mlir_module)

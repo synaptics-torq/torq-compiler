@@ -1,11 +1,6 @@
 import pytest
 from torq.testing.versioned_fixtures import versioned_generated_file_fixture
 
-try:
-    import jax
-except ImportError:
-    pytest.skip("jax is not installed", allow_module_level=True)
-
 
 @pytest.fixture
 def jax_abstract_args(request, case_config):
@@ -19,7 +14,8 @@ def jax_function(request, case_config):
 
 @versioned_generated_file_fixture("mlir")
 def jax_mlir_model_file(request, versioned_file, jax_function, jax_abstract_args):
-    
+    import jax
+
     lowered = jax.jit(jax_function).lower(*jax_abstract_args)
 
     # TODO: export as mlirb instead of text

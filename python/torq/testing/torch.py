@@ -4,7 +4,6 @@ import numpy as np
 import os
 import sys
 import onnx
-import onnxruntime
 import pytest
 import re
 import shutil
@@ -12,10 +11,12 @@ from dataclasses import dataclass
 from filelock import FileLock
 from pathlib import Path
 from onnx import helper, numpy_helper, TensorProto
-try:
-    import torch
-    import torch.nn.functional as F
-except ImportError:
+from ._lazy_import import lazy_import
+
+if importlib.util.find_spec("torch") is not None:
+    torch = lazy_import("torch")
+    F = lazy_import("torch.nn.functional")
+else:
     print("Warning: pytorch not available")
     torch = None
     F = None
@@ -32,18 +33,6 @@ from .versioned_fixtures import (
     _get_code_salt,
     collection_data,
 )
-
-if torch:
-    TORCH_DTYPE_MAP = {
-        "float16": torch.float16, "half": torch.float16,
-        "bfloat16": torch.bfloat16,
-        "float32": torch.float32, "float": torch.float32,
-        "int8": torch.int8, "int16": torch.int16,
-        "int32": torch.int32, "int": torch.int32,
-        "int64": torch.int64, "long": torch.int64,
-        "uint8": torch.uint8,
-    }
-
 
 # Bump when the cached case shape changes; v2 qualifies case names with the
 # model file stem.

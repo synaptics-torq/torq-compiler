@@ -32,6 +32,7 @@ pytest_plugins = [
 # By loading IREE first (with default RTLD_LOCAL), its LLVM symbols stay process-local
 # and don't conflict with TensorFlow's subsequent RTLD_GLOBAL load.
 from importlib import metadata
+from importlib.util import find_spec
 import os
 import sys
 from packaging.version import Version
@@ -52,24 +53,26 @@ try:
 except ImportError:
     print("Warning: iree not available, skipping iree test support", file=sys.stderr)
 
-# Add Torq Turbine (fork of iree-turbine) plugin only if iree.turbine is available
+# Add Torq Turbine (fork of iree-turbine) plugin only if it is installed.
 try:
-    import iree.turbine
-    pytest_plugins.append("torq.testing.torch_turbine")
+    turbine_available = find_spec("iree.turbine") is not None
 except ImportError:
+    turbine_available = False
+
+if turbine_available:
+    pytest_plugins.append("torq.testing.torch_turbine")
+else:
     print("Warning: torq-turbine not available, skipping torch_turbine test support", file=sys.stderr)
 
-# Add tensorflow plugin only if the right tensorflow version is available
-try:
-    import tensorflow
+# Add tensorflow plugins only if TensorFlow is installed, without importing it here.
+if find_spec("tensorflow") is not None:
     pytest_plugins.append("torq.testing.tensorflow")
     pytest_plugins.append("torq.testing.tflite_layer_tests")
-except ImportError:
+else:
     print("Warning: tensorflow not available", file=sys.stderr)
 
 
-try:
-    import jax
-    pytest_plugins.append("torq.testing.jax")    
-except ImportError:
+if find_spec("jax") is not None:
+    pytest_plugins.append("torq.testing.jax")
+else:
     print("Warning: jax not available, skipping jax test support", file=sys.stderr)

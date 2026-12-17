@@ -11,6 +11,7 @@ import onnxruntime
 from onnx import helper as onnx_helper, numpy_helper
 import pytest
 
+from torq.lab.quantization.onnx_static_options import add_onnx_static_quantization_options
 from torq.testing.cases import Case
 from torq.testing.hf import get_hf_file_etag, get_hf_model_file
 
@@ -26,12 +27,6 @@ from .versioned_fixtures import (
 )
 from torq.lab.quantization.onnx.fake import onnx_fake_quantize
 from .quantization import onnx_fake_quantize_config
-
-from torq.testing.quantize_onnx import (
-    add_onnx_static_quantization_options,
-    is_model_quantized,
-    onnx_static_quantize,
-)
 
 # Re-export the helpers from torq.lab.model_tools.extraction.onnx so the
 # torq.testing.onnx import surface keeps working.
@@ -278,6 +273,8 @@ def onnx_quantized_model_file(
         print(f"[Quantize] Quantization disabled, copying source model to {versioned_file}")
         shutil.copy(str(source_path), str(versioned_file))
         return versioned_file
+
+    from torq.testing.quantize_onnx import is_model_quantized, onnx_static_quantize
 
     model = onnx.load(str(source_path))
     if is_model_quantized(model):

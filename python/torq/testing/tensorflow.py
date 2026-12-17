@@ -7,12 +7,14 @@ from pathlib import Path
 from dataclasses import dataclass
 from functools import wraps
 import pytest
-import tensorflow as tf
 import numpy as np
 import json
 
 from . import keras_tflite_convert
+from ._lazy_import import lazy_import
 from .versioned_fixtures import versioned_generated_file_fixture, versioned_cached_data_fixture, versioned_hashable_object_fixture, versioned_unhashable_object_fixture
+
+tf = lazy_import("tensorflow")
 
 """
 This module provides fixtures and utilities for testing TensorFlow/Keras models.
@@ -23,7 +25,7 @@ LAYER_MODEL_SEED = 21321
 
 
 
-def generate_layers_from_model(model: tf.keras.Model):    
+def generate_layers_from_model(model: "tf.keras.Model"):
     """
     Generates test cases for each unique layer configuration in the given Keras model and for the whole model
 
