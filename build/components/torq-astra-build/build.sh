@@ -27,7 +27,7 @@ cp "$build_dir/runtime/tools/torq-run-module" \
 cp "$build_dir/third_party/iree/runtime/plugins/TORQ/torq_hw/hal/SL2610/syna_npu.ko" \
     "$release_dir/lib/"
 
-bash scripts/build-wheel.sh "$PWD/runtime" "$runtime_install_dir"
+bash scripts/build-wheel.sh "$PWD/runtime" "$build_dir"
 
 # Preserve the unstripped executable in the build archive.
 tar -chzf "$component_dir/torq-astra-build.tgz" -C "$output_dir" .

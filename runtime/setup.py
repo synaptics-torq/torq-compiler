@@ -29,7 +29,6 @@ Environment variables:
                                   manylinux2014_aarch64).  When unset, the tag
                                   is auto-detected from the ELF headers of the
                                   built .so files.
-    TORQ_PREBUILT_INSTALL_DIR     Relocatable CMake install tree; skips CMake.
 """
 
 import glob
@@ -51,7 +50,6 @@ from torq.build_tools.setup_helpers import (
     make_platform_bdist_wheel,
     populate_built_package,
     resolve_cmake_build_dir,
-    restore_prebuilt_install,
 )
 
 # ---------------------------------------------------------------------------
@@ -65,7 +63,6 @@ IREE_SOURCE_DIR = os.path.join(TORQ_SOURCE_DIR, "third_party", "iree")
 # Where cmake --install stages the built artifacts (relative to setup.py).
 CMAKE_INSTALL_DIR_REL = os.path.join("build", "install")
 CMAKE_INSTALL_DIR_ABS = os.path.join(SETUPPY_DIR, CMAKE_INSTALL_DIR_REL)
-PREINSTALLED = restore_prebuilt_install(CMAKE_INSTALL_DIR_ABS)
 
 PREBUILT_DIR, CMAKE_BUILD_DIR = resolve_cmake_build_dir(
     SETUPPY_DIR, TORQ_SOURCE_DIR, "TORQ_RUNTIME_CMAKE_BUILD_DIR"
@@ -197,15 +194,12 @@ def bundle_mpact_simulator_lib(runtime_libs_dir, torq_rm_src):
 
 class CMakeBuildPy(_build_py):
     def run(self):
-        if not PREINSTALLED:
-            if not PREBUILT_DIR:
-                cmake_configure_and_build()
-            cmake_install()
+        if not PREBUILT_DIR:
+            cmake_configure_and_build()
+        cmake_install()
 
-        torq_rm_src = (
-            os.path.join(CMAKE_INSTALL_DIR_ABS, "bin", "torq-run-module")
-            if PREINSTALLED
-            else os.path.join(CMAKE_BUILD_DIR, "runtime", "tools", "torq-run-module")
+        torq_rm_src = os.path.join(
+            CMAKE_BUILD_DIR, "runtime", "tools", "torq-run-module"
         )
 
         # Bundle the MPACT CSS simulator .so (if _runtime.so links it) into the

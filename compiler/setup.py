@@ -28,7 +28,6 @@ Environment variables:
     TORQ_WHEEL_PLAT                Force the wheel platform tag (e.g.
                                    manylinux_2_39_x86_64).
     TORQ_WHEEL_VERSION             Wheel version string.
-    TORQ_PREBUILT_INSTALL_DIR      Relocatable CMake install tree; skips CMake.
 """
 
 import os
@@ -49,7 +48,6 @@ from torq.build_tools.setup_helpers import (
     make_platform_bdist_wheel,
     populate_built_package,
     resolve_cmake_build_dir,
-    restore_prebuilt_install,
     strip_all_in_dir,
 )
 
@@ -64,7 +62,6 @@ IREE_SOURCE_DIR = os.path.join(TORQ_SOURCE_DIR, "third_party", "iree")
 # Where cmake --install stages the built artifacts (relative to setup.py).
 CMAKE_INSTALL_DIR_REL = os.path.join("build", "install")
 CMAKE_INSTALL_DIR_ABS = os.path.join(SETUPPY_DIR, CMAKE_INSTALL_DIR_REL)
-PREINSTALLED = restore_prebuilt_install(CMAKE_INSTALL_DIR_ABS)
 
 PREBUILT_DIR, CMAKE_BUILD_DIR = resolve_cmake_build_dir(
     SETUPPY_DIR, TORQ_SOURCE_DIR, "TORQ_COMPILER_CMAKE_BUILD_DIR"
@@ -156,10 +153,9 @@ def cmake_install():
 
 class CMakeBuildPy(_build_py):
     def run(self):
-        if not PREINSTALLED:
-            if not PREBUILT_DIR:
-                cmake_configure_and_build()
-            cmake_install()
+        if not PREBUILT_DIR:
+            cmake_configure_and_build()
+        cmake_install()
 
         # Copy the entire cmake install tree into the setuptools build tree.
         # This is the approach used by IREE's compiler setup.py.

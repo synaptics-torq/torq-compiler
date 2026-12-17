@@ -49,7 +49,7 @@ cp "$build_dir/third_party/iree/tools/iree-flatcc-cli" \
     "$build_dir/third_party/iree/llvm-project/bin/FileCheck" \
     "$output_dir/host-tools/third_party/iree/tools/"
 
-bash scripts/build-wheel.sh "$PWD/compiler" "$output_dir/compiler-install"
+bash scripts/build-wheel.sh "$PWD/compiler" "$build_dir"
 tar -chzf "$component_dir/torq-host-build.tgz" -C "$output_dir" .
-bash scripts/build-wheel.sh "$PWD/runtime" "$runtime_install_dir" \
+bash scripts/build-wheel.sh "$PWD/runtime" "$build_dir" \
     "$component_dir/runtime-wheel"
