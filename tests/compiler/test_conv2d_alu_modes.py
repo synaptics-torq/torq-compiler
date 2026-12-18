@@ -1,5 +1,8 @@
 """IR checks for Conv2D 64x4, 32x8 and 16x16 ALU vectorization mode selection, tight weight
 layout, and slice channel grouping (synaptics-torq/torq-compiler-dev#1585).
+
+The 32x8 and 16x16 modes are off by default: the tests turn them on with
+--torq-enable-conv2d-32x8-16x16-modes, except test_conv2d_alu_modes_off_by_default.
 """
 
 import re
@@ -7,6 +10,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+_ENABLE_MODES = "--torq-enable-conv2d-32x8-16x16-modes"
 
 
 def _conv_tosa_mlir(h, w, ic, oc, stride=1, dtype="i8"):
@@ -45,7 +50,7 @@ module {{
 """
 
 
-def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dump_pass="torq-conv-pool-kernel-layout"):
+def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dump_pass="torq-conv-pool-kernel-layout", enable_modes=True):
     src = tmp_path / "model.mlir"
     src.write_text(mlir_text)
     cmd = [
@@ -60,6 +65,8 @@ def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dum
         f"--mlir-print-ir-after={dump_pass}",
         "--mlir-disable-threading",
     ]
+    if enable_modes:
+        cmd.append(_ENABLE_MODES)
     if extra_args:
         cmd.extend(extra_args)
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -116,6 +123,18 @@ def test_conv2d_alu_mode_selection(
     assert f"tensor<{expected_weight_shape}>" in ir, (
         f"expected weight shape tensor<{expected_weight_shape}> in IR"
     )
+
+
+@pytest.mark.ci
+def test_conv2d_alu_modes_off_by_default(torq_compiler, tmp_path):
+    # Without the option, the synaptics-torq/torq-compiler-dev#1585 case runs 64x4: its 12 output
+    # channels are packed in three groups of 4.
+    ir = _conv_layout_ir(
+        torq_compiler, tmp_path, _conv_tosa_mlir(3, 4, 256, 12), "SR200", enable_modes=False
+    )
+    convs = re.findall(r'"torq_hl\.conv2d".*vectorization_mode = (\d+) : i32', ir)
+    assert convs == ["4"], f"expected mode 4, got {convs}"
+    assert "tensor<3x256x3x3x4xi8>" in ir, "expected weight shape tensor<3x256x3x3x4xi8> in IR"
 
 
 @pytest.mark.ci
@@ -235,6 +254,7 @@ module {{
             str(iree_opt),
             str(src),
             "--pass-pipeline=builtin.module(func.func(torq-linalg-slicing{slice-count=2}))",
+            _ENABLE_MODES,
         ],
         capture_output=True,
         text=True,
