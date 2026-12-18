@@ -507,7 +507,8 @@ class FoldConvertOfUnusedData : public OpRewritePattern<torq_hl::ConvertOp> {
 //
 // A rank-reducing slice is swapped only when it crops a dispatch output (see
 // getOutputCropCollapse): the slice and the convert keep the unit dims, and a collapse_shape
-// drops them after the convert.
+// drops them after the convert. A static output crop is swapped in place of the convert, without
+// the residency check (see swapsAtConvert).
 
 // The LRAM size to size `op` against. With the stream schedule, TileAndFuse sets the tile
 // budget on each tile loop and, for the ops it does not tile, on the function: the nearest
@@ -522,16 +523,30 @@ static int64_t lramSizeFor(Operation *op, int64_t lramSize) {
     return lramSize;
 }
 
-// For a static rank-reducing slice read only by stores to the dispatch output (the crop of an
-// output, e.g. the rows a transposed conv computes past the end), the reassociation that collapses
-// the same slice taken without the rank reduction into it; nothing for any other slice. Swapping
-// such a slice with the convert before it lets the convert write the cropped part straight into
-// the output, instead of storing the whole tensor to XRAM and copying the part to the output.
+// Whether `extractOp` is read only by stores to the dispatch output: the crop of an output, e.g.
+// the rows a transposed conv computes past the end. Swapping such a slice with the convert before
+// it lets the convert write the cropped part straight into the output, instead of storing the
+// whole tensor to XRAM and copying the part to the output.
+static bool isOutputCrop(tensor::ExtractSliceOp extractOp) {
+    using mlir::iree_compiler::IREE::TensorExt::DispatchTensorStoreOp;
+    return !extractOp->use_empty() &&
+           llvm::all_of(extractOp->getUsers(), llvm::IsaPred<DispatchTensorStoreOp>);
+}
+
+// Whether the swap of `extractOp` takes the place of the convert: for an output crop whose
+// offsets, sizes and strides are all static. The parent is then freed where the convert freed it,
+// so the swap keeps no extra LRAM live and needs no residency check. Elsewhere the swap goes where
+// the slice is, which may be later, after other kernels.
+static bool swapsAtConvert(tensor::ExtractSliceOp extractOp) {
+    return isOutputCrop(extractOp) && extractOp.getOffsets().empty() &&
+           extractOp.getSizes().empty() && extractOp.getStrides().empty();
+}
+
+// For a static rank-reducing output crop (see isOutputCrop), the reassociation that collapses the
+// same slice taken without the rank reduction into it; nothing for any other slice.
 static std::optional<SmallVector<ReassociationIndices>>
 getOutputCropCollapse(tensor::ExtractSliceOp extractOp) {
-    using mlir::iree_compiler::IREE::TensorExt::DispatchTensorStoreOp;
-    if (extractOp->use_empty() ||
-        !llvm::all_of(extractOp->getUsers(), llvm::IsaPred<DispatchTensorStoreOp>))
+    if (!isOutputCrop(extractOp))
         return std::nullopt;
     ArrayRef<int64_t> sizes = extractOp.getStaticSizes();
     if (ShapedType::isDynamicShape(sizes) || !extractOp.getResultType().hasStaticShape())
@@ -567,8 +582,11 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
         }
 
         // we insert the swapped operation at the location of the extract op
-        // so that we are sure the operands of the extract op are available
-        rewriter.setInsertionPoint(extractOp);
+        // so that we are sure the operands of the extract op are available; a static output crop
+        // goes at the location of the convert (see swapsAtConvert)
+        rewriter.setInsertionPoint(
+            swapsAtConvert(extractOp) ? op.getOperation() : extractOp.getOperation()
+        );
 
         // create an extract slice on the input of the convert
         auto preExtract = tensor::ExtractSliceOp::create(
@@ -613,6 +631,9 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
     getRejection(torq_hl::ConvertOp op, tensor::ExtractSliceOp extractOp) const {
         if (auto rejection = checkSliceAndConsumers(extractOp)) {
             return rejection;
+        }
+        if (swapsAtConvert(extractOp)) {
+            return std::nullopt;
         }
         return checkResidency(op, extractOp);
     }
