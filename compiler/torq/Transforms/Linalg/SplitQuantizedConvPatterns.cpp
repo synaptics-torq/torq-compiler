@@ -4,24 +4,28 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Rewrites a quantized conv (linalg.conv_2d_nchw_fchw_q) whose kernel, after dilation, is taller
-// than the HW limit into convs that QConv2DConvert lowers. The conv1ds of the torch frontend
-// reach here as conv2ds with a unit W axis ([N, C, L, 1]), followed by their tail: the bias add,
-// a collapse to [N, F, L], the dequantization and the requantization to i8. QConv2DConvert fuses
-// the tail into the torq_hl.conv2d only when it follows the conv, so each rewrite builds the
-// tail again after its new convs (cloneQConvTail) and moves only the i8 results.
+// Rewrites the conv1ds of the torch frontend that the HW would run on zeros, or not at all, into
+// convs that it runs. A quantized conv1d (linalg.conv_2d_nchw_fchw_q) reaches here as a conv2d
+// with a unit W axis ([N, C, L, 1]), followed by its tail: the bias add, a collapse to [N, F, L],
+// the dequantization and the requantization to i8. QConv2DConvert fuses the tail into the
+// torq_hl.conv2d only when it follows the conv, so each rewrite builds the tail again after its
+// new convs (cloneTail) and moves only the i8 results. A float conv1d (linalg.conv_1d_ncw_fcw,
+// [N, C, L]) is followed by its bias add, which the conv lowering fuses the same way.
 //
-// - SplitTransposedQConvIntoPhases: a transposed conv with stride s reaches here as a stride-1
-//   conv over its input upsampled with the input zero point (an insert_slice with stride s into
-//   a fill). The outputs o = s * q + r of one phase r read the taps firstTap(r) + s * t of the
-//   kernel only, one input apart: each phase is a stride-1 conv over the input with about K / s
-//   taps, and its i8 result goes into the output with an insert_slice of stride s. This is the
-//   TOSA TransposeConv2DStride2PhaseSplit for any stride, on the linalg form. The upsampled conv
-//   multiplies s - 1 zero points for each input it reads.
-// - DilatedQConvToRows: as DilatedConv1DToConv2DPattern (OptimizeConv1DPattern.cpp) for a float
-//   conv1d, a dilation-d conv runs as a dilation-1 [K, 1] conv over the input cut into rows of d
-//   columns. The input gets zero points at the end up to a whole number of rows, and the extra
-//   outputs of the last row are sliced off the i8 result.
+// - SplitTransposedConvIntoPhases: a transposed conv with stride s reaches here as a stride-1
+//   conv over its input upsampled with the pad value (an insert_slice with stride s into a fill
+//   of the input zero point, or of 0 for a float conv). The outputs o = s * q + r of one phase r
+//   read the taps firstTap(r) + s * t of the kernel only, one input apart: each phase is a
+//   stride-1 conv over the input with about K / s taps, and its result goes into the output with
+//   an insert_slice of stride s. This is the TOSA TransposeConv2DStride2PhaseSplit for any
+//   stride, on the linalg form. The upsampled conv multiplies s - 1 pad values for each input it
+//   reads. The quantized form is split when its kernel is taller than the HW limit, in
+//   OptimizeLinalgForTorqPass; the float form, in DecomposeConvsForHardwarePass before that pass
+//   splits tall kernels.
+// - DilatedQConvToRows, for the quantized form: as DilatedConv1DToConv2DPattern
+//   (OptimizeConv1DPattern.cpp) for a float conv1d, a dilation-d conv runs as a dilation-1 [K, 1]
+//   conv over the input cut into rows of d columns. The input gets zero points at the end up to a
+//   whole number of rows, and the extra outputs of the last row are sliced off the i8 result.
 
 #include "Patterns.h"
 
@@ -34,11 +38,21 @@
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+
+#include "llvm/Support/CommandLine.h"
 
 #include <algorithm>
 
 namespace mlir::syna::torq {
+
+static llvm::cl::opt<bool> clSplitTransposedConv1D(
+    "torq-split-transposed-conv1d",
+    llvm::cl::desc("Run a float transposed conv1d as one conv per output phase over its input, "
+                   "instead of one conv over its input upsampled with zeros"),
+    llvm::cl::init(true)
+);
 
 namespace {
 
@@ -147,8 +161,8 @@ Value cloneTailStep(
 }
 
 // Builds `tail`, the tail of `oldConv`, again on `newConv`, a conv result with other spatial
-// extents. Returns the new requantized result.
-Value cloneQConvTail(
+// extents. Returns the new result of the tail (`newConv` for an empty tail).
+Value cloneTail(
     PatternRewriter &rewriter, ArrayRef<Operation *> tail, Value oldConv, Value newConv
 ) {
     Value oldChain = oldConv;
@@ -165,8 +179,11 @@ Value cloneQConvTail(
     return chain;
 }
 
-// Erases the conv and its tail but the last op, which the caller replaced.
+// Erases the conv and its tail but the last op, which the caller replaced (the conv itself for an
+// empty tail).
 void eraseConvAndTail(PatternRewriter &rewriter, Operation *convOp, ArrayRef<Operation *> tail) {
+    if (tail.empty())
+        return;
     for (Operation *op : llvm::reverse(tail.drop_back()))
         rewriter.eraseOp(op);
     rewriter.eraseOp(convOp);
@@ -177,9 +194,9 @@ SmallVector<int64_t> getI64Values(DenseIntElementsAttr attr) {
     return llvm::to_vector(attr.getValues<int64_t>());
 }
 
-// The conv of `convOp` on a new input, filter and result shape, with its zero points, a zero
-// accumulator and unit strides and dilations.
-Value buildConv(
+// The quantized conv of `convOp` on a new input, filter and result shape, with its zero points, a
+// zero accumulator and unit strides and dilations.
+Value buildQConv(
     PatternRewriter &rewriter, linalg::Conv2DNchwFchwQOp convOp, Value input, Value filter,
     ArrayRef<int64_t> resultShape
 ) {
@@ -197,10 +214,27 @@ Value buildConv(
         ->getResult(0);
 }
 
-// True if the accumulator of `convOp` starts at zero.
-bool hasZeroInit(linalg::Conv2DNchwFchwQOp convOp) {
-    auto fill = convOp.getOutputs()[0].getDefiningOp<linalg::FillOp>();
-    return fill && isZeroInteger(fill.getInputs()[0]);
+// A float conv1d of `input` with `filter`, with unit strides and dilations, into a zero init of
+// shape `resultShape`.
+Value buildConv1D(
+    PatternRewriter &rewriter, Location loc, Value input, Value filter,
+    ArrayRef<int64_t> resultShape, Type elementType
+) {
+    Value empty = tensor::EmptyOp::create(rewriter, loc, resultShape, elementType);
+    Value zero = arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(elementType));
+    Value init = linalg::FillOp::create(rewriter, loc, zero, empty).getResult(0);
+    auto one = rewriter.getI64TensorAttr({1});
+    return linalg::Conv1DNcwFcwOp::create(
+               rewriter, loc, init.getType(), ValueRange{input, filter}, ValueRange{init}, one, one
+    )
+        ->getResult(0);
+}
+
+// True if `init` is a fill with 0 (an accumulator that starts at zero).
+bool isZeroFill(Value init) {
+    auto fill = init.getDefiningOp<linalg::FillOp>();
+    return fill && (matchPattern(fill.getInputs()[0], m_Zero()) ||
+                    matchPattern(fill.getInputs()[0], m_AnyZeroFloat()));
 }
 
 // `value` [N, C, L] padded with `padValue` to the extent `size` on dim 2: `low` elements before.
@@ -237,22 +271,23 @@ Value sliceDim2(PatternRewriter &rewriter, Location loc, Value value, int64_t be
 }
 
 //===----------------------------------------------------------------------===//
-// SplitTransposedQConvIntoPhases
+// SplitTransposedConvIntoPhases
 //===----------------------------------------------------------------------===//
 
 // The input of a transposed conv upsampled for a stride-1 conv: the inputs of `source`, a
-// rank-reduced [N, C, M, 1] at most, go to offset + stride * i on dim 2 of a tensor filled with
-// `zeroPoint`.
+// rank-reduced `type` at most, go to offset + stride * i on dim 2 of a tensor filled with
+// `padValue`.
 struct UpsampledInput {
     Value source;
-    RankedTensorType type; // [N, C, M, 1]
+    RankedTensorType type; // [N, C, M], or [N, C, M, 1]
     int64_t offset;
     int64_t stride;
-    Value zeroPoint;
+    Value padValue;
 };
 
-std::optional<UpsampledInput> matchUpsampledInput(linalg::Conv2DNchwFchwQOp convOp) {
-    auto insert = convOp.getInputs()[0].getDefiningOp<tensor::InsertSliceOp>();
+// The upsampled input that `input` is, for a conv1d of rank `rank`: 3, or 4 with a unit W axis.
+std::optional<UpsampledInput> matchUpsampledInput(Value input, int64_t rank) {
+    auto insert = input.getDefiningOp<tensor::InsertSliceOp>();
     auto fill = insert ? insert.getDest().getDefiningOp<linalg::FillOp>() : nullptr;
     if (!fill || ShapedType::isDynamicShape(insert.getStaticOffsets()) ||
         ShapedType::isDynamicShape(insert.getStaticSizes()) ||
@@ -262,20 +297,28 @@ std::optional<UpsampledInput> matchUpsampledInput(linalg::Conv2DNchwFchwQOp conv
     ArrayRef<int64_t> sizes = insert.getStaticSizes();
     ArrayRef<int64_t> strides = insert.getStaticStrides();
     ArrayRef<int64_t> destShape = insert.getDestType().getShape();
-    if (destShape.size() != 4 || offsets[0] != 0 || offsets[1] != 0 || offsets[3] != 0 ||
-        sizes[0] != destShape[0] || sizes[1] != destShape[1] || sizes[3] != 1 ||
-        destShape[3] != 1 || strides[0] != 1 || strides[1] != 1 || strides[2] < 2 ||
-        strides[3] != 1)
+    if (static_cast<int64_t>(destShape.size()) != rank || offsets[0] != 0 || offsets[1] != 0 ||
+        sizes[0] != destShape[0] || sizes[1] != destShape[1] || strides[0] != 1 ||
+        strides[1] != 1 || strides[2] < 2)
         return std::nullopt;
-    // The fill must be the input zero point: the conv subtracts it from every input.
-    std::optional<int64_t> fillValue = getConstantIntValue(fill.getInputs()[0]);
-    std::optional<int64_t> inputZp = getConstantIntValue(convOp.getInputs()[2]);
-    if (!fillValue || !inputZp || *fillValue != *inputZp)
+    if (rank == 4 && (offsets[3] != 0 || sizes[3] != 1 || destShape[3] != 1 || strides[3] != 1))
         return std::nullopt;
     return UpsampledInput{
         insert.getSource(), insert.getDestType().clone(sizes), offsets[2], strides[2],
         fill.getInputs()[0]
     };
+}
+
+// The source of `up` with the rank of the conv input, or failure.
+FailureOr<Value> expandSource(PatternRewriter &rewriter, Location loc, const UpsampledInput &up) {
+    if (up.source.getType() == up.type)
+        return up.source;
+    auto reassociation =
+        getReassociationIndicesForReshape(cast<ShapedType>(up.source.getType()), up.type);
+    if (!reassociation)
+        return failure();
+    return tensor::ExpandShapeOp::create(rewriter, loc, up.type, up.source, *reassociation)
+        .getResult();
 }
 
 // The phase r of a stride-1 conv with K taps over an upsampled input: its outputs
@@ -300,19 +343,120 @@ Phase getPhase(const UpsampledInput &up, int64_t kernel, int64_t outSize, int64_
     return phase;
 }
 
-// True if QConv2DConvert can take the conv of `phase` and it reads at least one input (a phase
-// with only zero points would give the bias).
+// True if the conv lowering can take the conv of `phase` and it reads at least one input (a phase
+// with only pad values would give the bias).
 bool isLowerablePhase(const Phase &phase, int64_t inputSize) {
     int64_t end = phase.firstInput + phase.outSize + phase.taps - 1;
     return phase.taps >= 1 && phase.taps <= HwInfo::nss_max_kernel_height && phase.outSize >= 1 &&
            phase.firstInput < inputSize && end > 0;
 }
 
-// The requantized result of `phase`: its stride-1 conv over the inputs it reads (the zero point
-// outside the input), then a copy of `tail`.
+// The `up.stride` phases of a conv with `kernel` taps and `outSize` outputs over `up`, or nothing
+// if one of them cannot be lowered.
+std::optional<SmallVector<Phase>>
+getPhases(const UpsampledInput &up, int64_t kernel, int64_t outSize) {
+    SmallVector<Phase> phases;
+    for (int64_t r = 0; r < up.stride; ++r) {
+        phases.push_back(getPhase(up, kernel, outSize, r));
+        if (!isLowerablePhase(phases.back(), up.type.getDimSize(2)))
+            return std::nullopt;
+    }
+    return phases;
+}
+
+// The bias add that follows the float conv result `result`, which the conv lowering fuses, as a
+// tail of one op; an empty tail if there is none.
+SmallVector<Operation *> getBiasAddTail(Value result) {
+    if (!result.hasOneUse())
+        return {};
+    auto generic = dyn_cast<linalg::GenericOp>(*result.getUsers().begin());
+    if (!generic || generic.getNumDpsInputs() != 2 || !isTailStep(generic, result))
+        return {};
+    Block &body = *generic.getBody();
+    if (body.getOperations().size() != 2 || !isa<arith::AddFOp>(body.front()))
+        return {};
+    return {generic.getOperation()};
+}
+
+// What the split of a transposed conv depends on, per conv op.
+template <typename ConvOp> struct TransposedConvTraits;
+
+// A quantized conv1d, as a conv2d with a unit W axis. QConv2DConvert takes a kernel up to the HW
+// limit over the upsampled input, and it needs the requantization tail after each conv.
+template <> struct TransposedConvTraits<linalg::Conv2DNchwFchwQOp> {
+    static constexpr int64_t rank = 4;
+
+    static bool isWorthSplitting(int64_t kernel) { return kernel > HwInfo::nss_max_kernel_height; }
+
+    // The fill must be the input zero point: the conv subtracts it from every input.
+    static bool isPadValue(linalg::Conv2DNchwFchwQOp convOp, Value value) {
+        std::optional<int64_t> fillValue = getConstantIntValue(value);
+        std::optional<int64_t> inputZp = getConstantIntValue(convOp.getInputs()[2]);
+        return fillValue && inputZp && *fillValue == *inputZp;
+    }
+
+    static FailureOr<SmallVector<Operation *>> getTail(Value result) {
+        SmallVector<Operation *> tail = getQConvTail(result);
+        if (tail.empty())
+            return failure();
+        return tail;
+    }
+
+    static Value buildConv(
+        PatternRewriter &rewriter, linalg::Conv2DNchwFchwQOp convOp, Value input, Value filter,
+        ArrayRef<int64_t> resultShape
+    ) {
+        return buildQConv(rewriter, convOp, input, filter, resultShape);
+    }
+};
+
+// A float conv1d. Every phase saves the MACs of s - 1 zeros for each input.
+template <> struct TransposedConvTraits<linalg::Conv1DNcwFcwOp> {
+    static constexpr int64_t rank = 3;
+
+    static bool isWorthSplitting(int64_t) { return true; }
+
+    static bool isPadValue(linalg::Conv1DNcwFcwOp, Value value) {
+        return matchPattern(value, m_AnyZeroFloat());
+    }
+
+    static FailureOr<SmallVector<Operation *>> getTail(Value result) {
+        return getBiasAddTail(result);
+    }
+
+    static Value buildConv(
+        PatternRewriter &rewriter, linalg::Conv1DNcwFcwOp convOp, Value input, Value filter,
+        ArrayRef<int64_t> resultShape
+    ) {
+        Type elementType = getElementTypeOrSelf(convOp.getResult(0).getType());
+        return buildConv1D(rewriter, convOp.getLoc(), input, filter, resultShape, elementType);
+    }
+};
+
+// The taps firstTap + stride * t, for t < taps, of `filter` [F, C, K] or [F, C, K, 1].
+Value sliceTaps(
+    PatternRewriter &rewriter, Location loc, Value filter, int64_t firstTap, int64_t taps,
+    int64_t stride
+) {
+    auto type = cast<RankedTensorType>(filter.getType());
+    SmallVector<int64_t> offsets(type.getRank(), 0), sizes(type.getShape()),
+        strides(type.getRank(), 1);
+    offsets[2] = firstTap;
+    sizes[2] = taps;
+    strides[2] = stride;
+    MLIRContext *ctx = rewriter.getContext();
+    return tensor::ExtractSliceOp::create(
+        rewriter, loc, filter, getAsIndexOpFoldResult(ctx, offsets),
+        getAsIndexOpFoldResult(ctx, sizes), getAsIndexOpFoldResult(ctx, strides)
+    );
+}
+
+// The result of `phase`: its stride-1 conv over the inputs it reads (the pad value outside the
+// input), then a copy of `tail`.
+template <typename ConvOp>
 Value buildPhase(
-    PatternRewriter &rewriter, linalg::Conv2DNchwFchwQOp convOp, ArrayRef<Operation *> tail,
-    const UpsampledInput &up, Value input, const Phase &phase
+    PatternRewriter &rewriter, ConvOp convOp, ArrayRef<Operation *> tail, const UpsampledInput &up,
+    Value input, const Phase &phase
 ) {
     Location loc = convOp.getLoc();
     int64_t begin = phase.firstInput;
@@ -321,25 +465,16 @@ Value buildPhase(
     int64_t cropBegin = std::max<int64_t>(begin, 0);
     int64_t cropEnd = std::min(begin + size, inputSize);
     Value phaseInput = sliceDim2(rewriter, loc, input, cropBegin, cropEnd);
-    phaseInput = padDim2(rewriter, loc, phaseInput, cropBegin - begin, size, up.zeroPoint);
-
-    Value filter = convOp.getInputs()[1];
-    auto filterType = cast<RankedTensorType>(filter.getType());
-    MLIRContext *ctx = rewriter.getContext();
-    Value phaseFilter = tensor::ExtractSliceOp::create(
-        rewriter, loc, filter, getAsIndexOpFoldResult(ctx, {0, 0, phase.firstTap, 0}),
-        getAsIndexOpFoldResult(
-            ctx, {filterType.getDimSize(0), filterType.getDimSize(1), phase.taps, 1}
-        ),
-        getAsIndexOpFoldResult(ctx, {1, 1, up.stride, 1})
-    );
+    phaseInput = padDim2(rewriter, loc, phaseInput, cropBegin - begin, size, up.padValue);
+    Value phaseFilter =
+        sliceTaps(rewriter, loc, convOp.getInputs()[1], phase.firstTap, phase.taps, up.stride);
 
     auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
-    Value phaseConv = buildConv(
-        rewriter, convOp, phaseInput, phaseFilter,
-        {resultType.getDimSize(0), resultType.getDimSize(1), phase.outSize, 1}
-    );
-    return cloneQConvTail(rewriter, tail, convOp.getResult(0), phaseConv);
+    SmallVector<int64_t> shape(resultType.getShape());
+    shape[2] = phase.outSize;
+    Value phaseConv =
+        TransposedConvTraits<ConvOp>::buildConv(rewriter, convOp, phaseInput, phaseFilter, shape);
+    return cloneTail(rewriter, tail, convOp.getResult(0), phaseConv);
 }
 
 // `phaseResult` inserted into `result` at the outputs r + s * q (dim 2).
@@ -357,59 +492,62 @@ Value insertPhase(
     );
 }
 
-struct SplitTransposedQConvIntoPhases : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
-    using OpRewritePattern::OpRewritePattern;
+// True if `filterType` and `resultType` are static and have the rank of a conv1d of `rank`
+// (with a unit W axis for rank 4).
+bool isStaticConv1D(RankedTensorType filterType, RankedTensorType resultType, int64_t rank) {
+    if (!filterType.hasStaticShape() || !resultType.hasStaticShape() ||
+        filterType.getRank() != rank || resultType.getRank() != rank)
+        return false;
+    return rank == 3 || (filterType.getDimSize(3) == 1 && resultType.getDimSize(3) == 1);
+}
 
-    LogicalResult
-    matchAndRewrite(linalg::Conv2DNchwFchwQOp convOp, PatternRewriter &rewriter) const override {
+template <typename ConvOp> bool hasUnitStridesAndDilations(ConvOp convOp) {
+    auto isOne = [](int64_t v) { return v == 1; };
+    return llvm::all_of(getI64Values(convOp.getStrides()), isOne) &&
+           llvm::all_of(getI64Values(convOp.getDilations()), isOne);
+}
+
+template <typename ConvOp> struct SplitTransposedConvIntoPhases : OpRewritePattern<ConvOp> {
+    using Traits = TransposedConvTraits<ConvOp>;
+    using OpRewritePattern<ConvOp>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(ConvOp convOp, PatternRewriter &rewriter) const override {
         auto filterType = cast<RankedTensorType>(convOp.getInputs()[1].getType());
         auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
-        if (!filterType.hasStaticShape() || !resultType.hasStaticShape() ||
-            filterType.getDimSize(3) != 1 || resultType.getDimSize(3) != 1)
-            return rewriter.notifyMatchFailure(convOp, "not a static conv1d as conv2d");
+        if (!isStaticConv1D(filterType, resultType, Traits::rank))
+            return rewriter.notifyMatchFailure(convOp, "not a static conv1d");
         int64_t kernel = filterType.getDimSize(2);
-        if (kernel <= HwInfo::nss_max_kernel_height)
-            return rewriter.notifyMatchFailure(convOp, "QConv2DConvert takes this kernel");
-        if (llvm::any_of(getI64Values(convOp.getStrides()), [](int64_t s) { return s != 1; }) ||
-            llvm::any_of(getI64Values(convOp.getDilations()), [](int64_t d) { return d != 1; }))
+        if (!Traits::isWorthSplitting(kernel))
+            return rewriter.notifyMatchFailure(convOp, "the conv lowering takes this kernel");
+        if (!hasUnitStridesAndDilations(convOp))
             return rewriter.notifyMatchFailure(convOp, "not a stride-1 undilated conv");
-        std::optional<UpsampledInput> up = matchUpsampledInput(convOp);
-        if (!up || !hasZeroInit(convOp))
+        std::optional<UpsampledInput> up = matchUpsampledInput(convOp.getInputs()[0], Traits::rank);
+        if (!up || !Traits::isPadValue(convOp, up->padValue) || !isZeroFill(convOp.getOutputs()[0]))
             return rewriter.notifyMatchFailure(convOp, "not a transposed conv");
-        SmallVector<Operation *> tail = getQConvTail(convOp.getResult(0));
-        if (tail.empty())
+        FailureOr<SmallVector<Operation *>> tail = Traits::getTail(convOp.getResult(0));
+        if (failed(tail))
             return rewriter.notifyMatchFailure(convOp, "no requantization tail");
-
-        int64_t outSize = resultType.getDimSize(2);
-        SmallVector<Phase> phases;
-        for (int64_t r = 0; r < up->stride; ++r) {
-            phases.push_back(getPhase(*up, kernel, outSize, r));
-            if (!isLowerablePhase(phases.back(), up->type.getDimSize(2)))
-                return rewriter.notifyMatchFailure(convOp, "a phase the HW cannot run");
-        }
+        std::optional<SmallVector<Phase>> phases = getPhases(*up, kernel, resultType.getDimSize(2));
+        if (!phases)
+            return rewriter.notifyMatchFailure(convOp, "a phase the HW cannot run");
 
         // The operands of the tail can be defined after the conv.
-        Operation *quantOp = tail.back();
-        rewriter.setInsertionPoint(quantOp);
+        Operation *lastOp = tail->empty() ? convOp.getOperation() : tail->back();
+        rewriter.setInsertionPoint(lastOp);
         Location loc = convOp.getLoc();
-        Value input = up->source;
-        if (input.getType() != up->type) {
-            auto reassociation =
-                getReassociationIndicesForReshape(cast<ShapedType>(input.getType()), up->type);
-            if (!reassociation)
-                return rewriter.notifyMatchFailure(convOp, "unexpected rank-reduced input");
-            input = tensor::ExpandShapeOp::create(rewriter, loc, up->type, input, *reassociation);
-        }
-        auto finalType = cast<RankedTensorType>(quantOp->getResult(0).getType());
+        FailureOr<Value> input = expandSource(rewriter, loc, *up);
+        if (failed(input))
+            return rewriter.notifyMatchFailure(convOp, "unexpected rank-reduced input");
+        auto finalType = cast<RankedTensorType>(lastOp->getResult(0).getType());
         Value result = tensor::EmptyOp::create(
             rewriter, loc, finalType.getShape(), finalType.getElementType()
         );
-        for (auto [r, phase] : llvm::enumerate(phases)) {
-            Value phaseResult = buildPhase(rewriter, convOp, tail, *up, input, phase);
+        for (auto [r, phase] : llvm::enumerate(*phases)) {
+            Value phaseResult = buildPhase(rewriter, convOp, *tail, *up, *input, phase);
             result = insertPhase(rewriter, loc, phaseResult, result, r, up->stride);
         }
-        rewriter.replaceOp(quantOp, result);
-        eraseConvAndTail(rewriter, convOp, tail);
+        rewriter.replaceOp(lastOp, result);
+        eraseConvAndTail(rewriter, convOp, *tail);
         return success();
     }
 };
@@ -442,7 +580,7 @@ struct DilatedQConvToRows : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
             return rewriter.notifyMatchFailure(convOp, "QConv2DConvert takes it, or no row conv");
         std::optional<int64_t> inputZp = getConstantIntValue(convOp.getInputs()[2]);
         SmallVector<Operation *> tail = getQConvTail(convOp.getResult(0));
-        if (!inputZp || !hasZeroInit(convOp) || tail.empty() ||
+        if (!inputZp || !isZeroFill(convOp.getOutputs()[0]) || tail.empty() ||
             !llvm::any_of(tail, llvm::IsaPred<tensor::CollapseShapeOp>))
             return rewriter.notifyMatchFailure(convOp, "no requantized conv1d tail");
 
@@ -465,11 +603,11 @@ struct DilatedQConvToRows : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
             inputType.clone({inputType.getDimSize(0), inputType.getDimSize(1), inRows, d}), rows,
             SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}
         );
-        Value conv = buildConv(
+        Value conv = buildQConv(
             rewriter, convOp, rows, convOp.getInputs()[1],
             {resultType.getDimSize(0), resultType.getDimSize(1), outRows, d}
         );
-        Value result = cloneQConvTail(rewriter, tail, convOp.getResult(0), conv);
+        Value result = cloneTail(rewriter, tail, convOp.getResult(0), conv);
         rewriter.replaceOp(quantOp, sliceDim2(rewriter, loc, result, 0, outSize));
         eraseConvAndTail(rewriter, convOp, tail);
         return success();
@@ -479,7 +617,15 @@ struct DilatedQConvToRows : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
 } // namespace
 
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns) {
-    patterns.add<SplitTransposedQConvIntoPhases, DilatedQConvToRows>(ctx);
+    patterns.add<SplitTransposedConvIntoPhases<linalg::Conv2DNchwFchwQOp>, DilatedQConvToRows>(ctx);
+}
+
+void populateSplitTransposedConv1DPatterns(
+    MLIRContext *ctx, RewritePatternSet &patterns, PatternBenefit benefit
+) {
+    if (!clSplitTransposedConv1D)
+        return;
+    patterns.add<SplitTransposedConvIntoPhases<linalg::Conv1DNcwFcwOp>>(ctx, benefit);
 }
 
 } // namespace mlir::syna::torq

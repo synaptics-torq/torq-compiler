@@ -975,6 +975,9 @@ class DecomposeConvsForHardwarePass
         MLIRContext *context = funcOp.getContext();
         RewritePatternSet patterns(context);
         constexpr int64_t kMax = kMaxRegularKernelDim;
+        // A transposed conv1d first runs as one conv per output phase, on its input instead of
+        // the input upsampled with zeros; the phase convs fit the HW limits.
+        populateSplitTransposedConv1DPatterns(context, patterns, /*benefit=*/3);
         // The matmul form wins over the decomposition for the convs it
         // matches; the decomposition then sees nothing to do.
         patterns.add<Conv1DtoMatmulPattern>(context, /*benefit=*/2);

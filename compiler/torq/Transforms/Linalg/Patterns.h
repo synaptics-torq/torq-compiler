@@ -140,6 +140,12 @@ void populateSinkSliceBelowConvTailPatterns(MLIRContext *ctx, RewritePatternSet 
 // a copy of the requantization tail.
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Split a float transposed conv1d (a stride-1 conv over its input upsampled with zeros) into one
+// conv per output phase over the input, each followed by a copy of the bias add.
+void populateSplitTransposedConv1DPatterns(
+    MLIRContext *ctx, RewritePatternSet &patterns, PatternBenefit benefit
+);
+
 // Replace quant(concat(dequant_i(x_i))) of i8 tensors with concat(quant(dequant_i(x_i))), so
 // that each input is requantized in i8 and the concat moves i8 data, not f32 data.
 void populatePushQuantizeThroughConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
