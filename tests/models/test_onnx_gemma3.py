@@ -101,6 +101,10 @@ def case_config(request, chip_config):
         "--torq-disable-slicing",
         "--torq-enable-split-constants-optimization",
         "--torq-enable-annotate-tied-operands",
+        # Same limit as the Gemma3 compile flags of torq-tools. torq-compile inlines constants of
+        # at most 100 MB: the 104 MB lm_head weight would stay a runtime buffer, which the NPU
+        # reads in rows of 96 bytes and the host copies into device memory at each model load.
+        "--iree-flow-inline-constants-max-byte-length=300000000",
     ]
     nss_layers = ["layer_MatMul"]
     if any(s in request.node.name for s in nss_layers):
