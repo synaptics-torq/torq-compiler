@@ -164,11 +164,7 @@ def case_config(request):
         "onnx_model": "onnx_layer_model",
         "mlir_model_file": "onnx_mlir_model_file",
         "input_data": "tweaked_random_input_data",
-        # ELU's bf16 exp runs on the NPU only with --torq-enable-general-exp (off by default,
-        # see ExpPattern.cpp); without it, every ELU calls a CSS program
-        "torq_compiler_options": [
-            "--torq-convert-dtypes", "--torq-convert-io-dtype", "--torq-enable-general-exp"
-        ],
+        "torq_compiler_options": ["--torq-convert-dtypes", "--torq-convert-io-dtype"],
         "comparison_config": "comparison_config_seanet",
     }
     # the input of a full model is audio, in [-1, 1] (an int8 input covers its whole range)
