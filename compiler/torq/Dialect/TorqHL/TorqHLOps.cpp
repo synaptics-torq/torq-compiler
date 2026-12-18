@@ -712,8 +712,9 @@ LogicalResult StoreOp::verify() {
     }
     else {
 
-        if (!isDenseInMemory(getInput().getType())) {
-            return emitOpError("input must be a dense memref");
+        // the input is read as one run of bytes from its start address
+        if (!isContiguousInMemory(getInput().getType())) {
+            return emitOpError("input must be a contiguous memref");
         }
 
         if (totalElementsBytes != transferredBytes) {

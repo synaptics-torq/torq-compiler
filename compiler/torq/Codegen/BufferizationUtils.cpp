@@ -96,24 +96,30 @@ static LogicalResult createStoreOp(OpBuilder &builder, Location loc, Value from,
     auto fromType = mlir::cast<MemRefType>(from.getType());
     auto toType = mlir::cast<MemRefType>(to.getType());
 
-    // if the source is not contiguous we need first convert to a contiguous buffer
-    // and the store that buffer into the destination
+    // the store reads its source as one run of bytes from its start address: a view whose elements
+    // are contiguous (e.g. the leading rows of a tensor) is stored as is, any other source that is
+    // not dense is first converted to a contiguous buffer
     if (!isDenseInMemory(fromType)) {
-        // create a new empty alloc with contiguous layout
         auto fromContiguousEncoding = createDenseEncoding(fromType, torq_hl::MemorySpace::Lram);
         auto contiguousFromType = MemRefType::get(
             fromType.getShape(), fromType.getElementType(), nullptr, fromContiguousEncoding
         );
-        auto contiguousFrom =
-            memref::AllocOp::create(builder, loc, contiguousFromType, ValueRange{});
 
-        // convert the non-contiguous input data into the contiguous buffer
-        torq_hl::ConvertOp::create(
-            builder, loc, TypeRange{}, contiguousFrom, from,
-            /*requirements=*/nullptr, /*encoding=*/fromContiguousEncoding
-        );
+        if (!isContiguousInMemory(fromType)) {
+            // create a new empty alloc with contiguous layout
+            auto contiguousFrom =
+                memref::AllocOp::create(builder, loc, contiguousFromType, ValueRange{});
 
-        from = contiguousFrom;
+            // convert the non-contiguous input data into the contiguous buffer
+            torq_hl::ConvertOp::create(
+                builder, loc, TypeRange{}, contiguousFrom, from,
+                /*requirements=*/nullptr, /*encoding=*/fromContiguousEncoding
+            );
+
+            from = contiguousFrom;
+        }
+
+        // the strides of the copy are those of a dense source
         fromType = contiguousFromType;
     }
 
