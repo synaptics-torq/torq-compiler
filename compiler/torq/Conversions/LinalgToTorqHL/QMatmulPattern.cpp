@@ -617,12 +617,17 @@ bool matchQMatmulFcChain(linalg::MatmulOp matmulOp, QMatmulFcChain &m) {
     // Recover an [O, K] view of the weights, needed below for the input
     // zero-point correction (reduces over K, keeps O). The decomposition
     // transposes constant [O, K] weights to [K, O] for the matmul; peel
-    // the transpose if it survived, otherwise transpose rhs back below.
+    // the transpose if it survived, otherwise transpose rhs ([K, O], as
+    // linalg.matmul defines it) back below. Decide by the peel, not by the
+    // shape: square weights look the same either way.
     m.weightsOMajor = m.rhs;
-    if (auto transposeOp = m.rhs.getDefiningOp<linalg::TransposeOp>())
+    m.needsTranspose = true;
+    if (auto transposeOp = m.rhs.getDefiningOp<linalg::TransposeOp>();
+        transposeOp && transposeOp.getPermutation() == ArrayRef<int64_t>{1, 0}) {
         m.weightsOMajor = transposeOp.getInput();
+        m.needsTranspose = false;
+    }
     auto weightsTy = cast<RankedTensorType>(m.weightsOMajor.getType());
-    m.needsTranspose = weightsTy.getShape()[0] != O;
     if (m.needsTranspose && (weightsTy.getShape()[1] != O || weightsTy.getShape()[0] != K))
         return false;
 

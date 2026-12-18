@@ -37,6 +37,19 @@ def make_qdq_gemm():
     return g.export(g.quantize(y, 0.11942443996667862, 44, dtype=I8, shape=[1, 1000]))
 
 
+def make_qdq_gemm_square(trans_b):
+    """Square weights and an input zero point: the correction must sum the weights over K."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=18)
+    x = g.input("x", I8, [1, 64])
+    weights = g.const(rng.integers(-128, 128, [64, 64], dtype=np.int8), I8)
+    bias = g.const(rng.integers(-2000, 2000, [64], dtype=np.int32), I32)
+    y = g.op("Gemm", g.dequantize(x, 0.0069, 37), g.dequantize(weights, 0.03, 0),
+             g.dequantize(bias, g.const([0.0069 * 0.03], F32), 0, zp_dtype=I32),
+             alpha=1.0, beta=1.0, transB=trans_b)
+    return g.export(g.quantize(y, 0.25, 0, dtype=I8, shape=[1, 64]))
+
+
 CASES = {
     "gemm-fc-row-channel-tiling-bf16": partial(_make_gemm, [207, 1152], [1152, 288]),
     "gemm_bf16": partial(
@@ -47,6 +60,8 @@ CASES = {
         bias_range=(-0.94921875, 0.859375),
     ),
     'qdq-gemm': make_qdq_gemm,
+    'qdq-gemm-square': partial(make_qdq_gemm_square, 1),
+    'qdq-gemm-square-transb0': partial(make_qdq_gemm_square, 0),
 }
 
 CONFIG = {
