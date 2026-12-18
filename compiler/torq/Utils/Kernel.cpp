@@ -505,7 +505,7 @@ bool isInt(DType type) {
     }
 }
 
-static DType getPackedType(DType type) {
+DType getPackedType(DType type) {
     switch (type) {
     case DType::int8:
     case DType::uint8:
@@ -515,21 +515,29 @@ static DType getPackedType(DType type) {
         return DType::int16x2;
     case DType::bf16:
         return DType::bf16x2;
+    case DType::int32:
+    case DType::uint32:
+        return type;
     default:
         return DType::none;
     }
 }
 
-static int getPackFactor(DType type) {
+DType getUnpackedType(DType type) {
     switch (type) {
     case DType::int8x4:
-        return 4;
+        return DType::int8;
     case DType::int16x2:
+        return DType::int16;
     case DType::bf16x2:
-        return 2;
+        return DType::bf16;
     default:
-        return 1;
+        return type;
     }
+}
+
+static int getPackFactor(DType type) {
+    return type == DType::none ? 1 : sizeofType(type) / sizeofType(getUnpackedType(type));
 }
 
 static bool isPacked(DType type) { return getPackFactor(type) > 1; }
@@ -918,6 +926,42 @@ int Data::offset() const { return _offset; }
 
 void Data::setOffset(int offset) { _offset = offset; }
 
+Data &Data::bitCast(DType newType) {
+    DType prevType = elementType();
+    int prevSize = sizeofTypeBits(prevType);
+    int newSize = sizeofTypeBits(newType);
+    setElementType(newType);
+    if (prevSize == newSize) {
+        return *this;
+    }
+    assert(!shape().empty() && "Bitcast requires same element size for scalars");
+    assert(
+        denseElementCount(shape(), 1) > 0 &&
+        "Bitcast requires same element size for non-dense inner dim"
+    );
+    int factor = max(newSize / prevSize, 1);
+    assert(shape().back().count % factor == 0 && "Last dim not multiple of new type size");
+
+    getShape().back().count = shape().back().count * prevSize / newSize;
+    // Adjust all the strides above the last dimension
+    for (int i = 0; i < shape().size() - 1; ++i) {
+        auto &stride = getShape()[i].stride;
+        if (stride.intVal.has_value()) {
+            assert(stride.intVal.value() % factor == 0 && "Stride not multiple of new type size");
+            stride.intVal = stride.intVal.value() * prevSize / newSize;
+        }
+    }
+
+    // Adjust offset
+    if (offset() % factor != 0) {
+        llvm::errs() << "Error: offset " << offset() << " not multiple of new type size\n";
+        assert(false && "Offset not multiple of new type size");
+    }
+    setOffset(offset() * prevSize / newSize);
+
+    return *this;
+}
+
 llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const Data &shape) {
     os << shape.name() << shape.subShape();
     if (shape.offset()) {
@@ -948,6 +992,11 @@ LData &LData::insertDim(int pos, const ShapeItem &item) {
     pos = normalizeIndex(pos, true);
     auto &shape = getShape();
     shape.insert(shape.begin() + pos, item);
+    return *this;
+}
+
+IData &IData::bitCast(DType newType) {
+    Data::bitCast(newType);
     return *this;
 }
 
@@ -1100,35 +1149,7 @@ LData &LData::broadcastAs(const LData &other, int numDims) {
 }
 
 LData &LData::bitCast(DType newType) {
-    DType prevType = elementType();
-    int prevSize = sizeofTypeBits(prevType);
-    int newSize = sizeofTypeBits(newType);
-    setElementType(newType);
-    if (prevSize == newSize) {
-        return *this;
-    }
-    assert(!shape().empty() && "Bitcast requires same element size for scalars");
-    assert(denseDims() > 0 && "Bitcast requires same element size for non-dense inner dim");
-    int factor = max(newSize / prevSize, 1);
-    assert(shape().back().count % factor == 0 && "Last dim not multiple of new type size");
-
-    getShape().back().count = shape().back().count * prevSize / newSize;
-    // Adjust all the strides above the last dimension
-    for (int i = 0; i < shape().size() - 1; ++i) {
-        auto &stride = getShape()[i].stride;
-        if (stride.intVal.has_value()) {
-            assert(stride.intVal.value() % factor == 0 && "Stride not multiple of new type size");
-            stride.intVal = stride.intVal.value() * prevSize / newSize;
-        }
-    }
-
-    // Adjust offset
-    if (offset() % factor != 0) {
-        llvm::errs() << "Error: offset " << offset() << " not multiple of new type size\n";
-        assert(false && "Offset not multiple of new type size");
-    }
-    setOffset(offset() * prevSize / newSize);
-
+    Data::bitCast(newType);
     return *this;
 }
 
@@ -1264,14 +1285,13 @@ struct SlicePrivate {
     // Add dimensions to a mem-based NDL according to the data shape and iteration variables
     // return the NDL offset
     int addMemNdlDims(
-        NdlType type, torq_hw::MemNdlDimsData &dims, const LData &data, bool fuse,
-        int appendBlockSize = -1
+        NdlType type, MemNdlDimsData &dims, const LData &data, bool fuse, int appendBlockSize = -1
     );
 
     // Add dimensions to a reg-based NDL according to the data shape and iteration variables
     void addDims(
-        NdlType type, torq_hw::RegNdlDimsData &ndlDims, const Data &data, int loadNesting,
-        bool bigM = false, bool fuseW = false
+        NdlType type, RegNdlDimsData &ndlDims, const Data &data, int loadNesting, bool bigM = false,
+        bool fuseW = false
     );
 
     // Compute the total number of H iterations in a mem-NDL of given type and id
@@ -1288,7 +1308,7 @@ struct SlicePrivate {
     void aluSetNumberFormat(DType dtype);
     DType aluGetWeightType() const;
     PData aluPData(int blockSize, DType dataType, bool isMulAcc);
-    PData aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, bool transpose);
+    PData aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, bool transpose, bool split);
     PData aluWAccumulate(const WData &wdata);
     PData aluProductAccumulate(
         const IData &idata, const WData &wdata, ALUOp1Mode acc, bool outer, bool repeatWeight
@@ -1300,10 +1320,9 @@ struct SlicePrivate {
         const PData &pdata, int actShift, int actZeroPoint, int actClipMin, int actClipMax,
         torq_hw::ACTMode actMode
     );
-    QData actShift(const PData &pdata, DType elementType, torq_hw::ACTMode actMode);
     QData actRescaleClamp(
         const PData &pdata, const BData &bdata, int actShift, int actZeroPoint, int actClipMin,
-        int actClipMax, torq_hw::ACTMode actMode
+        int actClipMax
     );
     int actWidth(DType iType, DType wType, bool biasScalePerItem);
     int wramTransposeHeight() const { return 4; }
@@ -1552,7 +1571,7 @@ int SlicePrivate::addMemNdlDims(
     ndlDims.push_back({DimType::L, MemDimTag::B, elementSize * packFactor, 1});
     ndlDims.push_back({DimType::L, MemDimTag::D, wordItems / packFactor, elementSize * packFactor});
     if (block.sgGroups > 1 && !misalignedSplit) {
-        if (block.size > 1 && !block.isEvenOddSplit) {
+        if ((block.size > 1 || type != NdlType::DEQW) && !block.isEvenOddSplit) {
             ndlDims.push_back(makeMemNdlDimData(
                 DimType::L, MemDimTag::G, block.sgGroups, block.stride, elementSize
             ));
@@ -1887,7 +1906,8 @@ void SlicePrivate::aluSetNumberFormat(DType dtype) {
     if (isFloat(dtype)) {
         _cfg.alu_format = torq_hw::NumberFormat::BF;
     }
-    else if (isInt(dtype)) {
+    else if (isInt(dtype) || isPacked(dtype)) {
+        // Packed data type are handled as ints since no computation is supported on them directly
         _cfg.alu_format = torq_hw::NumberFormat::I;
     }
     else {
@@ -2600,7 +2620,7 @@ static bool isCompareMode(torq_hw::ALUOp1Mode mode) {
            mode == ALUOp1Mode::AMAX || mode == ALUOp1Mode::AMIN;
 }
 
-PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, bool transpose) {
+PData SlicePrivate::aluAccumulate(const IData &idata, ALUOp1Mode acc, bool transpose, bool split) {
     // Configure the ALU in bypass mode with the specified accumulate operation.
     aluSetMode(ALUOp0Mode::DBYP, acc);
     const DType dataType = idata.elementType();
@@ -2616,7 +2636,7 @@ PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, b
     else if (dataType == DType::int16 || dataType == DType::bf16) {
         _cfg.alu_d_unsigned = 0b101;
     }
-    else if (dataType == DType::int32 || dataType == DType::fp32) {
+    else if (dataType == DType::int32 || dataType == DType::fp32 || isPacked(dataType)) {
         _cfg.alu_d_unsigned = 0b0111;
     }
     _cfg.alu_w_unsigned = 0;
@@ -2631,7 +2651,7 @@ PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, b
     // Check the input data
     auto iShape = idata.subShape();
     // TODO: check that iShape[rank - 1] is dense
-    const int blockSize = elementCount(iShape) * partialElWidth;
+    int blockSize = elementCount(iShape) * partialElWidth;
     if (blockSize > HwInfo::max_input && !transpose) {
         llvm::errs() << "Actual block size: " << blockSize << " > " << HwInfo::max_input << "\n";
         assert(false && "Block size too big");
@@ -2656,7 +2676,20 @@ PData SlicePrivate::aluAccumulate(const IData &idata, torq_hw::ALUOp1Mode acc, b
     // Transpose actually works on the entire PRam
     // assert(pData.dim(0) == 4 && pData.dim(1) == 16);
     PData pdata = transpose ? PData({16, 16}, getPackedType(pDataType))
-                            : aluPData(blockSize, pDataType, isMulAcc);
+                  : split   ? aluPData(blockSize, pDataType, isMulAcc)
+                            : PData(idata.subShape(), isInt(pDataType) ? DType::int32 : pDataType);
+    if (!split) {
+        // Partials have the same shape as input, but strides must be adjusted
+        for (auto &shapeItem : pdata.getShape()) {
+            if (shapeItem.stride.intVal.has_value()) {
+                // Gathered data is not dense, adjust stride to match the way it is loaded in PRam
+                // Gathered or blocked data can have strides of 18, 36 or 72 *bytes* which become
+                // respectively 16, 32, 64 *items* in the alu
+                int strideBytes = shapeItem.stride.intVal.value() * sizeofType(idata.elementType());
+                shapeItem.stride = Stride((strideBytes / 16) * 16);
+            }
+        }
+    }
 
     // Remember stack nesting level when pram is loaded
     // Will be overwritten if we are inside a for loop
@@ -2848,9 +2881,9 @@ QData SlicePrivate::actClamp(
     DType resultType = partialType;
     const Shape subShape = pdata.subShape();
     int resultCount = elementCount(subShape);
-    if (!(subShape.size() == 1 || (subShape.size() == 2 && subShape[0].count == 1))) {
+    if (!(subShape.size() <= 1 || (subShape.size() == 2 && subShape[0].count == 1))) {
         // Note: we have no issues with more generic shapes, this is just to catch usage errors
-        llvm::errs() << "Act PData must be 1D or 2D with 1 row, got: " << subShape << "\n";
+        llvm::errs() << "Act PData must be scalar, 1D or 2D with 1 row, got: " << subShape << "\n";
         assert(false && "PData shape must be 1D");
     }
     assert(resultCount <= HwInfo::act_width && "pdata size must fit Act width");
@@ -3000,37 +3033,12 @@ QData SlicePrivate::actClamp(
     return qdata;
 }
 
-QData SlicePrivate::actShift(const PData &pdata, DType elementType, torq_hw::ACTMode actMode) {
-    assert(
-        (actMode == ACTMode::LSL || actMode == ACTMode::LSR || actMode == ACTMode::ASR) &&
-        "Not a shift mode"
-    );
-    assert(
-        pdata.elementType() == DType::int32 &&
-        elementCount(pdata.subShape()) == HwInfo::act_width &&
-        "Shift needs a full row of int32 partials"
-    );
-    const int elementSize = sizeofType(elementType);
-    assert(isInt(elementType) && (elementSize == 1 || elementSize == 2 || elementSize == 4));
-
-    // Configure the ACT as for a clamp on the full int32 range, then the size of the packed values
-    // (the ACT reads the values and the amounts at this size)
-    actClamp(pdata, 0, 0, minVal(DType::int32), maxVal(DType::int32), actMode);
-    _cfg.act_sum_bits = elementSize * 8;
-
-    // The ACT shifts as many values as it has outputs: half of them for 4-byte values
-    const int resultCount = elementSize == 4 ? HwInfo::act_width / 2 : HwInfo::act_width;
-    QData qdata({resultCount}, elementType);
-    debugData(qdata);
-    return qdata;
-}
-
 QData SlicePrivate::actRescaleClamp(
     const PData &pdata, const BData &bdata, int actShift, int actZeroPoint, int actClipMin,
-    int actClipMax, torq_hw::ACTMode actMode
+    int actClipMax
 ) {
     acbr(bdata);
-    QData qdata = actClamp(pdata, actShift, actZeroPoint, actClipMin, actClipMax, actMode);
+    QData qdata = actClamp(pdata, actShift, actZeroPoint, actClipMin, actClipMax, ACTMode::ACT);
     return qdata;
 }
 
@@ -3050,8 +3058,8 @@ int SlicePrivate::actWidth(DType iType, DType wType, bool biasScalePerItem) {
     if (isFloat(iType)) {
         return HwInfo::act_width / 2;
     }
-    else if (isInt(iType)) {
-        assert(!isFloat(wType) && "Weight type can't be float for int input");
+    else if (isInt(iType) || isPacked(iType)) {
+        assert(!isFloat(wType) && "Weight type can't be float for int or packed input");
         return HwInfo::act_width /
                (wType == DType::none ? 1 : sizeofType(wType) * sizeofType(iType));
     }
@@ -3826,14 +3834,14 @@ static ALUOp1Mode toHw(Alu::Mode mode) {
 }
 
 PData Alu::accumulate(const IData &idata, Mode acc) {
-    return d->aluAccumulate(idata, toHw(acc), false);
+    return d->aluAccumulate(idata, toHw(acc), false, true);
 }
 
 PData Alu::load(const IData &idata) {
-    PData pData = d->aluAccumulate(idata, ALUOp1Mode::BOR, false);
-    assert(pData.dim(0) == 1 && "ALU load can't exceed ACT width");
-    // Make PData 1D
-    return PData({pData.shape()[1]}, pData.elementType());
+    const int maxWidth = d->actWidth(idata.elementType(), DType::none, false);
+    assert(backDimCount(idata.subShape()) <= maxWidth && "ALU load can't exceed ACT width");
+    assert(idata.subShape().size() <= 3 && "ALU load supports data up to rank 3");
+    return d->aluAccumulate(idata, ALUOp1Mode::BOR, false, false);
 }
 
 PData Alu::transpose(const IData &idata) {
@@ -3843,7 +3851,7 @@ PData Alu::transpose(const IData &idata) {
 
     // Todo: can we accept rank 2?? maybe it already works */
 
-    PData pData = d->aluAccumulate(idata, ALUOp1Mode::BYP, true);
+    PData pData = d->aluAccumulate(idata, ALUOp1Mode::BYP, true, false);
     // Transpose reorders and packs input data together in 32 bits values
     d->_iram.elementType = DType::int32;
 
@@ -4053,8 +4061,27 @@ QData Act::clamp(const PData &pdata, int clipMin, int clipMax, Mode actMode) {
     return d->actClamp(pdata, 0, 0, clipMin, clipMax, toHw(actMode));
 }
 
-QData Act::shift(const PData &pdata, DType elementType, ShiftMode shiftMode) {
-    return d->actShift(pdata, elementType, toHw(shiftMode));
+QData Act::shift(const PData &pdata, Act::ShiftMode shiftMode) {
+    Shape pShape = pdata.subShape();
+    DType pType = pdata.elementType();
+    const DType elementType = getUnpackedType(pType);
+    const int elementSize = sizeofType(elementType);
+    assert(isInt(elementType) && (elementSize == 4 || isPacked(pType)) && "Unsupported data type");
+    assert(pShape.size() == 2 && pShape[0].count == 2 && "Partials data must have two rows");
+    const int maxResults = elementSize == 4 ? HwInfo::act_width / 2 : HwInfo::act_width;
+    assert(pShape[1].count * getPackFactor(pType) <= maxResults && "Too many values to shift");
+
+    // Configure the ACT as for a clamp on the full int32 range
+    PData actPData({{HwInfo::act_width}, pType});
+    d->actClamp(actPData, 0, 0, minVal(DType::int32), maxVal(DType::int32), toHw(shiftMode));
+    d->_cfg.act_sum_bits = elementSize * 8;
+    // Avoid packed types that will be unpacked during store or append
+    d->_pram.elementType = DType::int32;
+
+    const int resultCount = pShape[1].count * getPackFactor(pType);
+    QData qdata({resultCount}, elementType);
+    debugData(qdata);
+    return qdata;
 }
 
 void Act::setRoundingMode(Rounding mode) { d->_cfg.act_round_mode = toHw(mode); }
@@ -4063,7 +4090,7 @@ QData Act::rescaleClamp(
     const PData &pdata, const BData &bdata, int shift, int zeroPoint, int clipMin, int clipMax
 ) {
     assert(!isPacked(pdata.elementType()) && "Packed types not supported here");
-    return d->actRescaleClamp(pdata, bdata, shift, zeroPoint, clipMin, clipMax, ACTMode::ACT);
+    return d->actRescaleClamp(pdata, bdata, shift, zeroPoint, clipMin, clipMax);
 }
 
 int Act::width(DType iType, DType wType, bool biasScalePerItem) const {

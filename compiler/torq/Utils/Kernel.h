@@ -240,6 +240,15 @@ class Data {
     // Note: use bitCast() to change the type of an existing tensor while preserving the content
     void setElementType(DType elType);
 
+    // Change the data type of the tensor.
+    // Provide a different view of the tensor data by reinterpreting the binary representation
+    // as elements of the new type, no actual data conversion is performed (similar to C++ bit_cast)
+    // The number of elements in the last dimension and all strides are adjusted accordingly.
+    // asserts if the last dimension does not have a size multiple of the new type size.
+    // asserts if any stride is not multiple of the new type size.
+    // for scalar tensors or with non-dense last dim, newType size must be == current type size.
+    Data &bitCast(DType newType);
+
     // Get current indexes
     const Indexes &indexes() const;
 
@@ -378,12 +387,7 @@ class LData : public DataT<LData> {
     LData &broadcastAs(const LData &other, int numDims = -1);
 
     // Change the data type of the tensor.
-    // Provide a different view of the tensor data by reinterpreting the binary representation
-    // as elements of the new type, no actual data conversion is performed (similar to C++ bit_cast)
-    // The number of elements in the last dimension and all strides are adjusted accordingly.
-    // asserts if the last dimension does not have a size multiple of the new type size.
-    // asserts if any stride is not multiple of the new type size.
-    // for scalar tensors or with non-dense last dim, newType size must be == current type size.
+    // See: Data::bitCast.
     LData &bitCast(DType newType);
 
     // Reorganize the last dimension into two sub-blocks containing elements
@@ -497,6 +501,10 @@ class IData : public DataT<IData> {
 
     // Get the repeat count
     int getRepeat() const { return _repeat; }
+
+    // Change the data type of the tensor.
+    // See: Data::bitCast.
+    IData &bitCast(DType newType);
 
   private:
     int _repeat = 1;
@@ -708,11 +716,11 @@ class Alu : SliceComponent {
                     // values give an undefined result
     };
 
-    // Load input data of shape {N} to PRam
+    // Load input data to PRam.
+    // Shape can be {} or {N} or {M, N} or {L, M, N}
     // N can be any value up to act.width(iType)
     // idata: input tensor data in iram
-    // return: pram data of shape {N}:pType
-    // where pType is int32 for integer input, iType for float input
+    // return: pram data with the same dims and type int32 for integer inputs, same iType otherwise
     PData load(const IData &idata);
 
     // Load and transpose input data to PRam
@@ -837,14 +845,14 @@ class Act : SliceComponent {
     // N can be up to width(iType)
     QData load(const PData &pdata);
 
-    // Perform clamp on partials of shape {N} or {1, N}
+    // Perform clamp on partials of shape {}, {N} or {1, N}
     // N can be up to width(iType)
     // clamped return: result data of shape {M}
     // M can be less than M if multiple partials are combined to compute each result value
     // In case of floating point partials clipMax and clipMin are interpreted as float values.
     QData clamp(const PData &pdata, int clipMin, int clipMax, Mode actMode = Mode::identity);
 
-    // Perform rescaling and clamp on partials of shape {N} or {1, N}
+    // Perform rescaling and clamp on partials of shape {}, {N} or {1, N}
     // N can be up to width(iType)
     // return: result data of shape {M}
     // M can be less than N if multiple partials are combined to compute each result value
@@ -874,12 +882,11 @@ class Act : SliceComponent {
     );
 
     // Shift elementwise values by elementwise amounts.
-    // pdata: int32 partials of shape {width(int32)}, each one holding packed values of
-    // elementType (4 int8, 2 int16 or 1 int32), as loaded by the ALU from int32 data.
-    // The first half of the partials holds the values, the second half the shift amounts.
+    // pdata: partials of shape {2, N} and type [u]int32 or packed integers
+    // The first row of the partials holds the values, the second row the shift amounts.
     // Only the 5 lower bits of an amount are used.
-    // return: result data
-    QData shift(const PData &pdata, DType elementType, ShiftMode shiftMode);
+    // return: { N * (values per partial)} results of the unpacked type
+    QData shift(const PData &pdata, ShiftMode shiftMode);
 
     // Set the rounding mode for the whole slice task.
     // If not set rounds to nearest, ties towards positive infinity (Rounding::nearestUp), as in
@@ -1100,6 +1107,9 @@ DType toUncompressed(DType type);
 
 // Return signed integer type with the given bit size
 DType getIntDType(int sizeInBits);
+
+// Return the packed version of the type if it exists
+DType getPackedType(DType type);
 
 // Return the max value for the given DType as an integer constant
 int32_t maxVal(DType type);
