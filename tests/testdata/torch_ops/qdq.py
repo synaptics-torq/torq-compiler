@@ -59,6 +59,39 @@ def make_qdq_sigmoid():
                                shape=[1, 32, 112, 112]))
 
 
+def _qdq_unary(op, x_q, out_q, shape, **attrs):
+    """A QDQ unary op of an int8 tensor: dequantize, op in f32, quantize to int8."""
+    g = OnnxGraph(opset=17)
+    x = g.input("x", I8, shape)
+    y = g.op(op, g.dequantize(x, *x_q), **attrs)
+    return g.export(g.quantize(y, *out_q, dtype=I8, shape=shape))
+
+
+def make_qdq_tanh():
+    return _qdq_unary("Tanh", (0.03125, 3), (0.0078125, 0), [1, 16, 32, 32])
+
+
+def make_qdq_elu():
+    # ONNX lowers Elu to several float generics (max, min, exp, sub, add) between the
+    # dequantize and the quantize, not to one.
+    return _qdq_unary("Elu", (0.0205, 16), (0.0126, -53), [1, 16, 32, 32], alpha=1.0)
+
+
+def make_qdq_elu_alpha():
+    return _qdq_unary("Elu", (0.0205, -20), (0.0126, -20), [1, 64], alpha=0.5)
+
+
+def make_qdq_tanh_sigmoid_shared_input():
+    # One dequantized tensor read by two chains (as the cell state of an LSTM): each chain
+    # becomes a table of the same int8 input.
+    g = OnnxGraph(opset=17)
+    shape = [1, 64]
+    x = g.dequantize(g.input("x", I8, shape), 0.04970, -20)
+    tanh = g.quantize(g.op("Tanh", x), 0.0078125, 0, dtype=I8, shape=shape)
+    sigmoid = g.quantize(g.op("Sigmoid", x), 0.00390625, -128, dtype=I8, shape=shape)
+    return g.export(tanh, sigmoid)
+
+
 def make_qdq_min_i8():
     g = OnnxGraph(opset=19)
     x = g.input("x", F32, [1, 64, 64])
@@ -89,6 +122,10 @@ CASES = {
     "qdq-mul-broadcast-const-scale-1ch-remainder": make_qdq_mul_broadcast_const_scale_1ch_remainder,
     "qdq-mul-scalar-const": make_qdq_mul_scalar_const,
     "qdq-sigmoid": make_qdq_sigmoid,
+    "qdq-tanh": make_qdq_tanh,
+    "qdq-elu": make_qdq_elu,
+    "qdq-elu-alpha": make_qdq_elu_alpha,
+    "qdq-tanh-sigmoid-shared-input": make_qdq_tanh_sigmoid_shared_input,
     "qdq_min_i8": make_qdq_min_i8,
 }
 

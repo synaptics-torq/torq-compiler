@@ -10,6 +10,9 @@
 - An i8-in/i16-out region, and two chains that share a constant table lookup (such as a GRU
   sigmoid) so both absorb the lookup and the shared lookup goes away; when another reader
   cannot fold, the shared lookup stays and is not absorbed.
+- A producer that two members of the region read (other than a constant table lookup), which the
+  region takes over. The QDQ chains with math functions (Tanh, Elu, Sigmoid) and a dequantize
+  shared with an op outside the region are checked from ONNX in test_linalg_pattern_fires.py.
 - A region one elementwise kernel computes faster than a table, which is kept as ops."""
 
 import math
@@ -343,3 +346,17 @@ def test_shared_lookup_kept_when_one_reader_cannot_fold(torq_compiler, tmp_path)
     )
     assert "arith.muli" in dump, dump
     assert "arith.subi" in dump, f"single rescale should not turn into a table:\n{dump}"
+
+
+@pytest.mark.ci
+def test_producer_read_by_two_members_is_absorbed(torq_compiler, tmp_path):
+    # The widened input feeds a multiply and an add, which meet again: both readers are in the
+    # region, so it takes the shared producer over and the whole chain becomes one table
+    ops = [_unary("a", "arg0", "i8", "i32", _WIDEN.format(zp=3)),
+           _binary("m", "a", "k", "i32", "arith.muli"),
+           _binary("s", "a", "k", "i32", "arith.addi"),
+           _binary("n", "m", "s", "i32", "arith.addi"),
+           _unary("q", "n", "i32", "i8", _NARROW)]
+    dump = _optimize(torq_compiler, tmp_path, _module(*ops, constant="3", constant_type="i32"))
+    assert len(_tables(dump)) == 1, f"expected one table lookup:\n{dump}"
+    assert "arith.muli" not in dump and "arith.subi" not in dump, f"ops left:\n{dump}"

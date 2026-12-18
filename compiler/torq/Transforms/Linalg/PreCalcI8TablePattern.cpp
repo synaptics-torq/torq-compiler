@@ -9,6 +9,7 @@
 
 #include "torq/Utils/TorqMatcherBase.h"
 
+#include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -171,9 +172,13 @@ static bool compareFloats(arith::CmpFPredicate predicate, float lhs, float rhs) 
 /// explicit trunci cannot hold is one this replay cannot predict, and the fold declines
 /// rather than guessing at the wrap.
 ///
-/// f32 values are computed in f32, one IEEE operation per arith/math op, as the reference
-/// computes them. A NaN, or an arith.fptosi out of the range of its result, is a value the
-/// replay cannot predict either, and the fold declines.
+/// f32 values are computed in f32, one IEEE operation per arith op, as the reference computes
+/// them. The math functions (exp, tanh, erf, ...) use the f32 functions of the C library. The
+/// host does not: IREE's CPU codegen replaces them with polynomial approximations
+/// (MathTransform), so where the f32 result is at a rounding boundary of the quantize, a table
+/// entry can be one step from what the host gives, and closer to the exact value. A NaN, or an
+/// arith.fptosi out of the range of its result, is a value the replay cannot predict either,
+/// and the fold declines.
 class RegionEvaluator {
   public:
     explicit RegionEvaluator(Value source) : source(source) {}
@@ -415,6 +420,25 @@ class RegionEvaluator {
                 return checked(std::signbit(values[0]) ? values[0] : values[1]);
             return checked(std::min(values[0], values[1]));
         }
+        // The functions of quantized activations (Tanh, Elu, Gelu, Log, ...), with the C
+        // library (see the class comment). A NaN, e.g. the log or the square root of a negative
+        // value, fails the match.
+        if (isa<math::ExpOp>(op))
+            return checked(std::exp(values[0]));
+        if (isa<math::ExpM1Op>(op))
+            return checked(std::expm1(values[0]));
+        if (isa<math::LogOp>(op))
+            return checked(std::log(values[0]));
+        if (isa<math::Log1pOp>(op))
+            return checked(std::log1p(values[0]));
+        if (isa<math::TanhOp>(op))
+            return checked(std::tanh(values[0]));
+        if (isa<math::ErfOp>(op))
+            return checked(std::erf(values[0]));
+        if (isa<math::SqrtOp>(op))
+            return checked(std::sqrt(values[0]));
+        if (isa<math::RsqrtOp>(op))
+            return checked(1.0f / std::sqrt(values[0]));
         return std::nullopt;
     }
 
@@ -617,6 +641,43 @@ static bool isAbsorbable(Value operand, linalg::GenericOp sharedLookup = nullptr
     return canAbsorbSharedLookup(producer);
 }
 
+/// Whether `operand` is the single result of a generic. The region may take such a producer
+/// over even when other ops read it too (e.g. the dequantize that both the max and the min
+/// branch of an Elu read): collectRegion checks those readers once the region is complete.
+static bool isGenericResult(Value operand) {
+    auto producer = operand.getDefiningOp<linalg::GenericOp>();
+    return producer && producer.getNumResults() == 1;
+}
+
+/// Whether `op` is a float function of `source` alone (every input is `source` or a compile-time
+/// scalar), as the dequantize of the activation. Its float result cannot be the activation of a
+/// region, so a region has to replay it. An integer producer (a shared lookup or rescale) is
+/// not: a region can read its result as the activation instead.
+static bool isFloatOfSource(linalg::GenericOp op, Value source, DenseMap<Value, bool> &foldable) {
+    if (!isa<FloatType>(getElementTypeOrSelf(op.getResult(0).getType())))
+        return false;
+    for (Value input : op.getInputs()) {
+        if (input != source && !isCompileTimeScalar(input, foldable))
+            return false;
+    }
+    return true;
+}
+
+/// `members` with every consumer before its producers, as the rewrite and isOneKernelRegion
+/// take them. The order the walk discovers them in has that property only while each member has
+/// one reader in the region: a producer that two members read can come before the second one.
+static SmallVector<linalg::GenericOp> consumersFirst(const SetVector<linalg::GenericOp> &members) {
+    SmallVector<Operation *> ops;
+    for (linalg::GenericOp member : members)
+        ops.push_back(member.getOperation());
+    // Producers first
+    computeTopologicalSorting(ops);
+    SmallVector<linalg::GenericOp> sorted;
+    for (Operation *op : llvm::reverse(ops))
+        sorted.push_back(cast<linalg::GenericOp>(op));
+    return sorted;
+}
+
 /// Collect the region between `source` and `root`, absorbing every generic on the way.
 /// Fails on anything the rewrite cannot reproduce exactly.
 ///
@@ -627,6 +688,8 @@ static std::optional<I8TableRegion>
 collectRegion(linalg::GenericOp root, Value source, linalg::GenericOp sharedLookup = nullptr) {
     DenseMap<Value, bool> foldable;
     SetVector<linalg::GenericOp> members;
+    // Producers with users outside what the region holds when they are reached.
+    SetVector<linalg::GenericOp> fanOut;
     DenseMap<Operation *, AffineMap> fromRoot;
     AffineMap sourceMap;
     SmallVector<linalg::GenericOp> worklist{root};
@@ -655,9 +718,12 @@ collectRegion(linalg::GenericOp root, Value source, linalg::GenericOp sharedLook
                 sourceMap = operandMap;
                 continue;
             }
-            if (!isAbsorbable(operand, sharedLookup))
+            bool absorbable = isAbsorbable(operand, sharedLookup);
+            if (!absorbable && !isGenericResult(operand))
                 return std::nullopt;
             auto producer = operand.getDefiningOp<linalg::GenericOp>();
+            if (!absorbable)
+                fanOut.insert(producer);
             // The producer's loops index its result, which this op reads through operandMap.
             if (members.insert(producer)) {
                 fromRoot[producer] = operandMap;
@@ -666,6 +732,21 @@ collectRegion(linalg::GenericOp root, Value source, linalg::GenericOp sharedLook
             else if (fromRoot.lookup(producer.getOperation()) != operandMap) {
                 return std::nullopt;
             }
+        }
+    }
+
+    // A generic that something outside the region also reads has to stay: absorbing it would
+    // leave both forms in the graph instead of replacing one. Except a float function of the
+    // activation alone (e.g. the dequantize of an LSTM cell state that a Tanh and a Concat both
+    // read): the region replays it from the activation, and it stays for its other readers,
+    // which need it anyway.
+    for (linalg::GenericOp producer : fanOut) {
+        if (isFloatOfSource(producer, source, foldable))
+            continue;
+        for (Operation *user : producer.getResult(0).getUsers()) {
+            auto userGeneric = dyn_cast<linalg::GenericOp>(user);
+            if (!userGeneric || !members.contains(userGeneric))
+                return std::nullopt;
         }
     }
 
@@ -686,7 +767,18 @@ collectRegion(linalg::GenericOp root, Value source, linalg::GenericOp sharedLook
         if (dim ? dim.getPosition() != index : !isa<AffineConstantExpr>(expr))
             return std::nullopt;
     }
-    return I8TableRegion{root, source, sourceMap, members.takeVector()};
+    return I8TableRegion{root, source, sourceMap, consumersFirst(members)};
+}
+
+/// Whether activationCandidates walks on past `operand` to its producer: a producer the region
+/// may absorb, or one that other ops read too but whose result is not i8, such as a shared
+/// dequantize, which cannot be the activation. An i8 value that several ops read is a candidate
+/// itself: past it, the walk would go on through the rest of the graph, trying a region for each
+/// i8 value it finds.
+static bool walksPast(Value operand) {
+    if (isAbsorbable(operand))
+        return true;
+    return isGenericResult(operand) && !getElementTypeOrSelf(operand.getType()).isInteger(8);
 }
 
 /// Every value the region could read as its activation: an i8 value with a static shape (the
@@ -709,7 +801,7 @@ static SmallVector<Value> activationCandidates(linalg::GenericOp root) {
             if (operandType && operandType.hasStaticShape() &&
                 operandType.getElementType().isInteger(8))
                 candidates.insert(operand);
-            if (!isAbsorbable(operand))
+            if (!walksPast(operand))
                 continue;
             auto producer = operand.getDefiningOp<linalg::GenericOp>();
             if (visited.insert(producer))
@@ -781,9 +873,8 @@ static bool isOneKernelRegion(const I8TableRegion &region) {
     if (!region.sourceMap.isIdentity())
         return false;
     // The values computed from the activation, members in producer-to-consumer order
-    // (discovery puts every consumer before its producers; an absorbed constant table lookup
-    // may have more than one consumer, and is rejected below because it is not rescale-only
-    // and has one input).
+    // (collectRegion puts every consumer before its producers; an absorbed constant table lookup
+    // is rejected below because it is not rescale-only and has one input).
     llvm::SmallPtrSet<Value, 8> fromSource{region.source};
     linalg::GenericOp combine;
     for (linalg::GenericOp member : llvm::reverse(region.members)) {
@@ -1028,10 +1119,10 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
         }
 
         rewriter.replaceOp(root, result);
-        // Erase explicitly so the driver cannot hand this pattern the same ops again. A
-        // member is discovered while its consumer is being walked, so discovery order puts
-        // every consumer before its producer and each erase drops the last use of the next;
-        // the old tables and constants lose their last use with them.
+        // Erase explicitly so the driver cannot hand this pattern the same ops again.
+        // collectRegion puts every consumer before its producers, so each erase drops the last
+        // use of the next; the old tables and constants lose their last use with them. A
+        // producer that other ops also read (a dequantize) stays for them.
         for (linalg::GenericOp member : region->members) {
             if (member != root && member.getResult(0).use_empty())
                 rewriter.eraseOp(member);

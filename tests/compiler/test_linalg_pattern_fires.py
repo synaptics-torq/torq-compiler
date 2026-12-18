@@ -1771,3 +1771,104 @@ def test_grouped_heads_preserve_matmul_and_accumulator(kv, g, k, n):
     expected = init + lhs @ np.repeat(rhs, g, axis=0)
     actual = (init.reshape(kv, g, n) + lhs.reshape(kv, g, k) @ rhs).reshape(expected.shape)
     np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
+
+
+def qdq_model(nodes, inputs, outputs, scalars):
+    """A QDQ model of `nodes`: int8 `inputs`, `outputs` given as (name, elem type, shape), and
+    scalar initializers given as name -> (value, numpy dtype). Synthetic scales, no weights."""
+    def info(name, elem, shape):
+        return helper.make_tensor_value_info(name, elem, list(shape))
+
+    inits = [numpy_helper.from_array(np.array(v, t), n) for n, (v, t) in scalars.items()]
+    graph = helper.make_graph(nodes, "qdq", [info(*i) for i in inputs], [info(*o) for o in outputs],
+                              inits)
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+QDQ_SCALES = {"x_scale": (0.03125, np.float32), "x_zp": (3, np.int8),
+              "y_scale": (0.0078125, np.float32), "y_zp": (0, np.int8)}
+
+
+def qdq_unary_model(op, shape=(1, 64), f32_output=False, x_zp=3, **attrs):
+    """int8 x -> DequantizeLinear -> `op` in f32 -> QuantizeLinear -> int8 y. With `f32_output`
+    the f32 result of `op` is a graph output too."""
+    nodes = [helper.make_node("DequantizeLinear", ["x", "x_scale", "x_zp"], ["x_f"]),
+             helper.make_node(op, ["x_f"], ["y_f"], **attrs),
+             helper.make_node("QuantizeLinear", ["y_f", "y_scale", "y_zp"], ["y"])]
+    outputs = [("y", TensorProto.INT8, shape)] + ([("y_f", TensorProto.FLOAT, shape)] if f32_output else [])
+    return qdq_model(nodes, [("x", TensorProto.INT8, shape)], outputs,
+                     {**QDQ_SCALES, "x_zp": (x_zp, np.int8)})
+
+
+def qdq_tanh_and_concat_model():
+    """As an LSTM cell state: the dequantized x feeds a QDQ Tanh and a QDQ Concat with w."""
+    nodes = [helper.make_node("DequantizeLinear", ["x", "x_scale", "x_zp"], ["x_f"]),
+             helper.make_node("Tanh", ["x_f"], ["t_f"]),
+             helper.make_node("QuantizeLinear", ["t_f", "y_scale", "y_zp"], ["t"]),
+             helper.make_node("DequantizeLinear", ["w", "x_scale", "x_zp"], ["w_f"]),
+             helper.make_node("Concat", ["x_f", "w_f"], ["c_f"], axis=1),
+             helper.make_node("QuantizeLinear", ["c_f", "y_scale", "y_zp"], ["c"])]
+    return qdq_model(nodes, [("x", TensorProto.INT8, (1, 64)), ("w", TensorProto.INT8, (1, 12))],
+                     [("t", TensorProto.INT8, (1, 64)), ("c", TensorProto.INT8, (1, 76))], QDQ_SCALES)
+
+
+def optimize_dumps(torq_compiler, tmp_path, model):
+    """The IR before and after torq-optimize-linalg-for-torq, which runs PreCalcI8TablePattern."""
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, model, pass_arg, f"--mlir-print-ir-before={pass_arg}")
+    return ir_dumps(text, "Before")[0], ir_dumps(text, "After")[0]
+
+
+# Sigmoid was a table before (QSigmoidConvert, in LinalgToTorqHL); now that math.exp is
+# replayable, PreCalcI8Table takes it first. QSigmoidConvert still lowers it in bf16 and with
+# --torq-disable-precalc-i8-table.
+QDQ_UNARY_CASES = [("Tanh", "math.tanh", {}), ("Elu", "math.exp", {"alpha": 1.0}),
+                   ("Sigmoid", "math.exp", {})]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("op,float_op,attrs", QDQ_UNARY_CASES)
+def test_qdq_unary_table_fires(torq_compiler, tmp_path, op, float_op, attrs):
+    # dequant -> f32 op -> quant is a function of one int8 value: PreCalcI8Table makes it one
+    # table lookup. Elu is five float generics, two of which read the dequantized value.
+    before, after = optimize_dumps(torq_compiler, tmp_path, qdq_unary_model(op, **attrs))
+    assert float_op in before, f"control: no {float_op}:\n{before}"
+    assert float_op not in after, f"the {op} chain is left:\n{after}"
+    assert "tensor.extract" in after, f"no table lookup for the {op} chain:\n{after}"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("op,float_op,attrs", QDQ_UNARY_CASES)
+def test_qdq_unary_chain_has_no_host_program(torq_compiler, tmp_path, op, float_op, attrs):
+    # With the host available (the default), the QDQ chain runs on the NPU.
+    text = dump_after(torq_compiler, tmp_path, qdq_unary_model(op, **attrs),
+                      "torq-assign-operations-to-cpu-programs")
+    dumps = [d for d in ir_dumps(text, "After") if "check_needs_tiling" not in d]
+    assert dumps and all('torq_hl.program "host_' not in d for d in dumps), \
+        f"{op}: a host program is left:\n{dumps}"
+
+
+@pytest.mark.ci
+def test_qdq_table_skips_chain_value_used_outside(torq_compiler, tmp_path):
+    # The f32 Tanh result is also a graph output: replacing the chain would drop that value.
+    _, after = optimize_dumps(torq_compiler, tmp_path, qdq_unary_model("Tanh", f32_output=True))
+    assert "math.tanh" in after, f"the chain was replaced although its f32 value is used:\n{after}"
+
+
+@pytest.mark.ci
+def test_qdq_table_skips_nan_chain(torq_compiler, tmp_path):
+    # x reaches -4.1 (zero point 3): log gives NaN there, which has no table value.
+    _, after = optimize_dumps(torq_compiler, tmp_path, qdq_unary_model("Log"))
+    assert "math.log" in after, f"a chain with NaN values became a table:\n{after}"
+    # Control: with zero point -128, x >= 0 and every value has a table entry.
+    _, after = optimize_dumps(torq_compiler, tmp_path, qdq_unary_model("Log", x_zp=-128))
+    assert "math.log" not in after, f"control: the Log chain without NaN is left:\n{after}"
+
+
+@pytest.mark.ci
+def test_qdq_table_fires_with_shared_dequantize(torq_compiler, tmp_path):
+    # The dequantized x also feeds a Concat: the Tanh chain still becomes a table, and the
+    # dequantize stays for the Concat.
+    _, after = optimize_dumps(torq_compiler, tmp_path, qdq_tanh_and_concat_model())
+    assert "math.tanh" not in after, f"the Tanh chain is left:\n{after}"
+    assert "tensor.concat" in after, f"the concat is gone:\n{after}"
