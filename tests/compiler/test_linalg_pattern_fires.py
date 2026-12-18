@@ -2031,3 +2031,95 @@ def test_exp_pattern_skips_other_exp_bodies(torq_compiler, tmp_path):
                                        "torq-linalg-to-torqhl-conversion")
     assert out.count("math.exp") == 2, f"an exp body was lowered as exp of its input:\n{out}"
     assert "arith.subf" in out and "arith.mulf" in out, f"a body op was dropped:\n{out}"
+
+
+def _onnx_pc_sym_dequant_matmul(x_shape, k, n):
+    rng = np.random.default_rng(7)
+    scale = rng.uniform(0.005, 0.05, size=(n,)).astype(ml_dtypes.bfloat16)
+    inits = [
+        numpy_helper.from_array(rng.integers(-128, 128, size=(k, n), dtype=np.int8), "wq"),
+        numpy_helper.from_array(scale, "scale"),
+        numpy_helper.from_array(np.zeros(n, dtype=np.int8), "zp"),
+    ]
+    nodes = [
+        helper.make_node("DequantizeLinear", ["wq", "scale", "zp"], ["w_dq"], axis=1),
+        helper.make_node("MatMul", ["x", "w_dq"], ["y"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "pc_dq_mm",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [*x_shape, k])],
+        [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [*x_shape, n])],
+        inits,
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+
+# A rank-3 input reaches the pattern as an f32 matmul, then an expand_shape and a truncf to bf16.
+@pytest.mark.ci
+@pytest.mark.parametrize("x_shape", [[8], [1, 8], [2, 8]], ids=["rank2", "rank3", "rank3_batch2"])
+def test_per_channel_dequant_matmul_fires_weight_first_multislice(torq_compiler, tmp_path, x_shape):
+    phases_dir = tmp_path / "phases"
+    dump = dump_after(
+        torq_compiler,
+        tmp_path,
+        _onnx_pc_sym_dequant_matmul(x_shape, k=64, n=64),
+        "torq-optimize-linalg-for-torq",
+        "--torq-disable-host",
+        "--torq-disable-css",
+        "--mlir-print-ir-before=torq-optimize-linalg-for-torq",
+        f"--dump-compilation-phases-to={phases_dir}",
+    )
+    before = "\n".join(ir_dumps(dump, "Before"))
+    after = "\n".join(ir_dumps(dump, "After"))
+    assert "arith.subi" in before and "arith.subi" not in after, after
+    assert "linalg.batch_matmul" in after and "arith.sitofp" in after, after
+
+    et_text = next(phases_dir.glob("*executable-targets.mlir")).read_text()
+    # SL2610 has 2 slices; N=64 splits across both slices with W-bus SI expand.
+    assert et_text.count("weight_format = SI") >= 2 and "css_linalg" not in et_text, et_text
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("case", ["nonzero_init", "swapped_subi", "m_eq_1", "asymmetric_zp"])
+def test_per_channel_dequant_matmul_declines_invalid_forms(torq_compiler, tmp_path, case):
+    m = 1 if case == "m_eq_1" else 4
+    init_val = "1.000000e+00" if case == "nonzero_init" else "0.000000e+00"
+    zp_val = "[1, -2, 3]" if case == "asymmetric_zp" else "0"
+    sub_expr = (
+        "arith.subi %ze, %we : i32" if case == "swapped_subi" else "arith.subi %we, %ze : i32"
+    )
+    module = f"""
+#id = affine_map<(d0, d1) -> (d0, d1)>
+#col = affine_map<(d0, d1) -> (d1)>
+func.func @main(%arg0: tensor<{m}x4xbf16>) -> tensor<{m}x3xbf16> {{
+  %wq = arith.constant dense<[[1, -2, 3], [4, 5, -6], [7, -8, 9], [0, 1, -1]]> : tensor<4x3xi8>
+  %sc = arith.constant dense<[1.0e-02, 2.0e-02, 3.0e-02]> : tensor<3xbf16>
+  %zp = arith.constant dense<{zp_val}> : tensor<3xi8>
+  %e = tensor.empty() : tensor<4x3xbf16>
+  %dq = linalg.generic {{
+      indexing_maps = [#id, #col, #col, #id], iterator_types = ["parallel", "parallel"]
+  }} ins(%wq, %sc, %zp : tensor<4x3xi8>, tensor<3xbf16>, tensor<3xi8>)
+     outs(%e : tensor<4x3xbf16>) {{
+  ^bb0(%w: i8, %s: bf16, %z: i8, %init: bf16):
+    %we = arith.extsi %w : i8 to i32
+    %ze = arith.extsi %z : i8 to i32
+    %sd = {sub_expr}
+    %f = arith.sitofp %sd : i32 to bf16
+    %p = arith.mulf %f, %s : bf16
+    linalg.yield %p : bf16
+  }} -> tensor<4x3xbf16>
+  %c = arith.constant {init_val} : bf16
+  %i0 = tensor.empty() : tensor<{m}x3xbf16>
+  %i = linalg.fill ins(%c : bf16) outs(%i0 : tensor<{m}x3xbf16>) -> tensor<{m}x3xbf16>
+  %y = linalg.matmul ins(%arg0, %dq : tensor<{m}x4xbf16>, tensor<4x3xbf16>)
+      outs(%i : tensor<{m}x3xbf16>) -> tensor<{m}x3xbf16>
+  return %y : tensor<{m}x3xbf16>
+}}
+"""
+    out = run_optimize_pass_standalone(
+        torq_compiler, tmp_path, module, "torq-optimize-linalg-for-torq"
+    )
+    assert "tensor<1x3x4xi8>" not in out, out
+    if case != "m_eq_1":
+        assert "linalg.matmul" in out and "linalg.batch_matmul" not in out, out

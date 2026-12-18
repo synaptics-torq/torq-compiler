@@ -25,11 +25,13 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "numeric"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Endian.h"
 
 #define DEBUG_TYPE "torq-optimize-matmul-op-pattern"
 
@@ -1800,6 +1802,19 @@ static bool isZeroFillThroughReshapes(Value init) {
     return fill && matchPattern(fill.value(), m_AnyZeroFloat());
 }
 
+// Returns true if `op` is an elementwise generic with identity maps whose body only truncates its
+// single input.
+static bool isTruncfGeneric(linalg::GenericOp op) {
+    if (!op || op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 ||
+        !linalg::isElementwise(op) ||
+        !llvm::all_of(op.getIndexingMapsArray(), [](AffineMap m) { return m.isIdentity(); }))
+        return false;
+    Block *body = op.getBody();
+    auto truncf = body->getTerminator()->getOperand(0).getDefiningOp<arith::TruncFOp>();
+    return truncf && truncf.getIn() == body->getArgument(0) &&
+           llvm::hasNItems(body->getOperations(), 2);
+}
+
 // torch-mlir (ConvertAtenMatmulOp) accumulates a bf16 matmul in f32 and truncates the result to
 // bf16 in a separate generic. The torq matmul can write bf16 directly, so the f32 result only
 // adds a full f32 tensor between the two ops and a separate conversion pass. Write bf16 from the
@@ -1809,17 +1824,7 @@ class FoldTruncfIntoFloatMatmulPattern : public OpRewritePattern<linalg::Generic
     using OpRewritePattern::OpRewritePattern;
 
     LogicalResult matchAndRewrite(linalg::GenericOp truncOp, PatternRewriter &rewriter) const {
-        if (truncOp.getNumDpsInputs() != 1 || truncOp.getNumDpsInits() != 1 ||
-            !linalg::isElementwise(truncOp) ||
-            !llvm::all_of(truncOp.getIndexingMapsArray(), [](AffineMap m) {
-                return m.isIdentity();
-            })) {
-            return failure();
-        }
-        Block *body = truncOp.getBody();
-        auto truncf = body->getTerminator()->getOperand(0).getDefiningOp<arith::TruncFOp>();
-        if (!truncf || truncf.getIn() != body->getArgument(0) ||
-            !llvm::hasNItems(body->getOperations(), 2)) {
+        if (!isTruncfGeneric(truncOp)) {
             return failure();
         }
 
@@ -1980,6 +1985,358 @@ class UnfoldBroadcastLhsBatchMatmulPattern : public OpRewritePattern<linalg::Bat
     }
 };
 
+namespace {
+
+struct PerChannelDequantMatch {
+    Attribute wqAttr;
+    Value scale;
+    int64_t K = 0;
+    int64_t N = 0;
+};
+
+void buildSiToFpBf16Body(OpBuilder &b, Location loc, ValueRange args) {
+    Value v = arith::SIToFPOp::create(b, loc, b.getBF16Type(), args[0]);
+    linalg::YieldOp::create(b, loc, v);
+}
+
+void buildMulFBody(OpBuilder &b, Location loc, ValueRange args) {
+    Value v = arith::MulFOp::create(b, loc, args[0], args[1]);
+    linalg::YieldOp::create(b, loc, v);
+}
+
+// True when `init`, possibly behind reshapes, is uninitialized (`tensor.empty`) or zero-filled
+// (`linalg.fill`).
+bool isZeroOrEmptyInit(Value init) {
+    if (isZeroFillThroughReshapes(init))
+        return true;
+    while (isa_and_nonnull<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(init.getDefiningOp()))
+        init = init.getDefiningOp()->getOperand(0);
+    return init.getDefiningOp<tensor::EmptyOp>() != nullptr;
+}
+
+// The truncf to bf16 of the f32 result of a matmul, behind an optional expand_shape (set in
+// `expandOp`). An ONNX MatMul with a rank-3 input has this form once its broadcast-weight
+// batch_matmul is collapsed to a rank-2 matmul.
+linalg::GenericOp matchTrailingTruncfToBf16(Value matmulResult, tensor::ExpandShapeOp &expandOp) {
+    Value value = matmulResult;
+    if (!value.hasOneUse())
+        return {};
+    if (auto expand = dyn_cast<tensor::ExpandShapeOp>(*value.getUsers().begin())) {
+        if (!expand.getResult().hasOneUse())
+            return {};
+        expandOp = expand;
+        value = expand.getResult();
+    }
+    auto truncOp = dyn_cast<linalg::GenericOp>(*value.getUsers().begin());
+    if (!isTruncfGeneric(truncOp) || truncOp.getDpsInputOperand(0)->get() != value ||
+        !getElementTypeOrSelf(truncOp.getResult(0).getType()).isBF16())
+        return {};
+    return truncOp;
+}
+
+bool isArgOrExtSI(Value v, Block *body, unsigned argNo, size_t &ops) {
+    if (auto ext = v.getDefiningOp<arith::ExtSIOp>()) {
+        ++ops;
+        v = ext.getIn();
+    }
+    return v == body->getArgument(argNo);
+}
+
+// Match mulf(sitofp([subi](extsi?(w), extsi?(zp))), scale) (mulf commutative, strict w - zp).
+// The IREE 3.14 importer emits the dequant in f32 with a final truncf to the
+// bf16 result and an extf on the scale:
+//   truncf(mulf(sitofp([subi](extsi?(w), extsi?(zp))), extf(scale)))
+// Both forms are accepted; the exact op count still pins the chain.
+bool matchSymmetricPerChannelDequantBody(linalg::GenericOp dqOp) {
+    Block *body = dqOp.getBody();
+    Value yielded = body->getTerminator()->getOperand(0);
+    size_t extraOps = 0; // wrappers between the yielded value and the mulf core
+    if (auto trunc = yielded.getDefiningOp<arith::TruncFOp>()) {
+        ++extraOps;
+        yielded = trunc.getIn();
+    }
+    auto mulf = yielded.getDefiningOp<arith::MulFOp>();
+    if (!mulf)
+        return false;
+    Value scaleArg = body->getArgument(1);
+    Value scaleSide;
+    if (mulf.getRhs() == scaleArg)
+        scaleSide = mulf.getRhs();
+    else if (mulf.getLhs() == scaleArg)
+        scaleSide = mulf.getLhs();
+    else {
+        for (Value v : {mulf.getLhs(), mulf.getRhs()}) {
+            if (auto ext = v.getDefiningOp<arith::ExtFOp>(); ext && ext.getIn() == scaleArg) {
+                scaleSide = v;
+                ++extraOps;
+                break;
+            }
+        }
+    }
+    if (!scaleSide)
+        return false;
+    Value castVal = mulf.getLhs() == scaleSide ? mulf.getRhs() : mulf.getLhs();
+    auto sitofp = castVal.getDefiningOp<arith::SIToFPOp>();
+    if (!sitofp)
+        return false;
+
+    size_t ops = 3 + extraOps; // yield + mulf + sitofp (+ truncf/extf wrappers)
+    if (dqOp.getNumDpsInputs() == 3) {
+        auto subi = sitofp.getIn().getDefiningOp<arith::SubIOp>();
+        if (!subi || !isArgOrExtSI(subi.getLhs(), body, 0, ops) ||
+            !isArgOrExtSI(subi.getRhs(), body, 2, ops))
+            return false;
+        ++ops;
+    }
+    else if (!isArgOrExtSI(sitofp.getIn(), body, 0, ops)) {
+        return false;
+    }
+    return body->getOperations().size() == ops;
+}
+
+// True if `zp` is an all-zero rank-1 integer constant of length `expectedCount`.
+bool isAllZeroIntConstant(Value zp, int64_t expectedCount) {
+    auto zpType = dyn_cast<RankedTensorType>(zp.getType());
+    Attribute attr;
+    if (!zpType || zpType.getRank() != 1 || !zpType.hasStaticShape() ||
+        zpType.getDimSize(0) != expectedCount || !zpType.getElementType().isInteger() ||
+        !matchPattern(zp, m_Constant(&attr)))
+        return false;
+    if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
+        if (dense.isSplat())
+            return dense.getSplatValue<APInt>().isZero();
+        return llvm::all_of(dense.getValues<APInt>(), [](const APInt &v) { return v.isZero(); });
+    }
+    if (auto resource = dyn_cast<DenseResourceElementsAttr>(attr)) {
+        if (!zpType.getElementType().isInteger(8))
+            return false;
+        AsmResourceBlob *blob = resource.getRawHandle().getBlob();
+        return blob && static_cast<int64_t>(blob->getData().size()) == expectedCount &&
+               llvm::all_of(blob->getData(), [](char b) { return b == 0; });
+    }
+    return false;
+}
+
+// Match a symmetric per-channel i8 DequantizeLinear (axis = 1) generic:
+//   dequant(wq[K, N] i8, scale[N] bf16, [zp=0]) -> [K, N] bf16.
+LogicalResult matchSymmetricPerChannelDequantRhs(Value rhs, PerChannelDequantMatch &match) {
+    auto dqOp = rhs.getDefiningOp<linalg::GenericOp>();
+    if (!dqOp || !dqOp->hasOneUse() || dqOp.getNumDpsInits() != 1 || !dqOp.isAllParallelLoops())
+        return failure();
+    unsigned numIns = dqOp.getNumDpsInputs();
+    if (numIns != 2 && numIns != 3)
+        return failure();
+
+    Value wq = dqOp.getInputs()[0];
+    Value scale = dqOp.getInputs()[1];
+    auto wqType = dyn_cast<RankedTensorType>(wq.getType());
+    auto scaleType = dyn_cast<RankedTensorType>(scale.getType());
+    auto dqType = dyn_cast<RankedTensorType>(rhs.getType());
+    if (!wqType || !scaleType || !dqType || !wqType.hasStaticShape() ||
+        !scaleType.hasStaticShape() || !dqType.hasStaticShape() || wqType.getRank() != 2 ||
+        scaleType.getRank() != 1 || dqType.getRank() != 2 || wqType.getShape() != dqType.getShape())
+        return failure();
+    if (!wqType.getElementType().isInteger(8) || !scaleType.getElementType().isBF16() ||
+        !dqType.getElementType().isBF16())
+        return failure();
+
+    int64_t K = wqType.getDimSize(0), N = wqType.getDimSize(1);
+    if (K <= 1 || N <= 1 || scaleType.getDimSize(0) != N)
+        return failure();
+
+    MLIRContext *ctx = dqOp.getContext();
+    AffineMap id2 = AffineMap::getMultiDimIdentityMap(2, ctx);
+    AffineMap colMap = AffineMap::get(2, 0, {getAffineDimExpr(1, ctx)}, ctx);
+    auto maps = dqOp.getIndexingMapsArray();
+    if (maps[0] != id2 || maps[1] != colMap || (numIns == 3 && maps[2] != colMap) ||
+        maps[numIns] != id2)
+        return failure();
+
+    Attribute wqAttr;
+    if (!matchPattern(wq, m_Constant(&wqAttr)) ||
+        !isa<DenseIntElementsAttr, DenseResourceElementsAttr>(wqAttr))
+        return failure();
+    if (numIns == 3 && !isAllZeroIntConstant(dqOp.getInputs()[2], N))
+        return failure();
+    if (!matchSymmetricPerChannelDequantBody(dqOp))
+        return failure();
+
+    match = {wqAttr, scale, K, N};
+    return success();
+}
+
+// Transpose `[K, N]` i8 constant (inline dense or resource blob) into `[1, N, K]` i8.
+FailureOr<DenseElementsAttr>
+buildWeightFirstI8Attr(const PerChannelDequantMatch &m, MLIRContext *ctx) {
+    int64_t K = m.K, N = m.N, numElems = K * N;
+    auto outType = RankedTensorType::get({1, N, K}, IntegerType::get(ctx, 8));
+    ArrayRef<char> data;
+    if (auto dense = dyn_cast<DenseIntElementsAttr>(m.wqAttr)) {
+        if (dense.isSplat())
+            return DenseElementsAttr::get(outType, dense.getSplatValue<int8_t>());
+        data = dense.getRawData();
+    }
+    else {
+        AsmResourceBlob *blob = cast<DenseResourceElementsAttr>(m.wqAttr).getRawHandle().getBlob();
+        if (!blob)
+            return failure();
+        data = blob->getData();
+    }
+    if (static_cast<int64_t>(data.size()) != numElems)
+        return failure();
+    SmallVector<char> outBytes(numElems);
+    for (int64_t k = 0; k < K; ++k)
+        for (int64_t n = 0; n < N; ++n)
+            outBytes[n * K + k] = data[k * N + n];
+    return DenseElementsAttr::getFromRawBuffer(outType, outBytes);
+}
+
+// Materialize a `DenseResourceElementsAttr` bf16 constant as inline `DenseFPElementsAttr`
+// so `Serializer::processGlobalOp` can serialize it. Non-resource values pass through.
+FailureOr<Value>
+materializeBf16ResourceIfNeeded(Value val, Location loc, PatternRewriter &rewriter) {
+    Attribute attr;
+    if (!matchPattern(val, m_Constant(&attr)))
+        return val;
+    auto resource = dyn_cast<DenseResourceElementsAttr>(attr);
+    if (!resource)
+        return val;
+    auto type = cast<RankedTensorType>(val.getType());
+    int64_t count = type.getNumElements();
+    AsmResourceBlob *blob = resource.getRawHandle().getBlob();
+    if (!blob || static_cast<int64_t>(blob->getData().size()) != count * 2)
+        return failure();
+    ArrayRef<char> data = blob->getData();
+    SmallVector<APFloat> values;
+    values.reserve(count);
+    for (int64_t i = 0; i < count; ++i) {
+        uint16_t bits =
+            llvm::support::endian::read16le(reinterpret_cast<const uint8_t *>(data.data() + 2 * i));
+        values.emplace_back(APFloat::BFloat(), APInt(16, bits));
+    }
+    return arith::ConstantOp::create(rewriter, loc, type, DenseFPElementsAttr::get(type, values))
+        .getResult();
+}
+
+// Rebuild `matmul(x[M, K], dequant(wq[K, N], scale[N]))` as a weight-first
+// `linalg.batch_matmul` ([1, N, K] x [1, K, M]) followed by per-channel scale
+// and transpose back to `[M, N]`. Returns the bf16 `[M, N]` result.
+FailureOr<Value> buildWeightFirstBatchMatmul(
+    linalg::MatmulOp op, Value x, const PerChannelDequantMatch &dq, PatternRewriter &rewriter
+) {
+    MLIRContext *ctx = rewriter.getContext();
+    FailureOr<DenseElementsAttr> wqTAttr = buildWeightFirstI8Attr(dq, ctx);
+    if (failed(wqTAttr))
+        return rewriter.notifyMatchFailure(op, "failed to materialize transposed i8 weights");
+
+    Location loc = op.getLoc();
+    FailureOr<Value> scaleVal = materializeBf16ResourceIfNeeded(dq.scale, loc, rewriter);
+    if (failed(scaleVal))
+        return rewriter.notifyMatchFailure(op, "failed to materialize resource scale constant");
+
+    int64_t M = cast<RankedTensorType>(x.getType()).getDimSize(0), K = dq.K, N = dq.N;
+    Type bf16 = rewriter.getBF16Type();
+    AffineMap id3 = rewriter.getMultiDimIdentityMap(3);
+    SmallVector<utils::IteratorType> par3(3, utils::IteratorType::parallel);
+    SmallVector<ReassociationIndices> unitBatchReassoc = {{0, 1}, {2}};
+
+    // 1. Transposed signed i8 weight [1, N, K] + pure sitofp peeled to W-bus SI.
+    Value wqT = arith::ConstantOp::create(rewriter, loc, *wqTAttr);
+    auto sitType = RankedTensorType::get({1, N, K}, bf16);
+    Value sitInit = tensor::EmptyOp::create(rewriter, loc, sitType.getShape(), bf16);
+    Value sit = linalg::GenericOp::create(
+                    rewriter, loc, TypeRange{sitType}, ValueRange{wqT}, ValueRange{sitInit},
+                    SmallVector<AffineMap>{id3, id3}, par3, buildSiToFpBf16Body
+    )
+                    .getResult(0);
+
+    // 2. Transpose activation [M, K] -> [K, M] and expand to [1, K, M].
+    Value xt2d = transposeValue(x, {1, 0}, loc, rewriter);
+    auto xtType = RankedTensorType::get({1, K, M}, bf16);
+    Value xt = tensor::ExpandShapeOp::create(rewriter, loc, xtType, xt2d, unitBatchReassoc);
+
+    // 3. Weight-first batch_matmul [1, N, M] (sliced along N across hardware slices).
+    auto cTType = RankedTensorType::get({1, N, M}, bf16);
+    Value cTEmpty = tensor::EmptyOp::create(rewriter, loc, cTType.getShape(), bf16);
+    Value cTZero = arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(bf16));
+    Value cTInit = linalg::FillOp::create(rewriter, loc, cTZero, cTEmpty).getResult(0);
+    Value cT = linalg::BatchMatmulOp::create(
+                   rewriter, loc, TypeRange{cTType}, ValueRange{sit, xt}, ValueRange{cTInit}
+    )
+                   .getResult(0);
+
+    // 4. Apply per-channel scale, collapse [1, N, M] -> [N, M], and transpose to [M, N].
+    AffineMap scaleMap = AffineMap::get(3, 0, {getAffineDimExpr(1, ctx)}, ctx);
+    Value cSEmpty = tensor::EmptyOp::create(rewriter, loc, cTType.getShape(), bf16);
+    Value cS = linalg::GenericOp::create(
+                   rewriter, loc, TypeRange{cTType}, ValueRange{cT, *scaleVal}, ValueRange{cSEmpty},
+                   SmallVector<AffineMap>{id3, scaleMap, id3}, par3, buildMulFBody
+    )
+                   .getResult(0);
+    auto cS2dType = RankedTensorType::get({N, M}, bf16);
+    Value cS2d = tensor::CollapseShapeOp::create(rewriter, loc, cS2dType, cS, unitBatchReassoc);
+    return transposeValue(cS2d, {1, 0}, loc, rewriter);
+}
+
+} // namespace
+
+// Weight-first rewrite for rank-2 symmetric per-channel i8 dequant matmuls (M > 1):
+//   matmul(x[M, K] bf16, dequant(wq[K, N] i8, scale[N] bf16, [zp=0]))
+// Emits weight-first `linalg.batch_matmul` ([1, N, K] x [1, K, M]) so
+// `LinalgSlicingPass` splits along N across slices and `MatmulOpRewrite` peels
+// the `sitofp` cast onto the WRAM W-bus. The matmul writes bf16, or f32 that a
+// truncf to bf16 follows, possibly behind the expand_shape of a rank-3 input.
+class WeightFirstPerChannelMatmulPattern : public OpRewritePattern<linalg::MatmulOp> {
+  public:
+    explicit WeightFirstPerChannelMatmulPattern(MLIRContext *context)
+        : OpRewritePattern(context, /*benefit=*/2) {}
+
+    LogicalResult matchAndRewrite(linalg::MatmulOp op, PatternRewriter &rewriter) const override {
+        if (op.getIndexingMapsArray() != linalg::MatmulOp::getDefaultIndexingMaps(op.getContext()))
+            return rewriter.notifyMatchFailure(op, "non-default matmul indexing maps");
+
+        Value x = op.getInputs()[0];
+        auto xType = dyn_cast<RankedTensorType>(x.getType());
+        auto outType = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+        if (!xType || !outType || !xType.hasStaticShape() || !outType.hasStaticShape() ||
+            !xType.getElementType().isBF16())
+            return rewriter.notifyMatchFailure(op, "expected a static matmul with a bf16 lhs");
+
+        // An f32 result is replaced at its truncf to bf16 (and expand_shape, if any).
+        Operation *replaced = op;
+        tensor::ExpandShapeOp expandOp;
+        if (outType.getElementType().isF32()) {
+            replaced = matchTrailingTruncfToBf16(op.getResult(0), expandOp);
+            if (!replaced)
+                return rewriter.notifyMatchFailure(op, "f32 matmul result not truncated to bf16");
+        }
+        else if (!outType.getElementType().isBF16()) {
+            return rewriter.notifyMatchFailure(op, "expected a bf16 or f32 matmul result");
+        }
+        if (xType.getDimSize(0) <= 1)
+            return rewriter.notifyMatchFailure(op, "requires M > 1");
+        if (!isZeroOrEmptyInit(op.getDpsInits()[0]))
+            return rewriter.notifyMatchFailure(op, "matmul init is not zero or empty");
+
+        PerChannelDequantMatch dq;
+        if (failed(matchSymmetricPerChannelDequantRhs(op.getInputs()[1], dq)))
+            return rewriter.notifyMatchFailure(op, "rhs is not a symmetric per-channel i8 dequant");
+
+        FailureOr<Value> y = buildWeightFirstBatchMatmul(op, x, dq, rewriter);
+        if (failed(y))
+            return failure();
+        Value result = *y;
+        if (expandOp) {
+            result = tensor::ExpandShapeOp::create(
+                rewriter, expandOp.getLoc(), replaced->getResult(0).getType(), result,
+                expandOp.getReassociationIndices()
+            );
+        }
+        rewriter.replaceOp(replaced, result);
+        return success();
+    }
+};
+
 void populateCollapseBroadcastWeightBatchMatmulPatterns(
     MLIRContext *context, RewritePatternSet &patterns
 ) {
@@ -1991,6 +2348,7 @@ void populateOptimizeMatmuOpPatterns(MLIRContext *context, RewritePatternSet &pa
     patterns.add<RaiseUnitBatchMatmulPattern>(context);
     patterns.add<BatchMatmulOpPattern>(context);
     patterns.add<FoldTruncfIntoFloatMatmulPattern>(context);
+    patterns.add<WeightFirstPerChannelMatmulPattern>(context);
 }
 
 } // namespace mlir::syna::torq
