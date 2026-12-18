@@ -21,12 +21,6 @@ cmake --install "$build_dir" --prefix "$runtime_install_dir" --component TorqPyt
 mkdir -p "$runtime_install_dir/bin"
 cp "$build_dir/runtime/tools/torq-run-module" "$runtime_install_dir/bin/"
 
-mkdir -p "$release_dir/tools" "$release_dir/lib"
-cp "$build_dir/runtime/tools/torq-run-module" \
-    "$release_dir/tools/astra-sl-torq-run-module"
-cp "$build_dir/third_party/iree/runtime/plugins/TORQ/torq_hw/hal/SL2610/syna_npu.ko" \
-    "$release_dir/lib/"
-
 bash scripts/build-wheel.sh "$PWD/runtime" "$build_dir"
 
 # Preserve the unstripped executable in the build archive.

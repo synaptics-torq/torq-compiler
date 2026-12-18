@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-USER=$(whoami)
+export USER="$(whoami)"
 
 mpact_dir="third_party/coralnpu/mpact"
 (cd "$mpact_dir" && bazel build sim/hw_sim:libcoralnpu_simulator_mpact.so)
