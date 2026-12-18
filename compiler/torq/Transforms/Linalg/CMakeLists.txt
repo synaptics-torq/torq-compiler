@@ -60,6 +60,7 @@ iree_cc_library(
     AbsorbDecomposedWzpCorrectionPattern.cpp
     SinkSliceBelowConvTailPattern.cpp
     SplitQuantizedConvPatterns.cpp
+    PushQuantizeThroughConcatPattern.cpp
     FuseReluClampWithTruncfPattern.cpp
     CommonStandardizationPatterns.cpp
     DecomposeConvToSpaceToDepthPass.cpp

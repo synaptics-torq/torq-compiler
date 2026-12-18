@@ -1800,16 +1800,37 @@ def qdq_unary_model(op, shape=(1, 64), f32_output=False, x_zp=3, **attrs):
                      {**QDQ_SCALES, "x_zp": (x_zp, np.int8)})
 
 
-def qdq_tanh_and_concat_model():
-    """As an LSTM cell state: the dequantized x feeds a QDQ Tanh and a QDQ Concat with w."""
-    nodes = [helper.make_node("DequantizeLinear", ["x", "x_scale", "x_zp"], ["x_f"]),
+def qdq_scalars(**quants):
+    """The initializers <name>_s and <name>_z of each name=(scale, zero point), for qdq_model."""
+    scalars = {}
+    for name, (scale, zp) in quants.items():
+        scalars[f"{name}_s"] = (scale, np.float32)
+        scalars[f"{name}_z"] = (zp, np.int8)
+    return scalars
+
+
+def qdq_tanh_and_concat_model(x_q=(0.03125, 3), w_q=(0.03125, 3), c_q=(0.0078125, 0)):
+    """As an LSTM cell state: the dequantized x feeds a QDQ Tanh and a QDQ Concat c with w. Each
+    of x_q, w_q and c_q is a (scale, zero point); the Tanh output has scale 1/128."""
+    nodes = [helper.make_node("DequantizeLinear", ["x", "x_s", "x_z"], ["x_f"]),
              helper.make_node("Tanh", ["x_f"], ["t_f"]),
-             helper.make_node("QuantizeLinear", ["t_f", "y_scale", "y_zp"], ["t"]),
-             helper.make_node("DequantizeLinear", ["w", "x_scale", "x_zp"], ["w_f"]),
+             helper.make_node("QuantizeLinear", ["t_f", "t_s", "t_z"], ["t"]),
+             helper.make_node("DequantizeLinear", ["w", "w_s", "w_z"], ["w_f"]),
              helper.make_node("Concat", ["x_f", "w_f"], ["c_f"], axis=1),
-             helper.make_node("QuantizeLinear", ["c_f", "y_scale", "y_zp"], ["c"])]
+             helper.make_node("QuantizeLinear", ["c_f", "c_s", "c_z"], ["c"])]
     return qdq_model(nodes, [("x", TensorProto.INT8, (1, 64)), ("w", TensorProto.INT8, (1, 12))],
-                     [("t", TensorProto.INT8, (1, 64)), ("c", TensorProto.INT8, (1, 76))], QDQ_SCALES)
+                     [("t", TensorProto.INT8, (1, 64)), ("c", TensorProto.INT8, (1, 76))],
+                     qdq_scalars(x=x_q, w=w_q, t=(0.0078125, 0), c=c_q))
+
+
+def assert_no_host_program(torq_compiler, tmp_path, model, what="the model"):
+    """With the host available (the default), no host program is left after
+    torq-assign-operations-to-cpu-programs. The tile-fit probes (check_needs_tiling) are left
+    out: they compile parts of the model alone."""
+    text = dump_after(torq_compiler, tmp_path, model, "torq-assign-operations-to-cpu-programs")
+    dumps = [d for d in ir_dumps(text, "After") if "check_needs_tiling" not in d]
+    assert dumps and all('torq_hl.program "host_' not in d for d in dumps), \
+        f"{what}: a host program is left:\n{dumps}"
 
 
 def optimize_dumps(torq_compiler, tmp_path, model):
@@ -1841,11 +1862,7 @@ def test_qdq_unary_table_fires(torq_compiler, tmp_path, op, float_op, attrs):
 @pytest.mark.parametrize("op,float_op,attrs", QDQ_UNARY_CASES)
 def test_qdq_unary_chain_has_no_host_program(torq_compiler, tmp_path, op, float_op, attrs):
     # With the host available (the default), the QDQ chain runs on the NPU.
-    text = dump_after(torq_compiler, tmp_path, qdq_unary_model(op, **attrs),
-                      "torq-assign-operations-to-cpu-programs")
-    dumps = [d for d in ir_dumps(text, "After") if "check_needs_tiling" not in d]
-    assert dumps and all('torq_hl.program "host_' not in d for d in dumps), \
-        f"{op}: a host program is left:\n{dumps}"
+    assert_no_host_program(torq_compiler, tmp_path, qdq_unary_model(op, **attrs), op)
 
 
 @pytest.mark.ci
@@ -1872,3 +1889,60 @@ def test_qdq_table_fires_with_shared_dequantize(torq_compiler, tmp_path):
     _, after = optimize_dumps(torq_compiler, tmp_path, qdq_tanh_and_concat_model())
     assert "math.tanh" not in after, f"the Tanh chain is left:\n{after}"
     assert "tensor.concat" in after, f"the concat is gone:\n{after}"
+
+
+def qdq_concat_model():
+    """Three int8 tensors -> DequantizeLinear each -> Concat in f32 -> QuantizeLinear: as the
+    output of an LSTM policy (actions, h and c). c has the output scale and zero point."""
+    widths = (12, 64, 64)
+    quants = {"x0": (0.023, -41), "x1": (0.0069, 5), "x2": (0.0497, -20), "y": (0.0497, -20)}
+    nodes = [helper.make_node("DequantizeLinear", [f"x{i}", f"x{i}_s", f"x{i}_z"], [f"f{i}"])
+             for i in range(len(widths))]
+    nodes += [helper.make_node("Concat", ["f0", "f1", "f2"], ["cat"], axis=1),
+              helper.make_node("QuantizeLinear", ["cat", "y_s", "y_z"], ["y"])]
+    return qdq_model(nodes, [(f"x{i}", TensorProto.INT8, (1, w)) for i, w in enumerate(widths)],
+                     [("y", TensorProto.INT8, (1, sum(widths)))], qdq_scalars(**quants))
+
+
+@pytest.mark.ci
+def test_push_quantize_through_concat_fires(torq_compiler, tmp_path):
+    # The concat of the dequantized inputs is f32 before the pass and i8 after it: each input
+    # is quantized (requantized from its own scale) before the concat.
+    before, after = optimize_dumps(torq_compiler, tmp_path, qdq_concat_model())
+    assert re.search(r"tensor\.concat .*-> tensor<1x140xf32>", before), \
+        f"control: no f32 concat:\n{before}"
+    assert re.search(r"tensor\.concat .*-> tensor<1x140xi8>", after), f"no i8 concat:\n{after}"
+    assert "xf32>) -> tensor<1x140xf32>" not in after, f"an f32 concat is left:\n{after}"
+
+
+@pytest.mark.ci
+def test_push_quantize_through_concat_skips_bf16(torq_compiler, tmp_path):
+    # With --torq-convert-dtypes the concat is bf16, which the NPU runs. PreCalcI8Table replays
+    # f32 only, so pushing the quantize through the concat would leave one bf16 quantize per
+    # input instead of one quantize.
+    text = dump_after(torq_compiler, tmp_path, qdq_concat_model(), "torq-optimize-linalg-for-torq",
+                      "--torq-convert-dtypes")
+    after = ir_dumps(text, "After")[0]
+    assert re.search(r"tensor\.concat .*-> tensor<1x140xbf16>", after), \
+        f"no bf16 concat:\n{after}"
+
+
+@pytest.mark.ci
+def test_qdq_concat_has_no_host_program(torq_compiler, tmp_path):
+    # The requantizations and the concat run on the NPU.
+    assert_no_host_program(torq_compiler, tmp_path, qdq_concat_model(), "QDQ concat")
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("c_q,lookups", [((0.0497, -20), 2), ((0.0313, 4), 3)])
+def test_qdq_concat_shared_dequant(torq_compiler, tmp_path, c_q, lookups):
+    # As the cell state c of an LSTM: the dequantized c also feeds a Tanh. After
+    # torq-optimize-linalg-for-torq the concat is i8 and the dequantize -> quantize pairs are
+    # table lookups: the other concat input and the Tanh, plus c when its scale is not the
+    # output's (the identity requantization of c is no table). No host program is left.
+    model = qdq_tanh_and_concat_model(x_q=c_q, w_q=(0.023, -41), c_q=(0.0497, -20))
+    _, after = optimize_dumps(torq_compiler, tmp_path, model)
+    assert re.search(r"tensor\.concat .*-> tensor<1x76xi8>", after), f"no i8 concat:\n{after}"
+    assert len(re.findall(r"tensor\.extract %", after)) == lookups, \
+        f"expected {lookups} table lookups:\n{after}"
+    assert_no_host_program(torq_compiler, tmp_path, model, "QDQ concat with a shared dequantize")

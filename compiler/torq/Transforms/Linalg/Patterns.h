@@ -140,6 +140,10 @@ void populateSinkSliceBelowConvTailPatterns(MLIRContext *ctx, RewritePatternSet 
 // a copy of the requantization tail.
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Replace quant(concat(dequant_i(x_i))) of i8 tensors with concat(quant(dequant_i(x_i))), so
+// that each input is requantized in i8 and the concat moves i8 data, not f32 data.
+void populatePushQuantizeThroughConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 // Split the i32 zero-point correction of a matmul of two activations into shifts and broadcast
 // adds that slice kernels support.
 void populateSplitMatmulZeroPointCorrectionPatterns(

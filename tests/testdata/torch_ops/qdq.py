@@ -1,5 +1,7 @@
 """Qdq operator fixtures built with torq.testing.onnx_builder."""
 
+from functools import partial
+
 import numpy as np
 
 from torq.testing.onnx_builder import F32, I8, OnnxGraph
@@ -92,6 +94,41 @@ def make_qdq_tanh_sigmoid_shared_input():
     return g.export(tanh, sigmoid)
 
 
+def _qdq_concat(inputs, out_q, axis):
+    """QDQ Concat of int8 tensors, each given as (shape, (scale, zero point))."""
+    g = OnnxGraph(opset=17)
+    parts = [g.dequantize(g.input(f"x{i}", I8, shape), *q) for i, (shape, q) in enumerate(inputs)]
+    shape = list(inputs[0][0])
+    shape[axis] = sum(s[axis] for s, _ in inputs)
+    y = g.op("Concat", *parts, axis=axis, dtype=F32, shape=shape)
+    return g.export(g.quantize(y, *out_q, dtype=I8, shape=shape))
+
+
+def make_qdq_concat():
+    # As the output of an LSTM policy: actions, h and c of different scales; c has the scale
+    # and zero point of the output (its requantization is the identity).
+    out_q = (0.0497, -20)
+    return _qdq_concat([([1, 12], (0.023, -41)), ([1, 64], (0.0069, 5)), ([1, 64], out_q)], out_q, 1)
+
+
+def make_qdq_concat_tiled():
+    return _qdq_concat([([1, 32, 56, 56], (0.0235, 3)), ([1, 48, 56, 56], (0.0412, -7))],
+                       (0.0451, -2), 1)
+
+
+def _qdq_concat_shared_dequant(c_q):
+    # As the cell state c of an LSTM: c is dequantized once, and the dequantized value feeds a
+    # Tanh and the output concat. c_q equal to the output scale and zero point makes the
+    # requantization of c the identity.
+    g = OnnxGraph(opset=17)
+    out_q = (0.0497, -20)
+    a = g.dequantize(g.input("a", I8, [1, 12]), 0.023, -41)
+    c = g.dequantize(g.input("c", I8, [1, 64]), *c_q)
+    tanh = g.quantize(g.op("Tanh", c), 0.0078125, 0, dtype=I8, shape=[1, 64])
+    y = g.op("Concat", a, c, axis=1, dtype=F32, shape=[1, 76])
+    return g.export(tanh, g.quantize(y, *out_q, dtype=I8, shape=[1, 76]))
+
+
 def make_qdq_min_i8():
     g = OnnxGraph(opset=19)
     x = g.input("x", F32, [1, 64, 64])
@@ -126,6 +163,10 @@ CASES = {
     "qdq-elu": make_qdq_elu,
     "qdq-elu-alpha": make_qdq_elu_alpha,
     "qdq-tanh-sigmoid-shared-input": make_qdq_tanh_sigmoid_shared_input,
+    "qdq-concat": make_qdq_concat,
+    "qdq-concat-tiled": make_qdq_concat_tiled,
+    "qdq-concat-shared-dequant": partial(_qdq_concat_shared_dequant, (0.0497, -20)),
+    "qdq-concat-shared-dequant-rescaled": partial(_qdq_concat_shared_dequant, (0.0313, 4)),
     "qdq_min_i8": make_qdq_min_i8,
 }
 
