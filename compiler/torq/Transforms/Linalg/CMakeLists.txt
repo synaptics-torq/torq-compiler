@@ -58,6 +58,7 @@ iree_cc_library(
     OptimizeSwishActivationPattern.cpp
     AbsorbDecomposedWzpCorrectionPattern.cpp
     SinkSliceBelowConvTailPattern.cpp
+    SplitQuantizedConvPatterns.cpp
     FuseReluClampWithTruncfPattern.cpp
     CommonStandardizationPatterns.cpp
     DecomposeConvToSpaceToDepthPass.cpp

@@ -19,6 +19,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/STLExtras.h"
@@ -90,11 +91,125 @@ class ReshapeToCollapseExpand : public OpRewritePattern<ReshapeOpTy> {
     }
 };
 
+/// The non-zero constant that a linalg.fill, possibly behind reshapes, writes into `init`, or
+/// null.
+static TypedAttr getNonZeroFillConstant(Value init) {
+    while (isa_and_nonnull<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(init.getDefiningOp()))
+        init = init.getDefiningOp()->getOperand(0);
+    auto fill = init.getDefiningOp<linalg::FillOp>();
+    TypedAttr value;
+    if (!fill || !matchPattern(fill.value(), m_Constant(&value)))
+        return nullptr;
+    if (auto floatAttr = dyn_cast<FloatAttr>(value))
+        return floatAttr.getValue().isZero() ? nullptr : value;
+    if (auto intAttr = dyn_cast<IntegerAttr>(value))
+        return intAttr.getValue().isZero() ? nullptr : value;
+    return nullptr;
+}
+
+/// True if `op` adds products into its init, as a convolution does (a pooling does not).
+static bool accumulatesProducts(linalg::LinalgOp op) {
+    Block *body = op.getBlock();
+    Operation *sum = body->getTerminator()->getOperand(0).getDefiningOp();
+    if (!isa_and_nonnull<arith::AddFOp, arith::AddIOp>(sum) ||
+        !llvm::is_contained(sum->getOperands(), body->getArguments().back()))
+        return false;
+    return llvm::any_of(body->getOperations(), llvm::IsaPred<arith::MulFOp, arith::MulIOp>);
+}
+
+/// The dim of the convolution result that holds its output channels, if there is one.
+static std::optional<unsigned> getOutputChannelDim(linalg::LinalgOp op) {
+    FailureOr<linalg::ConvolutionDimensions> dims = linalg::inferConvolutionDims(op);
+    if (failed(dims))
+        return std::nullopt;
+    // The output channels of a depthwise conv are its depth dim.
+    SmallVector<unsigned, 2> channels = dims->outputChannel;
+    if (channels.empty())
+        channels = dims->depth;
+    else if (!dims->depth.empty())
+        return std::nullopt;
+    if (channels.size() != 1)
+        return std::nullopt;
+    AffineMap outputMap = op.getMatchingIndexingMap(op.getDpsInitOperand(0));
+    return outputMap.getResultPosition(getAffineDimExpr(channels[0], op.getContext()));
+}
+
+/// Moves a non-zero constant fill out of the init of a convolution into a bias add:
+///   conv(x, w, init = fill(c))  ->  conv(x, w, init = fill(0)) + [c, ..., c] (per channel)
+/// IREE moves the bias of a conv out of its init (DetachElementwiseFromNamedOps) unless the
+/// init is a fill. The bias of a conv with a single output channel ends up as one: its
+/// broadcast is folded into a splat constant, then into a fill. The torq conv lowering
+/// reads the bias from the add after the conv and does not read the init.
+class DetachConstantFillFromConvInit : public OpInterfaceRewritePattern<linalg::LinalgOp> {
+  public:
+    // Runs before the conv1d -> conv2d rewrites, which reshape or pad the init.
+    DetachConstantFillFromConvInit(MLIRContext *ctx)
+        : OpInterfaceRewritePattern<linalg::LinalgOp>(ctx, /*benefit=*/2) {
+        setDebugName("DetachConstantFillFromConvInit");
+    }
+
+    LogicalResult matchAndRewrite(linalg::LinalgOp op, PatternRewriter &rewriter) const override {
+        if (!op.hasPureTensorSemantics() || op->getNumResults() != 1 ||
+            !linalg::isaConvolutionOpInterface(op) || !accumulatesProducts(op))
+            return rewriter.notifyMatchFailure(op, "not a convolution on tensors");
+        Value init = op.getDpsInits()[0];
+        auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
+        Type elementType = resultType.getElementType();
+        TypedAttr fillValue = getNonZeroFillConstant(init);
+        if (!fillValue || fillValue.getType() != elementType)
+            return rewriter.notifyMatchFailure(op, "init is not a non-zero constant fill");
+        std::optional<unsigned> channelDim = getOutputChannelDim(op);
+        if (!channelDim || resultType.isDynamicDim(*channelDim))
+            return rewriter.notifyMatchFailure(op, "no static output channel dim");
+
+        Location loc = op.getLoc();
+        Value zero = arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(elementType));
+        Value zeroInit =
+            linalg::FillOp::create(
+                rewriter, loc, zero,
+                tensor::EmptyOp::create(
+                    rewriter, loc, tensor::getMixedSizes(rewriter, loc, init), elementType
+                )
+                    .getResult()
+            )
+                .getResult(0);
+        rewriter.modifyOpInPlace(op, [&] { op.setDpsInitOperand(0, zeroInit); });
+
+        auto biasType = RankedTensorType::get({resultType.getDimSize(*channelDim)}, elementType);
+        Value bias =
+            arith::ConstantOp::create(rewriter, loc, DenseElementsAttr::get(biasType, fillValue));
+        rewriter.setInsertionPointAfter(op);
+        Value conv = op->getResult(0);
+        int64_t rank = resultType.getRank();
+        SmallVector<AffineMap> maps = {
+            rewriter.getMultiDimIdentityMap(rank),
+            AffineMap::get(rank, 0, rewriter.getAffineDimExpr(*channelDim)),
+            rewriter.getMultiDimIdentityMap(rank)
+        };
+        SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+        Value addInit = tensor::EmptyOp::create(
+            rewriter, loc, tensor::getMixedSizes(rewriter, loc, conv), elementType
+        );
+        auto add = linalg::GenericOp::create(
+            rewriter, loc, resultType, ValueRange{conv, bias}, addInit, maps, iterators,
+            [&](OpBuilder &b, Location l, ValueRange args) {
+                Value sum = isa<FloatType>(elementType)
+                                ? arith::AddFOp::create(b, l, args[0], args[1]).getResult()
+                                : arith::AddIOp::create(b, l, args[0], args[1]).getResult();
+                linalg::YieldOp::create(b, l, sum);
+            }
+        );
+        rewriter.replaceAllUsesExcept(conv, add.getResult(0), add);
+        return success();
+    }
+};
+
 void populateCommonStandardizationPatterns(MLIRContext *context, RewritePatternSet &patterns) {
     patterns.add<
         ReshapeToCollapseExpand<tensor::ReshapeOp>,
         ReshapeToCollapseExpand<tensor::CollapseShapeOp>,
         ReshapeToCollapseExpand<tensor::ExpandShapeOp>>(context);
+    patterns.add<DetachConstantFillFromConvInit>(context);
     tensor::populateReassociativeReshapeFoldingPatterns(patterns);
     patterns.add<
         ComposeExpandOfCollapseOp<tensor::ExpandShapeOp, tensor::CollapseShapeOp, tensor::CastOp>>(

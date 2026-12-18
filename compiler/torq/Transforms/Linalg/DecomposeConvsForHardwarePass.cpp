@@ -358,9 +358,9 @@ static bool fitsAfterWeightDilation(const ConvInfo &info, int64_t maxKernelDim) 
 ///     stranded tail falls to CSS (2.7x binary, 5.9-15x
 ///     cmodel); the native form keeps 0 CSS.
 /// Named 1-D and 3-D convs have no native path at all: the conv1d->conv2d
-/// promotion refuses dilations and no pattern takes a named dilated conv1d,
-/// so bailing there strands the conv on the CSS host.  They always
-/// decompose.
+/// promotion refuses dilations, so they always decompose. A stride-1 dilated
+/// conv1d that the decomposition leaves (it reads a padded image) becomes a
+/// conv2d over rows of `dilation` columns (DilatedConv1DToConv2DPattern).
 // Small-end crossover of the bf16/f16 rule (output bytes x inC): measured
 // native below (sweepconv-bf16-20: 4.5KB, C4 64x64 probe: 115KB), residue
 // split above (C16 64x64 probe: 1.8MB, 51% estimate win there); cmodel

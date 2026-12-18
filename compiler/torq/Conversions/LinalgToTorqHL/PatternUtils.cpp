@@ -4445,13 +4445,10 @@ static FailureOr<Value> pickGroupResultInt8(Value value, Operation *stopBefore =
     return value;
 }
 
-// True if `op` is a tensor reshape that only inserts or drops unit dims.
-static bool isUnitDimReshapeOp(Operation *op) {
-    if (auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op))
-        return isUnitDimReshape(collapseOp);
-    if (auto expandOp = dyn_cast<tensor::ExpandShapeOp>(op))
-        return isUnitDimReshape(expandOp);
-    return false;
+// True if `op` is a tensor.collapse_shape that only drops unit dims.
+static bool isUnitDimCollapseOp(Operation *op) {
+    auto collapseOp = dyn_cast<tensor::CollapseShapeOp>(op);
+    return collapseOp && isUnitDimReshape(collapseOp);
 }
 
 // True if `value` is the result of a 1D conv or pool lifted to 2D: a unit-dim expand
@@ -4470,12 +4467,16 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
     // first, or reaches a generic that merges in runtime data, fall back to the
     // last generic result so those ops stay outside the fuse group; when there is
     // no generic, the anchor remains the fallback. For a 1D conv or pool lifted to
-    // 2D, the unit-dim reshapes right after the fallback (the collapse back to 1D)
-    // join the group: left out, the whole 2D result would be one buffer.
+    // 2D, the unit-dim collapses right after the fallback (the collapse back to 1D)
+    // join the group: left out, the whole 2D result would be one buffer. A unit-dim
+    // expand does not join: the conv lowering rebuilds a collapse of its result, not
+    // an expand (e.g. [1,C,W] to [1,1,C,W] before a Slice). A generic
+    // with an integer result (the quantize after a dequantized conv) is not a float
+    // tail, even though it clamps: the group ends before it.
     std::optional<ArrayRef<int64_t>> filterShape = anchorFilterShape(value);
     const bool lifted1D = isLifted1DConvResult(value);
     Value fallbackResult = value;
-    bool onlyUnitDimReshapes = lifted1D; // since fallbackResult
+    bool onlyUnitDimCollapses = lifted1D; // since fallbackResult
     while (true) {
         Operation *consumer = getLinearChainConsumer(value);
         if (!consumer) {
@@ -4486,11 +4487,12 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         if (stopBefore && consumer == stopBefore)
             return value;
         if (auto genericOp = dyn_cast<linalg::GenericOp>(consumer)) {
-            if (hasNonEpilogueOtherInput(genericOp, value, filterShape))
+            if (hasNonEpilogueOtherInput(genericOp, value, filterShape) ||
+                !isa<FloatType>(getElementTypeOrSelf(genericOp.getResult(0))))
                 return fallbackResult;
             value = genericOp.getResult(0);
             fallbackResult = value;
-            onlyUnitDimReshapes = lifted1D;
+            onlyUnitDimCollapses = lifted1D;
             for (Operation &bodyOp : genericOp.getRegion().getOps()) {
                 if (isa<linalg::YieldOp>(bodyOp))
                     continue;
@@ -4502,8 +4504,8 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         }
         else if (shouldInclude(consumer)) {
             value = consumer->getResult(0);
-            onlyUnitDimReshapes = onlyUnitDimReshapes && isUnitDimReshapeOp(consumer);
-            if (onlyUnitDimReshapes)
+            onlyUnitDimCollapses = onlyUnitDimCollapses && isUnitDimCollapseOp(consumer);
+            if (onlyUnitDimCollapses)
                 fallbackResult = value;
         }
         else {

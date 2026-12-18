@@ -131,6 +131,11 @@ void populateAbsorbDecomposedWzpCorrectionPatterns(MLIRContext *ctx, RewritePatt
 // and rescale below them, so that they are lowered together.
 void populateSinkSliceBelowConvTailPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Split a quantized conv whose kernel is taller than the HW limit after dilation (a transposed
+// conv with a large stride, a dilated conv) into convs that QConv2DConvert lowers, each followed by
+// a copy of the requantization tail.
+void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 // Split the i32 zero-point correction of a matmul of two activations into shifts and broadcast
 // adds that slice kernels support.
 void populateSplitMatmulZeroPointCorrectionPatterns(

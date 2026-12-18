@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/Transforms/Transforms.h"
+#include "mlir/Dialect/Tensor/Utils/Utils.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -277,6 +278,100 @@ struct Conv1DtoConv2DPromotionPattern : public OpRewritePattern<Conv1DOp> {
             rewriter.eraseOp(truncfGenericOp);
         }
 
+        return success();
+    }
+};
+
+/// `value` ([..., W]) with its last extent set to `size`: zero-padded at the end, or cut to
+/// its first `size` elements.
+static Value resizeLastDim(PatternRewriter &rewriter, Location loc, Value value, int64_t size) {
+    auto type = cast<RankedTensorType>(value.getType());
+    int64_t last = type.getRank() - 1;
+    SmallVector<int64_t> shape(type.getShape());
+    if (shape[last] == size)
+        return value;
+    if (shape[last] > size) {
+        SmallVector<OpFoldResult> offsets(type.getRank(), rewriter.getIndexAttr(0));
+        SmallVector<OpFoldResult> sizes = getAsIndexOpFoldResult(rewriter.getContext(), shape);
+        sizes[last] = rewriter.getIndexAttr(size);
+        SmallVector<OpFoldResult> strides(type.getRank(), rewriter.getIndexAttr(1));
+        return tensor::ExtractSliceOp::create(rewriter, loc, value, offsets, sizes, strides);
+    }
+    shape[last] = size;
+    Value zero = arith::ConstantOp::create(
+        rewriter, loc, cast<TypedAttr>(rewriter.getZeroAttr(type.getElementType()))
+    );
+    return tensor::createPadHighOp(
+        RankedTensorType::get(shape, type.getElementType()), value, zero, /*nofold=*/false, loc,
+        rewriter
+    );
+}
+
+/// `value` [N, C, W] reshaped to [N, C, W / cols, cols] (W must be a multiple of `cols`).
+static Value
+splitLastDimIntoRows(PatternRewriter &rewriter, Location loc, Value value, int64_t cols) {
+    auto type = cast<RankedTensorType>(value.getType());
+    auto shape = type.getShape();
+    auto rowsType =
+        RankedTensorType::get({shape[0], shape[1], shape[2] / cols, cols}, type.getElementType());
+    return tensor::ExpandShapeOp::create(
+        rewriter, loc, rowsType, value, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}
+    );
+}
+
+/// Rewrites a stride-1 conv1d with dilation d > 1 as one dilation-1 conv2d over the image cut
+/// into rows of d columns:
+///   input [N,C,Wi'] -> [N,C,Wi'/d,d], filter [F,C,K] -> [F,C,K,1], output [N,F,Wo'/d,d].
+/// Output w = h*d + p reads the inputs w + j*d = (h+j)*d + p, that is row h+j of column p: a
+/// [K,1] kernel over the rows computes the dilated conv of every column at once, with no zero
+/// taps. The widths are rounded up to multiples of d (Wo' = roundUp(Wo, d),
+/// Wi' = Wo' + d*(K-1)): the input and the init get zeros at the end, and the extra outputs
+/// are sliced off.
+///
+/// DecomposeConvsForHardwarePass, which runs before, splits the dilated conv1ds it can into
+/// residue classes. It leaves those that read a padded image (a causal or "same" pad), which
+/// the conv1d->conv2d promotion refuses too: without this rewrite they run on the CSS.
+struct DilatedConv1DToConv2DPattern : public OpRewritePattern<linalg::Conv1DNcwFcwOp> {
+    using OpRewritePattern::OpRewritePattern;
+
+    LogicalResult
+    matchAndRewrite(linalg::Conv1DNcwFcwOp convOp, PatternRewriter &rewriter) const override {
+        int64_t d = convOp.getDilations().getValues<int64_t>()[0];
+        if (d <= 1 || convOp.getStrides().getValues<int64_t>()[0] != 1)
+            return rewriter.notifyMatchFailure(convOp, "not a stride-1 dilated conv1d");
+        if (convOp.getNumDpsInputs() != 2)
+            return rewriter.notifyMatchFailure(convOp, "unexpected bias input");
+        Value input = convOp.getInputs()[0];
+        Value filter = convOp.getInputs()[1];
+        Value init = convOp.getOutputs()[0];
+        auto filterType = cast<RankedTensorType>(filter.getType());
+        auto outputType = cast<RankedTensorType>(init.getType());
+        if (!cast<RankedTensorType>(input.getType()).hasStaticShape() ||
+            !filterType.hasStaticShape() || !outputType.hasStaticShape())
+            return rewriter.notifyMatchFailure(convOp, "dynamic shape");
+
+        Location loc = convOp.getLoc();
+        int64_t kernel = filterType.getShape()[2];
+        int64_t width = outputType.getShape()[2];
+        int64_t paddedWidth = llvm::divideCeil(width, d) * d;
+        input = splitLastDimIntoRows(
+            rewriter, loc, resizeLastDim(rewriter, loc, input, paddedWidth + d * (kernel - 1)), d
+        );
+        init =
+            splitLastDimIntoRows(rewriter, loc, resizeLastDim(rewriter, loc, init, paddedWidth), d);
+        filter = tensor::ExpandShapeOp::create(
+            rewriter, loc, appendUnitDimType(filterType), filter, appendUnitDimReassociation(3)
+        );
+        auto ones = rewriter.getI64TensorAttr({1, 1});
+        Value result = linalg::Conv2DNchwFchwOp::create(
+                           rewriter, loc, init.getType(), ValueRange{input, filter},
+                           ValueRange{init}, ones, ones
+        )
+                           .getResult(0);
+        result = tensor::CollapseShapeOp::create(
+            rewriter, loc, result, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}
+        );
+        rewriter.replaceOp(convOp, resizeLastDim(rewriter, loc, result, width));
         return success();
     }
 };
@@ -565,6 +660,7 @@ void populateOptimizeConv1DPatterns(MLIRContext *context, RewritePatternSet &pat
     // fit the dedicated 1D lowering's fixed packing blocks are re-encoded into
     // the H-live orientation by DepthwiseConv2DWLiveToHLivePattern.
     populateConv1dPromotionPatterns(context, patterns, /*minStride=*/1, /*maxStride=*/2);
+    patterns.insert<DilatedConv1DToConv2DPattern>(context);
     patterns.insert<DepthwiseConv2DWLiveToHLivePattern>(context);
 }
 

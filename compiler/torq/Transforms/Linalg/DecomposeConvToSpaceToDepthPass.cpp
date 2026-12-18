@@ -8,7 +8,7 @@
 // DecomposeConvToSpaceToDepth Pass
 //===----------------------------------------------------------------------===//
 //
-// Decomposes linalg.conv_2d_nchw_fchw ops with large kernels (kH > 7 or
+// Decomposes linalg.conv_2d_nchw_fchw (and _q) ops with large kernels (kH > 7 or
 // kW > 7 or stride > 2) into an equivalent SpaceToDepth reshape followed by a convolution
 // with a smaller kernel that fits within the HW limit (max 7x7, stride <= 2).
 //
@@ -91,6 +91,7 @@
 
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 #define DEBUG_TYPE "torq-decompose-conv-to-space-to-depth"
 
@@ -297,6 +298,22 @@ static bool hasBorderPad(const AxisPadInfo &pad) {
            (pad.kind == AxisPadInfo::Kind::Explicit && (pad.before != 0 || pad.after != 0));
 }
 
+/// A conv of the same op as `convOp`, with its dilations and (for a quantized
+/// conv) zero points, on a new input, filter, init and strides.
+template <typename ConvOpT>
+static Value createConvLike(
+    PatternRewriter &rewriter, ConvOpT convOp, Type resultType, Value input, Value filter,
+    Value init, Attribute strides
+) {
+    SmallVector<Value> inputs = {input, filter};
+    llvm::append_range(inputs, convOp.getInputs().drop_front(2));
+    return ConvOpT::create(
+               rewriter, convOp.getLoc(), resultType, inputs, ValueRange{init}, strides,
+               convOp.getDilations()
+    )
+        ->getResult(0);
+}
+
 /// Rewrites linalg.conv_2d_nchw_fchw with a large kernel by inserting
 /// SpaceToDepth on the input and reusing the same transform on the filter.
 ///
@@ -306,11 +323,17 @@ static bool hasBorderPad(const AxisPadInfo &pad) {
 ///   filter -> [F, C*bH*bW, kH/bH, kW/bW]
 /// The channel ordering is consistent, so the convolution result is unchanged.
 /// No constant-only restriction — the filter can be any Value.
-struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Conv2DNchwFchwOp> {
-    using OpRewritePattern::OpRewritePattern;
+///
+/// A quantized conv (conv_2d_nchw_fchw_q) folds the same way, with its zero
+/// points, when its kernel is taller than the HW limit (QConv2DConvert takes
+/// the others) and the fold pads neither the input nor the weights (the pad
+/// would have to be the zero point, not 0).
+template <typename ConvOpT>
+struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<ConvOpT> {
+    using OpRewritePattern<ConvOpT>::OpRewritePattern;
+    static constexpr bool kQuantized = std::is_same_v<ConvOpT, linalg::Conv2DNchwFchwQOp>;
 
-    LogicalResult
-    matchAndRewrite(linalg::Conv2DNchwFchwOp convOp, PatternRewriter &rewriter) const override {
+    LogicalResult matchAndRewrite(ConvOpT convOp, PatternRewriter &rewriter) const override {
         auto loc = convOp.getLoc();
 
         Value input = convOp.getInputs()[0];   // [N, C, H, W]    NCHW
@@ -333,8 +356,8 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
         const int64_t kW = fltShape[3];
 
         // Strides and dilations
-        auto stridesAttr = convOp.getStrides();
-        auto dilationsAttr = convOp.getDilations();
+        DenseIntElementsAttr stridesAttr = convOp.getStrides();
+        DenseIntElementsAttr dilationsAttr = convOp.getDilations();
         int64_t sH = stridesAttr.getValues<int64_t>()[0];
         int64_t sW = stridesAttr.getValues<int64_t>()[1];
         int64_t dH = dilationsAttr.getValues<int64_t>()[0];
@@ -358,6 +381,8 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
             return rewriter.notifyMatchFailure(
                 convOp, "no S2D decomposition needed (kernel and stride already within HW limit)"
             );
+        if (kQuantized && kH <= HwInfo::nss_max_kernel_height)
+            return rewriter.notifyMatchFailure(convOp, "quantized conv that QConv2DConvert takes");
         // Determine per-axis block sizes independently BEFORE mutating IR.
         // Max decompose stride is set to 1
         maxStride = 1;
@@ -404,6 +429,8 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
         const int64_t pW = (W + bW - 1) / bW * bW;
         bool widthPad = pW != W;
         bool heightPad = pH != H;
+        if (kQuantized && (widthPad || heightPad || kH % bH != 0 || kW % bW != 0))
+            return rewriter.notifyMatchFailure(convOp, "quantized conv that the fold would pad");
 
         // Cost gate: compare the fold against the residue split the conv
         // would take if we bail (rewriteNoPadStride in
@@ -414,8 +441,8 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
         // are charged at their actual sizes.  A conv within the HW limits
         // (stride (2, 1) or (1, 2)) has no split, so it always folds: without
         // the fold, these strides give wrong results or stop on an assert in
-        // convAdjustPadding.
-        if (!withinHwLimits) {
+        // convAdjustPadding. A quantized conv has no split either.
+        if (!withinHwLimits && !kQuantized) {
             int64_t residueCount = 1;
             // Whether every split axis keeps the full stride (sub-convs are
             // all stride-1) or thins to stride 2 (the thinned kernel fits the
@@ -542,11 +569,9 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
 
         if (!outputPadded) {
             // ---- Fast path: no padding, shapes unchanged -----------------
-            Value newConvResult = linalg::Conv2DNchwFchwOp::create(
-                                      rewriter, loc, outputType, ValueRange{s2dInput, s2dFilter},
-                                      ValueRange{output}, newStridesAttr, dilationsAttr
-            )
-                                      ->getResult(0);
+            Value newConvResult = createConvLike(
+                rewriter, convOp, outputType, s2dInput, s2dFilter, output, newStridesAttr
+            );
             rewriter.replaceOp(convOp, newConvResult);
             return success();
         }
@@ -558,11 +583,9 @@ struct DecomposeConvWithSpaceToDepthPattern : public OpRewritePattern<linalg::Co
         Value bigOutput =
             createZeroFilledTensor(rewriter, loc, bigOutShape, outputType.getElementType());
         auto bigOutType = cast<RankedTensorType>(bigOutput.getType());
-        Value currentResult = linalg::Conv2DNchwFchwOp::create(
-                                  rewriter, loc, bigOutType, ValueRange{s2dInput, s2dFilter},
-                                  ValueRange{bigOutput}, newStridesAttr, dilationsAttr
-        )
-                                  ->getResult(0);
+        Value currentResult = createConvLike(
+            rewriter, convOp, bigOutType, s2dInput, s2dFilter, bigOutput, newStridesAttr
+        );
 
         // b) Rebuild only the forward chain that consumes the conv result.
         //    Auxiliary fused ops such as weight-side or constant-side producers
@@ -655,7 +678,9 @@ struct DecomposeConvToSpaceToDepthPass
         // one output, or stride (2, 2) for a stride (1, 2) conv with one output row.
         populateUnitOutputStrideConvPatterns(ctx, patterns);
 
-        patterns.add<DecomposeConvWithSpaceToDepthPattern>(ctx);
+        patterns.add<
+            DecomposeConvWithSpaceToDepthPattern<linalg::Conv2DNchwFchwOp>,
+            DecomposeConvWithSpaceToDepthPattern<linalg::Conv2DNchwFchwQOp>>(ctx);
 
         if (failed(applyPatternsGreedily(func, std::move(patterns))))
             return signalPassFailure();

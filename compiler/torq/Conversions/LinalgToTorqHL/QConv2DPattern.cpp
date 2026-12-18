@@ -262,8 +262,8 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
 
     LogicalResult rewriteQConv2DChain(
         linalg::Conv2DNchwFchwQOp convOp, linalg::GenericOp addOp, QuantizedOpChain &qChain,
-        Value input, Value torqWeights, Value scaleBias, const PaddingInfo &padInfo,
-        int32_t inputZp, int32_t shift, PatternRewriter &rewriter
+        tensor::CollapseShapeOp collapseOp, Value input, Value torqWeights, Value scaleBias,
+        const PaddingInfo &padInfo, int32_t inputZp, int32_t shift, PatternRewriter &rewriter
     ) const {
         Location loc = convOp.getLoc();
 
@@ -279,17 +279,27 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
             applyQConvDilations(convOp, dilatedWeights, rewriter);
         std::vector<int64_t> strideVec = getQConvStrides(convOp);
 
-        Value convInit = qChain.quantOp.getDpsInitOperand(0)->get();
-        auto outTy = cast<RankedTensorType>(convInit.getType());
-
         auto [outputZp, outputMin, outputMax] = getRoundedOutputQuantParams(qChain);
 
-        LLVM_DEBUG(
-            llvm::dbgs() << "[QConv2DConvert] creating torq_hl.conv2d, outTy=" << outTy << "\n"
-        );
         {
             OpBuilder::InsertionGuard g(rewriter);
             rewriter.setInsertionPoint(qChain.quantOp);
+
+            // With a collapse before the rescale, the conv writes the uncollapsed result into
+            // the quantize output.
+            Value convInit = qChain.quantOp.getDpsInitOperand(0)->get();
+            if (collapseOp) {
+                auto convOutTy = RankedTensorType::get(
+                    collapseOp.getSrcType().getShape(), getElementTypeOrSelf(convInit)
+                );
+                convInit = tensor::ExpandShapeOp::create(
+                    rewriter, loc, convOutTy, convInit, collapseOp.getReassociationIndices()
+                );
+            }
+            auto outTy = cast<RankedTensorType>(convInit.getType());
+            LLVM_DEBUG(
+                llvm::dbgs() << "[QConv2DConvert] creating torq_hl.conv2d, outTy=" << outTy << "\n"
+            );
 
             Value convResult = torq_hl::Conv2DOp::create(
                                    rewriter, loc, outTy, convInit, inputZp, /*weight_zp=*/0,
@@ -299,6 +309,11 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
                                    input, /*nhwc_input=*/false
             )
                                    .getResult(0);
+            if (collapseOp) {
+                convResult = tensor::CollapseShapeOp::create(
+                    rewriter, loc, convResult, collapseOp.getReassociationIndices()
+                );
+            }
 
             rewriter.replaceOp(convOp, convOp.getDpsInitOperand(0)->get());
             if (addOp)
@@ -306,6 +321,8 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
             rewriter.replaceOp(
                 qChain.outputDequantOp, qChain.outputDequantOp.getDpsInitOperand(0)->get()
             );
+            if (collapseOp)
+                rewriter.eraseOp(collapseOp);
             rewriter.replaceOp(qChain.quantOp, convResult);
             LLVM_DEBUG(llvm::dbgs() << "[QConv2DConvert] replaced Q chain with torq_hl.conv2d\n");
         }
@@ -360,6 +377,15 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
             );
         }
 
+        // A conv1d lifted to 2-D (torch-mlir appends a unit dim) collapses its result back
+        // before the rescale.
+        tensor::CollapseShapeOp collapseOp = nullptr;
+        if (chain.hasOneUse()) {
+            collapseOp = dyn_cast<tensor::CollapseShapeOp>(*chain.getUsers().begin());
+            if (collapseOp)
+                chain = collapseOp.getResult();
+        }
+
         QuantizedOpChain qChain;
         if (failed(matchConvRescaleChain(chain, rewriter, qChain))) {
             return rewriter.notifyMatchFailure(convOp, "failed to match conv Q chain");
@@ -408,7 +434,8 @@ struct QConv2DConvert : public OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
         }
 
         return rewriteQConv2DChain(
-            convOp, addOp, qChain, input, torqWeights, scaleBias, padInfo, inputZp, shift, rewriter
+            convOp, addOp, qChain, collapseOp, input, torqWeights, scaleBias, padInfo, inputZp,
+            shift, rewriter
         );
     }
 };
