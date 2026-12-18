@@ -10,11 +10,14 @@
 #include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/TorqUtils.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/Support/Debug.h"
+
+#include <optional>
 
 #define DEBUG_TYPE "linalg-torq-exp"
 
@@ -27,6 +30,32 @@ static llvm::cl::opt<bool> clEnableTorqGeneralExp(
     llvm::cl::desc("enable torq support for general exp in case no other component matches"),
     llvm::cl::init(false)
 );
+
+// The bound c of a body that yields exp(min(in0, c)) with a constant c <= 0, as FuseMinIntoExp
+// builds it (the canonicalizer can move the constant out of the body); nullopt for any other body.
+std::optional<APFloat> getMinBound(Block &body) {
+    auto exp = dyn_cast<math::ExpOp>(body.getTerminator()->getOperand(0).getDefiningOp());
+    auto min = exp ? exp.getOperand().getDefiningOp<arith::MinimumFOp>() : nullptr;
+    if (!min || min->getBlock() != &body || exp->getBlock() != &body ||
+        min.getLhs() != body.getArgument(0))
+        return std::nullopt;
+    auto cst = min.getRhs().getDefiningOp<arith::ConstantOp>();
+    auto bound = cst ? dyn_cast<FloatAttr>(cst.getValue()) : nullptr;
+    if (!bound || bound.getValue().isNaN() ||
+        !(bound.getValue().isNegative() || bound.getValue().isZero()))
+        return std::nullopt;
+    // Nothing else in the body: the min, the exp, the yield and maybe the constant.
+    size_t ops = body.getOperations().size();
+    if (ops != (cst->getBlock() == &body ? 4u : 3u))
+        return std::nullopt;
+    return bound.getValue();
+}
+
+// True if the body yields exp(in0) and nothing else.
+bool isPlainExpBody(Block &body) {
+    auto exp = dyn_cast<math::ExpOp>(&body.front());
+    return exp && body.getOperations().size() == 2 && exp.getOperand() == body.getArgument(0);
+}
 
 class ExpOpPattern : public OpRewritePattern<linalg::GenericOp> {
   public:
@@ -52,19 +81,29 @@ class ExpOpPattern : public OpRewritePattern<linalg::GenericOp> {
             );
         }
 
-        auto expOp = yieldValues[0].getDefiningOp<math::ExpOp>();
-        if (!expOp)
+        // The lowering computes exp of the one input: the body must be exactly that (any other op
+        // or input would be dropped), or exp(min(in0, c)) with c <= 0, which FuseMinIntoExp
+        // builds for the negative branch of Elu and Selu.
+        if (srcOp.getNumDpsInputs() != 1 ||
+            !srcOp.getMatchingIndexingMap(srcOp.getDpsInputOperand(0)).isIdentity())
+            return rewriter.notifyMatchFailure(srcOp, "Expected one input with an identity map");
+        Block &body = *srcOp.getBody();
+        std::optional<APFloat> minBound = getMinBound(body);
+        if (!minBound && !isPlainExpBody(body))
             return rewriter.notifyMatchFailure(
-                srcOp, "Expected defining operations for yield operand to be exp"
+                srcOp, "Expected a body exp(in0) or exp(min(in0, c))"
             );
 
-        if (!clEnableTorqGeneralExp)
+        // A general exp could be a part of another op (for example a sigmoid) that a better
+        // pattern takes, so it needs the flag. exp(min(x, c)) with c <= 0 is not: it is always
+        // taken.
+        if (!clEnableTorqGeneralExp && !minBound)
             return rewriter.notifyMatchFailure(
                 srcOp, "Must explicitly enable exp rewriting (usually you want something else to "
                        "match instead)."
             );
 
-        auto input = srcOp.getInputs()[0];
+        Value input = srcOp.getInputs()[0];
         auto tType = dyn_cast<RankedTensorType>(input.getType());
         auto eType = tType.getElementType();
 
@@ -73,6 +112,18 @@ class ExpOpPattern : public OpRewritePattern<linalg::GenericOp> {
         }
 
         auto shape = tType.getShape();
+        if (minBound) {
+            // min(x, c) as a clamp of x to [-inf, c].
+            bool losesInfo;
+            APFloat maxFp = *minBound;
+            maxFp.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &losesInfo);
+            input = torq_hl::ActOp::create(
+                        rewriter, srcOp.getLoc(), tType, createInitTensor(srcOp, rewriter, tType),
+                        "clamp", 0, 0, 0, 0, APFloat::getInf(APFloat::IEEEsingle(), true), maxFp,
+                        input, /*weights=*/Value()
+            )
+                        .getResult(0);
+        }
         auto i16 = rewriter.getIntegerType(16);
         auto i1 = rewriter.getIntegerType(1);
 

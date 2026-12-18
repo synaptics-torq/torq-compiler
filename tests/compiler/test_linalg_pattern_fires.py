@@ -1946,3 +1946,88 @@ def test_qdq_concat_shared_dequant(torq_compiler, tmp_path, c_q, lookups):
     assert len(re.findall(r"tensor\.extract %", after)) == lookups, \
         f"expected {lookups} table lookups:\n{after}"
     assert_no_host_program(torq_compiler, tmp_path, model, "QDQ concat with a shared dequantize")
+
+
+def bf16_unary_model(op, shape=(1, 32), **attrs):
+    """bf16 x -> `op` -> bf16 y."""
+    graph = helper.make_graph(
+        [helper.make_node(op, ["x"], ["y"], **attrs)], f"{op.lower()}_bf16",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, list(shape))],
+        [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, list(shape))])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 22)])
+
+
+def program_dumps(torq_compiler, tmp_path, model):
+    """The model's IR after torq-assign-operations-to-cpu-programs, without the tile-fit probes
+    (module @check_needs_tiling)."""
+    text = dump_after(torq_compiler, tmp_path, model, "torq-assign-operations-to-cpu-programs")
+    return [d for d in ir_dumps(text, "After") if "check_needs_tiling" not in d]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("shape", [(1, 32), (1, 256, 20, 20)])
+def test_elu_bf16_exp_runs_on_slices(torq_compiler, tmp_path, shape):
+    # The exp of the negative branch of Elu, exp(min(x, 0)), runs on the slices without
+    # --torq-enable-general-exp: no CSS or host program, also when it is tiled. A general exp
+    # still needs the flag (control: the exp of Exp goes to CSS).
+    elu = program_dumps(torq_compiler, tmp_path, bf16_unary_model("Elu", shape, alpha=1.0))
+    assert elu and all('torq_hl.program "css_' not in d and 'torq_hl.program "host_' not in d
+                       for d in elu), f"a CPU program is left for Elu:\n{elu}"
+    exp = program_dumps(torq_compiler, tmp_path, bf16_unary_model("Exp"))
+    assert any('torq_hl.program "css_' in d for d in exp), \
+        f"control: the general exp no longer needs the flag:\n{exp}"
+
+
+@pytest.mark.ci
+def test_fuse_min_into_exp_fires(torq_compiler, tmp_path):
+    # Before torq-optimize-linalg-for-torq the Elu min and exp are two generics; after it, one
+    # generic computes exp(min(x, 0)) from x, so tiling and the conversion see one op.
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, bf16_unary_model("Elu", alpha=1.0), pass_arg,
+                      f"--mlir-print-ir-before={pass_arg}")
+    before, after = ir_dumps(text, "Before")[0], ir_dumps(text, "After")[0]
+    fused = r"arith\.minimumf [^\n]*\n\s*%\S+ = math\.exp"
+    assert "math.exp" in before and not re.search(fused, before), \
+        f"control: the min is already in the exp generic:\n{before}"
+    assert re.search(fused, after), f"the min is not in the exp generic:\n{after}"
+
+
+EXP_BODY_MODULE = """
+#map = affine_map<(d0, d1) -> (d0, d1)>
+func.func @f(%x: tensor<1x32xbf16>, %y: tensor<1x32xbf16>) -> (tensor<1x32xbf16>, tensor<1x32xbf16>) {
+  %zero = arith.constant dense<0.0> : tensor<1x32xbf16>
+  %e = tensor.empty() : tensor<1x32xbf16>
+  %m = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel", "parallel"]}
+      ins(%x, %zero : tensor<1x32xbf16>, tensor<1x32xbf16>) outs(%e : tensor<1x32xbf16>) {
+  ^bb0(%a: bf16, %b: bf16, %o: bf16):
+    %r = arith.minimumf %a, %b : bf16
+    linalg.yield %r : bf16
+  } -> tensor<1x32xbf16>
+  %r0 = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel", "parallel"]}
+      ins(%m, %y : tensor<1x32xbf16>, tensor<1x32xbf16>) outs(%e : tensor<1x32xbf16>) {
+  ^bb0(%a: bf16, %b: bf16, %o: bf16):
+    %s = arith.subf %a, %b : bf16
+    %r = math.exp %s : bf16
+    linalg.yield %r : bf16
+  } -> tensor<1x32xbf16>
+  %r1 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]}
+      ins(%m : tensor<1x32xbf16>) outs(%e : tensor<1x32xbf16>) {
+  ^bb0(%a: bf16, %o: bf16):
+    %c2 = arith.constant 2.0 : bf16
+    %t = arith.mulf %a, %c2 : bf16
+    %r = math.exp %t : bf16
+    linalg.yield %r : bf16
+  } -> tensor<1x32xbf16>
+  return %r0, %r1 : tensor<1x32xbf16>, tensor<1x32xbf16>
+}
+"""
+
+
+@pytest.mark.ci
+def test_exp_pattern_skips_other_exp_bodies(torq_compiler, tmp_path):
+    # The exp lowering computes exp of the one input. exp(m - y) and exp(2 * m) of a min
+    # m = min(x, 0) are not that: they must stay as they are, not lose y or the multiply.
+    out = run_optimize_pass_standalone(torq_compiler, tmp_path, EXP_BODY_MODULE,
+                                       "torq-linalg-to-torqhl-conversion")
+    assert out.count("math.exp") == 2, f"an exp body was lowered as exp of its input:\n{out}"
+    assert "arith.subf" in out and "arith.mulf" in out, f"a body op was dropped:\n{out}"

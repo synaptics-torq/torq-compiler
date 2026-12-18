@@ -276,6 +276,10 @@ enum class SplatPolicy { Any, SingleElement };
 std::optional<llvm::APFloat> traceToConstFloat(linalg::GenericOp op, Value val, SplatPolicy policy);
 std::optional<int64_t> traceToConstInt(linalg::GenericOp op, Value val, SplatPolicy policy);
 
+/// True if \p op is an elementwise generic with one input, one output and
+/// identity maps, whose body does not read its output.
+bool isUnaryElementwiseGeneric(linalg::GenericOp op);
+
 /// Convert \p value to \p type's float semantics; nullopt if \p type is not a
 /// float type.
 std::optional<llvm::APFloat> convertFloatToType(llvm::APFloat value, Type type);

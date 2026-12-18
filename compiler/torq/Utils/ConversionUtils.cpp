@@ -157,6 +157,16 @@ std::optional<int64_t> traceToConstInt(linalg::GenericOp op, Value val, SplatPol
     return scalarAttr.getInt();
 }
 
+bool isUnaryElementwiseGeneric(linalg::GenericOp op) {
+    if (op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 || op.getNumReductionLoops() != 0)
+        return false;
+    for (AffineMap map : op.getIndexingMapsArray()) {
+        if (!map.isIdentity())
+            return false;
+    }
+    return op.getMatchingBlockArgument(op.getDpsInitOperand(0)).use_empty();
+}
+
 std::optional<llvm::APFloat> convertFloatToType(llvm::APFloat value, Type type) {
     auto floatType = dyn_cast<FloatType>(type);
     if (!floatType) {

@@ -61,6 +61,7 @@ iree_cc_library(
     SinkSliceBelowConvTailPattern.cpp
     SplitQuantizedConvPatterns.cpp
     PushQuantizeThroughConcatPattern.cpp
+    FuseMinIntoExpPattern.cpp
     FuseReluClampWithTruncfPattern.cpp
     CommonStandardizationPatterns.cpp
     DecomposeConvToSpaceToDepthPass.cpp

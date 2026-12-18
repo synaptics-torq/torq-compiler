@@ -144,6 +144,10 @@ void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &pat
 // that each input is requantized in i8 and the concat moves i8 data, not f32 data.
 void populatePushQuantizeThroughConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Move min(x, c) with a constant c <= 0 into the exp generic that reads it (the negative branch of
+// Elu and Selu), so that the exp generic computes exp(min(x, c)) from x.
+void populateFuseMinIntoExpPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 // Split the i32 zero-point correction of a matmul of two activations into shifts and broadcast
 // adds that slice kernels support.
 void populateSplitMatmulZeroPointCorrectionPatterns(

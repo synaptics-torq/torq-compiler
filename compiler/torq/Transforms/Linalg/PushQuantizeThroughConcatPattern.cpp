@@ -15,6 +15,7 @@
 
 #include "torq/Conversions/LinalgToTorqHL/QuantPatternUtils.h"
 #include "torq/Transforms/Linalg/Patterns.h"
+#include "torq/Utils/ConversionUtils.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -26,18 +27,6 @@
 namespace mlir::syna::torq {
 
 namespace {
-
-// True if `op` is an elementwise generic with one input and identity maps whose body does not
-// read its output.
-bool isUnaryElementwiseGeneric(linalg::GenericOp op) {
-    if (op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 || op.getNumReductionLoops() != 0)
-        return false;
-    for (AffineMap map : op.getIndexingMapsArray()) {
-        if (!map.isIdentity())
-            return false;
-    }
-    return op.getMatchingBlockArgument(op.getDpsInitOperand(0)).use_empty();
-}
 
 // True if `value` is the result of a dequant generic of an i8 tensor.
 bool isI8Dequant(Value value) {

@@ -296,6 +296,7 @@ class OptimizeLinalgForTorqPass
             populateAbsorbDecomposedWzpCorrectionPatterns(ctx, patterns);
             populateSinkSliceBelowConvTailPatterns(ctx, patterns);
             populatePushQuantizeThroughConcatPatterns(ctx, patterns);
+            populateFuseMinIntoExpPatterns(ctx, patterns);
 
             // Configure disabled/enabled patterns based on pass options.
             return FrozenRewritePatternSet(std::move(patterns), disabledPatterns, enabledPatterns);
