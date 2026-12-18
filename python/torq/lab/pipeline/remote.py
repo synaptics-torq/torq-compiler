@@ -1246,7 +1246,7 @@ root = root.resolve()
 path = root / name
 if action == "preflight":
     if not (root / "hosttool" / name).is_file():
-        raise ValueError("Indus CLI JTAG configuration not found in hosttool/")
+        raise ValueError("torq-cli JTAG configuration not found in hosttool/")
 elif action in ("create", "remove"):
     import re
     if not re.fullmatch(r"sr-[0-9a-f]{32}", name) or path.parent != root:
@@ -1419,7 +1419,7 @@ def _tensor_bytes(spec: io.TensorType) -> int:
 
 
 class AstraSRExecutor(RemoteExecutor):
-    """Run a compiled module through the Indus CLI on a local or SSH Linux host."""
+    """Run a compiled module through torq-cli on a local or SSH Linux host."""
 
     def __init__(
         self, target: RemoteTarget, vmfb_path: Path, function: str,
@@ -1587,7 +1587,7 @@ class AstraSRExecutor(RemoteExecutor):
             try:
                 capabilities = json.loads(self._cmd([*cli, "--automation-version"], combine_stderr=False))
             except (RemoteCommandError, ValueError) as exc:
-                raise LabError(f"Indus CLI automation contract v1 is required; update the bridge CLI: {exc}") from exc
+                raise LabError(f"torq-cli automation contract v1 is required; update the bridge CLI: {exc}") from exc
             if (
                 not isinstance(capabilities, dict)
                 or type(capabilities.get("schema_version")) is not int
@@ -1597,13 +1597,13 @@ class AstraSRExecutor(RemoteExecutor):
                 or capabilities["max_outputs"] < len(output_sizes)
             ):
                 raise LabError(
-                    "Indus CLI automation contract v1 with the requested default function "
+                    "torq-cli automation contract v1 with the requested default function "
                     "and output count is required; update the bridge CLI"
                 )
             if self.lease is not None and capabilities.get("board_pool_version") != 1:
-                raise LabError("Indus CLI board-pool protocol v1 is required; update the bridge CLI")
+                raise LabError("torq-cli board-pool protocol v1 is required; update the bridge CLI")
             if capabilities.get("data_transport_version") != 1:
-                raise LabError("Indus CLI USB CDC-only transfer v1 is required; update the bridge CLI")
+                raise LabError("torq-cli USB CDC-only transfer v1 is required; update the bridge CLI")
             self._files("preflight", self.config.assets_root, self.config.jtag_cfg)
         with self._stage("stage-model"):
             self._files("create", self.config.workspace_root, self.workspace_name)

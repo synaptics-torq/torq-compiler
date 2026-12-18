@@ -242,7 +242,10 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
   board jobs only read it, and require the models the C model jobs compiled and their C model
   outputs (``TORQ_TEST_CACHE_REQUIRE``): a test the C model jobs didn't run fails there. With
   ``skip-test-cmodel``, that means every test whose compile changed. The SR job doesn't require
-  them yet: it compiles its own models (see [Testing Architecture](testing_architecture.md)).
+  them yet. For sr200-v1 the C model jobs compile with an aarch64 host target
+  (``_is_emulated_sr200`` in ``python/torq/testing/iree.py``), and the SR job compiles with
+  ``--torq-disable-host``, since the board firmware can't load host programs, so the cache keys
+  differ. Reusing their models is [#3358](https://github.com/synaptics-torq/torq-compiler-dev/issues/3358).
 - **SR host:** the SR job runs in the test container on the Linux PC that is connected to the
   boards, using local transport. The board pool is read from ``/etc/torq/astra-sr-pool-config.json``,
   and ``ASTRA_MACHINA_SR_DOCKER_OPTIONS`` mounts it with the ``torq-cli`` assets and passes through

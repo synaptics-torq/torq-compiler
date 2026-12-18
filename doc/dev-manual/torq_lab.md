@@ -104,7 +104,7 @@ A `remote.sr` block on a `RemoteTarget` selects this path. The fields are in `Sr
 | `host_transport` | `local` or `ssh`. `local` requires address `localhost`, port 22 and no `private_key`. |
 | `assets_root` | Absolute assets root on the host (holds `hosttool/`, `images/`, `samples/`). Passed to the CLI as `TORQ_CLI_ROOT`. |
 | `torq_cli` | Absolute path to the `torq-cli` entry point from the torq-cli wheel. |
-| `python` | Absolute Python executable on the host. |
+| `python` | Absolute Python executable on the host. Runs the host file helper: staging of models, inputs and outputs for `run`, and the `burn --zephyr-image` upload. |
 | `console_com` | Nonnegative ttyUSB index. |
 | `jtag_cfg` | OpenOCD configuration filename. |
 | `workspace_root` | Absolute parent of per-run workspaces; never `/`. |
@@ -133,6 +133,31 @@ reported as `new`, and acquisition skips it until it is burned.
 The host protocol is JSON on stdin/stdout: `TORQ_CLI_ROOT=<assets_root> <torq_cli> pool <action>`,
 with actions `discover`, `acquire`, `renew`, `release` and `burn`. Lease tokens go through stdin,
 never argv or logs.
+
+### Run a model on an SR board
+
+An Astra Machina SR200 board is driven through a Linux host that has the board attached over USB.
+Describe the host in a pool file (`pool.json`), then set up the bench:
+
+```shell
+$ torq-lab boards setup-for-ci --backend sr-cli --sr-board-pool pool.json \
+    --control-file bench-control.json
+$ torq-lab burn --board-lease bench-control.json --sr-board-id all
+```
+
+`burn` initializes each board: it boots the Zephyr image over JTAG and waits for its `torq>` prompt.
+Add `--zephyr-image zephyr.bin` to install a specific image. A board that shows no `torq>` prompt is
+not ready, so burn it before running models.
+
+Pass the input and output specs of your model:
+
+```shell
+$ torq-lab run model.vmfb --board-lease bench-control.json \
+    --input-spec 1x224x224x3xi8 --output-spec 1x1000xi8 --random-inputs
+```
+
+`--board-lease` reserves a board from the control file for the run. Compile the model for SR first
+with `torq-lab compile model.onnx --chip SR200`.
 
 ### torq-cli contract
 

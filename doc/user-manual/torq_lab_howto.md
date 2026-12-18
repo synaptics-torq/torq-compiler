@@ -211,31 +211,6 @@ $ torq-lab boards setup --release <version>
 `setup` installs `torq-run-module` as `/tmp/torq-run-module`: pass that path to
 `--remote-runner`. Without `--release`, it installs the latest development snapshot.
 
-## Run a model on an SR board
-
-An Astra Machina SR200 board is driven through a Linux host that has the board attached over USB.
-Describe the host in a pool file (`pool.json`), then set up the bench:
-
-```shell
-$ torq-lab boards setup-for-ci --backend sr-cli --sr-board-pool pool.json \
-    --control-file bench-control.json
-$ torq-lab burn --board-lease bench-control.json --sr-board-id all
-```
-
-`burn` initializes each board: it boots the Zephyr image over JTAG and waits for its `torq>` prompt.
-Add `--zephyr-image zephyr.bin` to install a specific image. A board that shows no `torq>` prompt is
-not ready, so burn it before running models.
-
-Pass the input and output specs of your model:
-
-```shell
-$ torq-lab run model.vmfb --board-lease bench-control.json \
-    --input-spec 1x224x224x3xi8 --output-spec 1x1000xi8 --random-inputs
-```
-
-`--board-lease` reserves a board from the control file for the run. Compile the model for SR first
-with `torq-lab compile model.onnx --chip SR200`.
-
 ## Run a model on the emulator
 
 The emulator runs an Astra SL board in QEMU on your computer, with the NPU simulated. Use it to

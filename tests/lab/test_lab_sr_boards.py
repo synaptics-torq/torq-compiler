@@ -20,8 +20,8 @@ def config():
         "hosts": [{
             "address": "host-a",
             "sr": {
-                "host_transport": "ssh", "assets_root": "/opt/indus",
-                "torq_cli": "/opt/indus-venv/bin/torq-cli",
+                "host_transport": "ssh", "assets_root": "/opt/torq-cli",
+                "torq_cli": "/opt/torq-cli-venv/bin/torq-cli",
                 "python": "/opt/venv/bin/python",
                 "jtag_cfg": "ftdi_jtag_m85.cfg",
                 "workspace_root": "/var/tmp/models",
