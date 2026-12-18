@@ -19,6 +19,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/TilingInterface.h"
@@ -60,6 +61,67 @@ static int64_t getConstOrFallback(OpFoldResult ofr, int64_t fallback) {
     if (std::optional<int64_t> v = getConstantIntValue(ofr))
         return *v;
     return fallback;
+}
+
+static bool isAffineExprMultipleOf(
+    AffineExpr expr, ArrayRef<Value> operands, unsigned numDims, int64_t factor, int depth
+);
+
+/// True when `ofr` is statically provable to be an integer multiple of `factor` (> 1).
+static bool isMultipleOf(OpFoldResult ofr, int64_t factor, int depth = 0) {
+    if (depth > 8)
+        return false;
+    if (std::optional<int64_t> cst = getConstantIntValue(ofr))
+        return *cst % factor == 0;
+    auto val = dyn_cast<Value>(ofr);
+    if (!val)
+        return false;
+    if (auto arg = dyn_cast<BlockArgument>(val)) {
+        auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+        if (forOp && arg == forOp.getInductionVar()) {
+            return isMultipleOf(forOp.getLowerBound(), factor, depth + 1) &&
+                   isMultipleOf(forOp.getStep(), factor, depth + 1);
+        }
+        return false;
+    }
+    if (auto applyOp = val.getDefiningOp<affine::AffineApplyOp>()) {
+        AffineMap map = applyOp.getAffineMap();
+        SmallVector<Value> operands(applyOp.getMapOperands());
+        return isAffineExprMultipleOf(
+            map.getResult(0), operands, map.getNumDims(), factor, depth + 1
+        );
+    }
+    if (auto minOp = val.getDefiningOp<affine::AffineMinOp>()) {
+        AffineMap map = minOp.getAffineMap();
+        SmallVector<Value> operands(minOp.getMapOperands());
+        return llvm::all_of(map.getResults(), [&](AffineExpr expr) {
+            return isAffineExprMultipleOf(expr, operands, map.getNumDims(), factor, depth + 1);
+        });
+    }
+    return false;
+}
+
+/// True when `expr` is statically provable to be an integer multiple of `factor` (> 1).
+static bool isAffineExprMultipleOf(
+    AffineExpr expr, ArrayRef<Value> operands, unsigned numDims, int64_t factor, int depth
+) {
+    if (auto cst = dyn_cast<AffineConstantExpr>(expr))
+        return cst.getValue() % factor == 0;
+    if (auto dim = dyn_cast<AffineDimExpr>(expr))
+        return isMultipleOf(operands[dim.getPosition()], factor, depth + 1);
+    if (auto sym = dyn_cast<AffineSymbolExpr>(expr))
+        return isMultipleOf(operands[numDims + sym.getPosition()], factor, depth + 1);
+    if (auto bin = dyn_cast<AffineBinaryOpExpr>(expr)) {
+        if (bin.getKind() == AffineExprKind::Add) {
+            return isAffineExprMultipleOf(bin.getLHS(), operands, numDims, factor, depth + 1) &&
+                   isAffineExprMultipleOf(bin.getRHS(), operands, numDims, factor, depth + 1);
+        }
+        if (bin.getKind() == AffineExprKind::Mul) {
+            return isAffineExprMultipleOf(bin.getLHS(), operands, numDims, factor, depth + 1) ||
+                   isAffineExprMultipleOf(bin.getRHS(), operands, numDims, factor, depth + 1);
+        }
+    }
+    return false;
 }
 
 /// Compute the tile of `scaleBias` that corresponds to tiling `channelCount`
@@ -912,6 +974,11 @@ struct Conv2DOpTilingInterface
 
         OpFoldResult wgtOff0 = coOff, wgtSz0 = coSz;
         if (packingFactor > 1) {
+            if (!isMultipleOf(coOff, packingFactor) || !isMultipleOf(coSz, packingFactor)) {
+                return op->emitError()
+                       << "C_out tile offset/size must be a multiple of weight packing factor ("
+                       << packingFactor << ")";
+            }
             AffineExpr d0;
             bindDims(b.getContext(), d0);
             wgtOff0 =

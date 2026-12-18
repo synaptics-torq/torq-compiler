@@ -467,12 +467,97 @@ bool hasEkLoweringConv(mlir::syna::torq_hl::Conv2DOp op) {
         return false;
     }
 
-    if (weightShape.size() == 5 && weightShape[4] > 4) {
-        // Not supported by this EK kernel
-        return false;
+    if (weightShape.size() == 5) {
+        auto inputElemTy = cast<ShapedType>(op.getInput().getType()).getElementType();
+        auto weightElemTy = cast<ShapedType>(op.getWeights().getType()).getElementType();
+        int64_t maxInnerOutCh = (inputElemTy.isInteger(8) && weightElemTy.isInteger(8)) ? 16 : 4;
+        if (weightShape[4] > maxInnerOutCh) {
+            return false;
+        }
     }
 
     return true;
+}
+
+// Parallel ALU pass count when LinalgSlicing splits `outChannels` with grouping `modeChannels`
+// across `sliceCount` slices. Matches getPeelingTileSize / getSlicingTileSize in
+// LinalgSlicingPass, except it approximates both peeled parts (main part and remainder) with the
+// same mode. LinalgSlicing re-runs getConvChannelGrouping on both peeled ops, so a peeled main
+// part can switch to a wider single-slice mode via the tie rule (for example on SL2610, 3x4 with
+// OC=24 peels 16 + 8 and the 16-channel part picks single-slice 16x16, keeping the same pass
+// count).
+static int64_t convAluPassCount(
+    int64_t outFrameSize, int64_t outChannels, int64_t modePixels, int64_t modeChannels,
+    int64_t sliceCount
+) {
+    int64_t spatialBlocks = div_ceil(outFrameSize, modePixels);
+    auto tilePasses = [&](int64_t ch) { return spatialBlocks * div_ceil(ch, modeChannels); };
+    if (sliceCount <= 1 || outChannels < 2 * modeChannels) {
+        return tilePasses(outChannels);
+    }
+    int64_t chunk = sliceCount * modeChannels;
+    if (outChannels >= chunk) {
+        int64_t rem = outChannels % chunk;
+        int64_t perSlice = (outChannels - rem) / sliceCount;
+        return tilePasses(perSlice) +
+               (rem > 0 ? convAluPassCount(outFrameSize, rem, modePixels, modeChannels, sliceCount)
+                        : 0);
+    }
+    int64_t rem = outChannels % modeChannels;
+    return tilePasses(modeChannels) + (rem > 0 ? tilePasses(rem) : 0);
+}
+
+// Prefer fewer parallel ALU passes. On a tie across multiple slices, prefer a wider mode that
+// keeps all output channels on one slice: a single DMA In channel serves both slices, so splitting
+// adds per-tile DMA and launch overhead without increasing weight bandwidth and occupies the second
+// slice.
+static bool isBetterConvMode(
+    int64_t passes, int64_t bestPasses, int64_t modeChannels,
+    torq_hl::VectorizationModeEnum currentMode, int64_t outChannels, int64_t sliceCount
+) {
+    if (passes < bestPasses) {
+        return true;
+    }
+    return sliceCount > 1 && passes == bestPasses &&
+           outChannels >= 2 * static_cast<int64_t>(currentMode) && outChannels <= modeChannels;
+}
+
+torq_hl::VectorizationModeEnum selectConv2DVectorizationMode(
+    int64_t outFrameSize, int64_t outChannels, Type inputElemType, Type weightElemType,
+    int64_t sliceCount
+) {
+    // Only int8*int8 small single-block frames (H*W <= 48, where 64x4 leaves at least a quarter of
+    // its 64 spatial lanes idle) use 32x8 or 16x16. Multi-block frames (H*W > 64) can also have a
+    // partial last 64-pixel block where 32x8 or 16x16 needs fewer ALU passes, but narrower spatial
+    // vectors multiply per-vector WRAM weight loads and shorter ACT drains in Conv2DToHw; capping
+    // at H*W <= 48 restricts 32x8/16x16 to small single-block frames.
+    // ConvPoolKernelLayoutPass runs after TileAndFuse, so this check applies per tile; a tail
+    // H-tile with <= 48 pixels can pick a different mode than the main tile.
+    if (!inputElemType || !weightElemType || !inputElemType.isInteger(8) ||
+        !weightElemType.isInteger(8) || outFrameSize <= 0 || outFrameSize > 48 ||
+        outChannels <= 0) {
+        return torq_hl::VectorizationModeEnum::_64x4;
+    }
+
+    auto mode = torq_hl::VectorizationModeEnum::_64x4;
+    int64_t bestPasses = convAluPassCount(outFrameSize, outChannels, 64, 4, sliceCount);
+
+    // Only pick 32x8 or 16x16 when weights pack with zero padding: either all channels fit in
+    // one group (packed tightly to `outChannels`), or `outChannels` divides evenly.
+    if (outChannels <= 8 || outChannels % 8 == 0) {
+        int64_t passes32x8 = convAluPassCount(outFrameSize, outChannels, 32, 8, sliceCount);
+        if (isBetterConvMode(passes32x8, bestPasses, 8, mode, outChannels, sliceCount)) {
+            bestPasses = passes32x8;
+            mode = torq_hl::VectorizationModeEnum::_32x8;
+        }
+    }
+    if (outChannels <= 16 || outChannels % 16 == 0) {
+        int64_t passes16x16 = convAluPassCount(outFrameSize, outChannels, 16, 16, sliceCount);
+        if (isBetterConvMode(passes16x16, bestPasses, 16, mode, outChannels, sliceCount)) {
+            mode = torq_hl::VectorizationModeEnum::_16x16;
+        }
+    }
+    return mode;
 }
 
 // Check if the DepthwiseConv2DOp can be lowered using EK kernel

@@ -42,10 +42,14 @@ getElementwiseSlicingDim(Operation *op, int64_t sliceCount, StringRef *reason = 
 
 // The iteration-domain dimension LinalgSlicing slices `op` on when `op` is a conv, depthwise conv
 // or pool principal that its ConvPattern slices, or nullopt. Defined in LinalgSlicingPass.cpp.
-std::optional<int64_t> getConvSlicingDim(Operation *op);
+std::optional<int64_t> getConvSlicingDim(Operation *op, int64_t sliceCount);
 
 // Slicing granularity
 constexpr int64_t kGrouping = 4;
+
+// Channel slicing granularity for `op` across `sliceCount` slices: matches the
+// Conv2D ALU mode (4 for 64x4, 8 for 32x8, 16 for 16x16), or kGrouping for other ops.
+int64_t getConvChannelGrouping(Operation *op, int64_t sliceCount);
 
 // Output channels of a conv that one hardware tile computes on one slice.
 constexpr int64_t kConvOutputChannelTile = 64;

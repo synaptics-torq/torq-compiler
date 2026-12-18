@@ -58,6 +58,27 @@ _SWEEP_CONVS = [
     ((100, 100, 4), 5, (6, 6), (1, 1), "same"),
 ]
 
+# int8 small-spatial convs that exercise 32x8 and 16x16 ALU modes (tight non-multiple OC,
+# multi-vector spatial loops, dual-slice 16+16 / 8+8 splits, stride-2 / stride-(2,1), wide 1D,
+# 1x1, 5x5, and dilation 2).
+_ALU_MODE_CONVS = [
+    ((3, 4, 256), 12, (3, 3), (1, 1), "same"),
+    ((3, 4, 32), 6, (3, 3), (1, 1), "same"),
+    ((3, 4, 32), 32, (3, 3), (1, 1), "same"),
+    ((5, 5, 32), 16, (3, 3), (1, 1), "same"),
+    ((6, 6, 16), 16, (3, 3), (1, 1), "same"),
+    ((8, 6, 16), 12, (3, 3), (2, 2), "same"),
+    ((10, 10, 16), 16, (3, 3), (2, 2), "same"),
+    ((6, 4, 16), 12, (3, 3), (2, 1), "same"),
+    ((1, 12, 16), 12, (1, 9), (1, 1), "valid"),
+    ((3, 4, 16), 12, (5, 5), (1, 1), "same"),
+    ((3, 4, 32), 12, (1, 1), (1, 1), "same"),
+]
+
+_ALU_MODE_DILATED_CONVS = [
+    ((4, 4, 16), 12, (3, 3), (1, 1), "same", (2, 2)),
+]
+
 
 def _name(shape, filters, kernel, strides, padding, after=""):
     h, w, c = shape
@@ -99,4 +120,12 @@ for _shape, _filters, _kernel, _strides, _padding in _SWEEP_CONVS:
     _key = _name(_shape, _filters, _kernel, _strides, _padding, "_seed21321")
     _add(_key, sequential(_shape, layers.Conv2D(filters=_filters, kernel_size=_kernel,
                                                 strides=_strides, padding=_padding), seed=21321))
+    CONFIG[_key] = {"quantize": ("int8",)}
+for _c in _ALU_MODE_CONVS:
+    _key = _name(*_c)
+    _add(_key, conv2d(*_c))
+    CONFIG[_key] = {"quantize": ("int8",)}
+for *_c, _dil in _ALU_MODE_DILATED_CONVS:
+    _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
+    _add(_key, conv2d(*_c, dilation_rate=_dil))
     CONFIG[_key] = {"quantize": ("int8",)}

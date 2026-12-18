@@ -24,6 +24,7 @@
 #include "mlir/Transforms/Passes.h"
 
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #define DEBUG_TYPE "torq-hl-tile"
 
@@ -173,6 +174,12 @@ class TorqHLTileLargeInputsPass
             if (!domainSize)
                 continue;
             int64_t tileSize = std::min(clTorqHLTileDimSize.getValue(), *domainSize);
+            if (auto convOp = dyn_cast<torq_hl::Conv2DOp>(tiOp.getOperation())) {
+                int64_t weightDim0 =
+                    cast<RankedTensorType>(convOp.getWeights().getType()).getDimSize(0);
+                if (weightDim0 > 0 && *domainSize % weightDim0 == 0)
+                    tileSize = llvm::alignTo(tileSize, *domainSize / weightDim0);
+            }
             if (tileSize < *domainSize)
                 tileSizes[i] = builder.getIndexAttr(tileSize);
         }

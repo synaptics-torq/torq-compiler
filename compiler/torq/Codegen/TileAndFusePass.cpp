@@ -569,12 +569,18 @@ TilingInfo getTilingInfo(TilingInterface tilingInterfaceOp, int64_t sliceCount) 
     tilingInfo.minSize.append(loopIteratorTypes.size(), 1);
     if (!clDisableSlicing && sliceCount > 1) {
         if (isa<linalg::Conv2DNhwcHwcfOp>(principalOp)) {
-            tilingInfo.minSize[SlicingIterationDomainIndex::Conv2DNhwcHwcfOp] =
-                sliceCount * kGrouping;
+            constexpr size_t dim = SlicingIterationDomainIndex::Conv2DNhwcHwcfOp;
+            tilingInfo.minSize[dim] = std::min(
+                sliceCount * getConvChannelGrouping(principalOp, sliceCount),
+                (*iterDomainConstSizes)[dim]
+            );
         }
         else if (slicedNchwConv) {
-            tilingInfo.minSize[SlicingIterationDomainIndex::Conv2DNchwFchwOp] =
-                sliceCount * kGrouping;
+            constexpr size_t dim = SlicingIterationDomainIndex::Conv2DNchwFchwOp;
+            tilingInfo.minSize[dim] = std::min(
+                sliceCount * getConvChannelGrouping(principalOp, sliceCount),
+                (*iterDomainConstSizes)[dim]
+            );
         }
         else if (isa<linalg::DepthwiseConv2DNhwcHwcOp>(principalOp)) {
             tilingInfo.minSize[SlicingIterationDomainIndex::DepthwiseConv2DNhwcHwcOp] =
@@ -2715,33 +2721,36 @@ TileFit TileAndFusePass::fitTileToMemoryWithOrder(
 // Rows per slice that LinalgSlicing runs for one tile of `size` rows. The part
 // that fills all slices is split evenly. The rest runs on fewer slices, or on
 // one slice if it is shorter than two groupings.
-static int64_t slicedTileCost(int64_t size, int64_t sliceCount) {
-    if (size < 2 * kGrouping)
+static int64_t slicedTileCost(int64_t size, int64_t sliceCount, int64_t grouping) {
+    if (size < 2 * grouping)
         return size;
-    int64_t chunk = sliceCount * kGrouping;
+    int64_t chunk = sliceCount * grouping;
     if (size >= chunk) {
         int64_t rem = size % chunk;
-        return (size - rem) / sliceCount + slicedTileCost(rem, sliceCount);
+        return (size - rem) / sliceCount + slicedTileCost(rem, sliceCount, grouping);
     }
-    int64_t rem = size % kGrouping;
-    return kGrouping + slicedTileCost(rem, sliceCount);
+    int64_t rem = size % grouping;
+    return grouping + slicedTileCost(rem, sliceCount, grouping);
 }
 
 // Rows per slice for the whole domain, tiled by `size`.
-static int64_t slicedDomainCost(int64_t domainSize, int64_t size, int64_t sliceCount) {
+static int64_t
+slicedDomainCost(int64_t domainSize, int64_t size, int64_t sliceCount, int64_t grouping) {
     int64_t full = domainSize / size, tail = domainSize % size;
-    return full * slicedTileCost(size, sliceCount) + (tail ? slicedTileCost(tail, sliceCount) : 0);
+    return full * slicedTileCost(size, sliceCount, grouping) +
+           (tail ? slicedTileCost(tail, sliceCount, grouping) : 0);
 }
 
 // Round `size` down to a multiple of the chunk (slice count x grouping), but
 // only if that lowers slicedDomainCost.
-static int64_t makeSliceAlignedTileSize(int64_t sliceCount, int64_t domainSize, int64_t size) {
-    int64_t chunk = sliceCount * kGrouping;
+static int64_t
+makeSliceAlignedTileSize(int64_t sliceCount, int64_t domainSize, int64_t size, int64_t grouping) {
+    int64_t chunk = sliceCount * grouping;
     if (size <= chunk || size >= domainSize || size % chunk == 0)
         return size;
     int64_t aligned = size - size % chunk;
-    if (slicedDomainCost(domainSize, aligned, sliceCount) <
-        slicedDomainCost(domainSize, size, sliceCount))
+    if (slicedDomainCost(domainSize, aligned, sliceCount, grouping) <
+        slicedDomainCost(domainSize, size, sliceCount, grouping))
         return aligned;
     return size;
 }
@@ -2754,7 +2763,7 @@ static std::optional<int64_t> getSlicedDomain(
     int64_t sliceCount
 ) {
     std::optional<int64_t> dim;
-    if (std::optional<int64_t> convDim = getConvSlicingDim(principalOp)) {
+    if (std::optional<int64_t> convDim = getConvSlicingDim(principalOp, sliceCount)) {
         if (consumerOp.getOperation() == principalOp)
             return convDim;
         // The consumer (e.g. the rescale of a conv) indexes the principal's result: slice
@@ -2805,9 +2814,16 @@ static void applySliceAlignedTiles(
     if (!dim || !tilingInfo.tilingOrder.contains(*dim))
         return;
     int64_t domainSize = iterDomainSizes[*dim];
+    // Approximates the per-tile grouping using the untiled principal conv (full HxW and OC):
+    // adjustSize runs per dimension before the final spatial tile is known and must stay
+    // monotonic for searchTileSizeForDim, while LinalgSlicing and ConvPoolKernelLayout recompute
+    // the grouping on each resulting tile.
+    int64_t grouping = getConvChannelGrouping(principalOp, sliceCount);
     tilingInfo.unalignedAdjustSize = {*dim, tilingInfo.adjustSize[*dim]};
     tilingInfo.adjustSize[*dim] = composeSizeAdjustments(
-        [=](int64_t size) { return makeSliceAlignedTileSize(sliceCount, domainSize, size); },
+        [=](int64_t size) {
+            return makeSliceAlignedTileSize(sliceCount, domainSize, size, grouping);
+        },
         tilingInfo.adjustSize[*dim]
     );
     LLVM_DEBUG(llvm::dbgs() << "  slice-aligned tiles on domain " << *dim << "\n");
@@ -3710,9 +3726,12 @@ collectHeavyConvs(TilingInterface tiOp, const SetVector<Operation *> &producerOp
 
 // Align selected conv channel tiles for the requested slice count.
 // LinalgSlicing splits a heavy conv's output channels evenly across the slices
-// when a tile is a multiple of sliceCount *
-// kGrouping; otherwise it peels a remainder that loads the weights once more.
-// So round those channels down to such a multiple, even at the cost of a tile.
+// when a tile is a multiple of sliceCount * getConvChannelGrouping(conv, sliceCount)
+// (for example 32 channels for a 16x16 conv on two slices); otherwise it peels a
+// remainder that loads the weights once more. So round those channels down to
+// such a multiple, even at the cost of a tile. The grouping is approximated from
+// the untiled conv (full HxW and OC) because adjustSize runs before the final
+// spatial tile is known and must stay monotonic for the tile-size search.
 // A tile of at least one hardware tile per slice rounds to whole hardware tiles:
 // with 84 channels per slice, a yolo26s conv moved 2.3x the DMA bytes of 64 per
 // slice.
@@ -3727,9 +3746,11 @@ static TilingInfo getAlignedTilingInfo(
     TilingInterface tiOp, TilingInfo tilingInfo, const SetVector<Operation *> &producerOps,
     ArrayRef<Operation *> heavyConvs, int sliceCount, ArrayRef<int64_t> iterDomainConstSizes
 ) {
-    const int64_t granularity = sliceCount == 1 ? kConvOutputChannelTile : sliceCount * kGrouping;
     const int64_t hwGranularity = sliceCount * kConvOutputChannelTile;
     for (Operation *conv : heavyConvs) {
+        const int64_t convGrouping = getConvChannelGrouping(conv, sliceCount);
+        const int64_t granularity =
+            sliceCount == 1 ? kConvOutputChannelTile : sliceCount * convGrouping;
         SmallVector<std::optional<int64_t>> domains = getConvOutputDomains(tiOp, conv, producerOps);
         if (domains.size() != 4 || !domains[1])
             continue;

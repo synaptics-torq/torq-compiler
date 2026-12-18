@@ -166,10 +166,21 @@ static mlir::Value weights_OIHW_to_OIHWO(
 
 // Get the vectorization mode from the Op
 template <typename T> static torq_hl::VectorizationModeEnum getVectorizationMode(T convOp) {
-    // Only depthwise has a layout-dependent mode; everything else runs 64x4.
     if constexpr (std::is_same_v<T, torq_hl::DepthwiseConv2DOp>) {
         if (convOp.getNhwcInput())
             return torq_hl::VectorizationModeEnum::_32x32;
+    }
+    if constexpr (std::is_same_v<T, torq_hl::Conv2DOp>) {
+        auto outType = dyn_cast<RankedTensorType>(convOp.getOutput().getType());
+        auto inType = dyn_cast<RankedTensorType>(convOp.getInput().getType());
+        auto wType = dyn_cast<RankedTensorType>(convOp.getWeights().getType());
+        if (outType && inType && wType && outType.hasStaticShape() && outType.getRank() == 4) {
+            ArrayRef<int64_t> outShape = outType.getShape();
+            return selectConv2DVectorizationMode(
+                outShape[2] * outShape[3], outShape[1], inType.getElementType(),
+                wType.getElementType()
+            );
+        }
     }
     return torq_hl::VectorizationModeEnum::_64x4;
 }
@@ -579,10 +590,13 @@ template <typename ConvOpT> class ConvLikeKernelLayoutPattern : public OpRewrite
                     createCompileTimeConstOp(weights.getDefiningOp(), rewriter).value_or(weights);
             }
         }
-        if (on >= parallel_outs) {
-            weights = weights_OIHW_to_OIHWO(
-                rewriter, op.getLoc(), weights, parallel_outs, weightElementType
-            );
+        // _64x4 leaves on < 4 unpacked in 4D OIHW (handled directly by Conv2DToHw).
+        // _32x8 and _16x16 pack on < parallel_outs tightly into 5D OIHWO so all channels
+        // run in one ALU pass without zero-padding the weights.
+        if (on >= parallel_outs || vectorizationMode != torq_hl::VectorizationModeEnum::_64x4) {
+            int innerOn = std::min(on, parallel_outs);
+            weights =
+                weights_OIHW_to_OIHWO(rewriter, op.getLoc(), weights, innerOn, weightElementType);
         }
         rewriter.modifyOpInPlace(op, [&]() { op.setOperand(1, weights); });
 

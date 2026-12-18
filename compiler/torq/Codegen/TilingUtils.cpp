@@ -6,6 +6,7 @@
 
 #include "TilingUtils.h"
 
+#include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/TorqHw.h"
 
 #include "mlir/Dialect/Affine/Analysis/Utils.h"
@@ -61,6 +62,27 @@ std::optional<size_t> getSlicingIterationDomainIndex(Operation *op) {
 
 bool isNchwFchwConv(Operation *op) {
     return isa_and_present<linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp>(op);
+}
+
+int64_t getConvChannelGrouping(Operation *op, int64_t sliceCount) {
+    if (!isa_and_present<
+            linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp, linalg::Conv2DNhwcHwcfOp>(op))
+        return kGrouping;
+    auto linalgOp = cast<linalg::LinalgOp>(op);
+    auto inputTy = dyn_cast<RankedTensorType>(linalgOp.getDpsInputs()[0].getType());
+    auto weightTy = dyn_cast<RankedTensorType>(linalgOp.getDpsInputs()[1].getType());
+    auto outTy = dyn_cast<RankedTensorType>(linalgOp.getDpsInits()[0].getType());
+    if (!inputTy || !weightTy || !outTy || !outTy.hasStaticShape() || outTy.getRank() != 4)
+        return kGrouping;
+
+    bool isNhwc = isa<linalg::Conv2DNhwcHwcfOp>(op);
+    int64_t outChannels = isNhwc ? outTy.getDimSize(3) : outTy.getDimSize(1);
+    int64_t outFrameSize = isNhwc ? outTy.getDimSize(1) * outTy.getDimSize(2)
+                                  : outTy.getDimSize(2) * outTy.getDimSize(3);
+    auto mode = selectConv2DVectorizationMode(
+        outFrameSize, outChannels, inputTy.getElementType(), weightTy.getElementType(), sliceCount
+    );
+    return static_cast<int64_t>(mode);
 }
 
 /// Return the weight bytes for one 64-output-channel hardware tile.

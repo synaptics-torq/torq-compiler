@@ -9,6 +9,7 @@
 #include "TilingUtils.h"
 
 #include "torq/Conversions/LinalgToTorqHL/PatternUtils.h"
+#include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/ExecutorAssignment.h"
 #include "torq/Utils/HwInfo.h"
 #include "torq/Utils/SlicingThresholds.h"
@@ -42,8 +43,8 @@ namespace mlir::syna::torq {
 
 namespace {
 
-// Keep in sync with slicedTileCost in TileAndFusePass.cpp, which models the
-// remainder below to pick tile sizes.
+// Keep in sync with slicedTileCost in TileAndFusePass.cpp and convAluPassCount in
+// ConversionUtils.cpp, which model the remainder below to pick tile sizes and ALU modes.
 // Return tile size for peeling.
 int64_t getPeelingTileSize(int64_t domainSize, int64_t grouping, int64_t sliceCount) {
     assert(domainSize > grouping);
@@ -390,15 +391,22 @@ LogicalResult peelAndSlice(
     return success();
 }
 
-// True when TileAndFuse marked this conv to stay on one slice (see
-// kSingleSliceAttr). A conv whose output channels do not split evenly across the
-// slices is still sliced: the peeled remainder loads its weights once more, but
-// that costs less than leaving the other slice idle. ConvPattern skips slicing a
-// marked conv; ElementwisePattern mirrors it so a rescale that is the conv's sole
-// consumer stays full, preserving the conv's single-use i32 output that lets it
-// fuse to an i8 torq_hl.conv2d.
-static bool convKeptSingleSlice(Operation *op) {
-    return isNchwFchwConv(op) && op->hasAttr(kSingleSliceAttr);
+// True when this NCHW conv stays on one slice: either TileAndFuse marked it with
+// kSingleSliceAttr, or its ALU-mode channel grouping (> kGrouping) leaves fewer than
+// two groupings of output channels. ConvPattern skips slicing such a conv;
+// ElementwisePattern mirrors it so a rescale that is the conv's sole consumer stays
+// full, preserving the conv's single-use i32 output that lets it fuse to an i8
+// torq_hl.conv2d.
+static bool convKeptSingleSlice(Operation *op, int64_t sliceCount) {
+    if (!isNchwFchwConv(op))
+        return false;
+    if (op->hasAttr(kSingleSliceAttr))
+        return true;
+    auto outTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!outTy || !outTy.hasStaticShape() || outTy.getRank() != 4)
+        return false;
+    int64_t grouping = getConvChannelGrouping(op, sliceCount);
+    return grouping > kGrouping && outTy.getDimSize(1) < 2 * grouping;
 }
 
 // True when `value` is computed in `block` by a conv, through pads, slices and
@@ -455,7 +463,7 @@ template <class ConvOp> struct ConvPattern : public OpRewritePattern<ConvOp> {
             return rewriter.notifyMatchFailure(conv2DOp, "not the principal operation");
         }
 
-        if (convKeptSingleSlice(conv2DOp))
+        if (convKeptSingleSlice(conv2DOp, sliceCount_))
             return rewriter.notifyMatchFailure(conv2DOp, "kept on one slice");
 
         if constexpr (std::is_same_v<ConvOp, linalg::DepthwiseConv2DNchwChwOp> ||
@@ -466,7 +474,8 @@ template <class ConvOp> struct ConvPattern : public OpRewritePattern<ConvOp> {
                 );
         }
 
-        return peelAndSlice(rewriter, conv2DOp, slicingIter_, kGrouping, sliceCount_);
+        int64_t grouping = getConvChannelGrouping(conv2DOp, sliceCount_);
+        return peelAndSlice(rewriter, conv2DOp, slicingIter_, grouping, sliceCount_);
     }
 }; // class Conv2DPattern
 
@@ -679,19 +688,8 @@ struct TransposePattern : public OpRewritePattern<linalg::TransposeOp> {
     }
 }; // struct TransposePattern
 
-// The producer conv of this rescale group, when it is an NCHW conv kept
-// full by convKeptSingleSlice and read by the group as its single live
-// entry. Slicing the group would turn that single-use conv output into a
-// per-slice extract_slice fan-out, which stops Conv2dConvert from fusing the
-// epilogue into an i8 torq_hl.conv2d and forces the full i32 conv activation to
-// be pinned in LRAM. A conv that IS dual-sliced is not returned here, so its
-// rescale is sliced with it; the decision depends only on the conv, so it is
-// consistent with ConvPattern regardless of pattern firing order.
-//
-// ElementwisePattern already skips a rescale that is a non-principal member of
-// the conv's own group, which is how conv marking places it. This covers the
-// other case: a rescale that is the principal of its own group, or in no group.
-static Operation *findBlockedConvProducer(Operation *op, IntegerAttr fuseGroup) {
+// Collect the ops of `fuseGroup` inside the parent of `op`, or `{op}` outside a group.
+static SmallVector<Operation *, 8> collectGroupOps(Operation *op, IntegerAttr fuseGroup) {
     SmallVector<Operation *, 8> groupOps;
     if (fuseGroup) {
         // Walk the whole parent: group members are not always adjacent. The marking
@@ -707,7 +705,55 @@ static Operation *findBlockedConvProducer(Operation *op, IntegerAttr fuseGroup) 
     else {
         groupOps.push_back(op);
     }
+    return groupOps;
+}
 
+// Find an NCHW conv in `block` that computes `value`, looking through the
+// tensor.insert_slice and scf.forall ops that ConvPattern produces when it
+// peels or slices the conv before ElementwisePattern runs.
+static Operation *findNchwConvProducer(Value value, Block *block, int depth = 0) {
+    if (depth > 8)
+        return nullptr;
+    Operation *def = value.getDefiningOp();
+    if (!def || def->getBlock() != block)
+        return nullptr;
+    if (isNchwFchwConv(def))
+        return def;
+    if (auto insert = dyn_cast<tensor::InsertSliceOp>(def)) {
+        if (Operation *conv = findNchwConvProducer(insert.getSource(), block, depth + 1))
+            return conv;
+        return findNchwConvProducer(insert.getDest(), block, depth + 1);
+    }
+    if (auto forall = dyn_cast<scf::ForallOp>(def)) {
+        BlockArgument out = forall.getRegionIterArgs()[cast<OpResult>(value).getResultNumber()];
+        for (Operation *combining : forall.getCombiningOps(out)) {
+            auto insert = dyn_cast<tensor::ParallelInsertSliceOp>(combining);
+            if (!insert)
+                continue;
+            if (Operation *conv = findNchwConvProducer(
+                    insert.getSource(), insert.getSource().getParentBlock(), depth + 1
+                ))
+                return conv;
+        }
+    }
+    return nullptr;
+}
+
+// The producer conv of this rescale group, when it is an NCHW conv kept
+// full by convKeptSingleSlice and read by the group as its single live
+// entry. Slicing the group would turn that single-use conv output into a
+// per-slice extract_slice fan-out, which stops Conv2dConvert from fusing the
+// epilogue into an i8 torq_hl.conv2d and forces the full i32 conv activation to
+// be pinned in LRAM. A conv that IS dual-sliced is not returned here, so its
+// rescale is sliced with it; the decision depends only on the conv, so it is
+// consistent with ConvPattern regardless of pattern firing order.
+//
+// ElementwisePattern already skips a rescale that is a non-principal member of
+// the conv's own group, which is how conv marking places it. This covers the
+// other case: a rescale that is the principal of its own group, or in no group.
+static Operation *
+findBlockedConvProducer(Operation *op, IntegerAttr fuseGroup, int64_t sliceCount) {
+    SmallVector<Operation *, 8> groupOps = collectGroupOps(op, fuseGroup);
     for (Operation *member : groupOps) {
         for (Value operand : member->getOperands()) {
             Operation *def = operand.getDefiningOp();
@@ -715,11 +761,55 @@ static Operation *findBlockedConvProducer(Operation *op, IntegerAttr fuseGroup) 
                 continue;
             if (!operand.hasOneUse())
                 continue;
-            if (convKeptSingleSlice(def))
+            if (convKeptSingleSlice(def, sliceCount))
                 return def;
         }
     }
     return nullptr;
+}
+
+// Channel slicing granularity for an elementwise generic group. Matches a
+// single-use NCHW conv producer's ALU-mode grouping when slicing on C_out so
+// peeled and sliced boundaries stay aligned with the conv.
+static int64_t getElementwiseChannelGrouping(
+    linalg::GenericOp genericOp, int64_t slicingIter, int64_t sliceCount
+) {
+    if (slicingIter != SlicingIterationDomainIndex::Conv2DNchwFchwOp)
+        return kGrouping;
+    auto outTy = dyn_cast<RankedTensorType>(genericOp->getResult(0).getType());
+    if (!outTy || !outTy.hasStaticShape() || outTy.getRank() != 4)
+        return kGrouping;
+
+    SmallVector<Operation *, 8> groupOps =
+        collectGroupOps(genericOp, isFuseGroupPrincipalOp(genericOp));
+    for (Operation *member : groupOps) {
+        for (Value operand : member->getOperands()) {
+            Operation *def = operand.getDefiningOp();
+            if (!def || llvm::is_contained(groupOps, def) || !operand.hasOneUse())
+                continue;
+            Operation *conv = findNchwConvProducer(operand, member->getBlock());
+            if (!conv)
+                continue;
+            auto convOp = cast<linalg::LinalgOp>(conv);
+            auto convInTy = dyn_cast<RankedTensorType>(convOp.getDpsInputs()[0].getType());
+            auto convWgtTy = dyn_cast<RankedTensorType>(convOp.getDpsInputs()[1].getType());
+            auto convOutTy = dyn_cast<RankedTensorType>(convOp.getDpsInits()[0].getType());
+            if (!convInTy || !convWgtTy || !convOutTy || !convOutTy.hasStaticShape() ||
+                convOutTy.getRank() != 4)
+                continue;
+            if (convOutTy.getDimSize(2) != outTy.getDimSize(2) ||
+                convOutTy.getDimSize(3) != outTy.getDimSize(3))
+                continue;
+            int64_t outFrameSize = outTy.getDimSize(2) * outTy.getDimSize(3);
+            int64_t outChannels = outTy.getDimSize(1);
+            auto mode = selectConv2DVectorizationMode(
+                outFrameSize, outChannels, convInTy.getElementType(), convWgtTy.getElementType(),
+                sliceCount
+            );
+            return static_cast<int64_t>(mode);
+        }
+    }
+    return kGrouping;
 }
 
 } // namespace
@@ -727,9 +817,10 @@ static Operation *findBlockedConvProducer(Operation *op, IntegerAttr fuseGroup) 
 // Keep in sync with ConvPattern::matchAndRewrite. Before tiling, inputFromConvInBlock() looks at
 // the untiled block, so a depthwise conv that reads a conv's output is taken as kept on one slice
 // even if tiling later puts the two in different loops: its tiles are then not aligned, as before.
-std::optional<int64_t> getConvSlicingDim(Operation *op) {
+std::optional<int64_t> getConvSlicingDim(Operation *op, int64_t sliceCount) {
     std::optional<size_t> dim = getSlicingIterationDomainIndex(op);
-    if (!dim || !runsOnSlices(op) || !isFuseGroupPrincipalOp(op) || convKeptSingleSlice(op))
+    if (!dim || !runsOnSlices(op) || !isFuseGroupPrincipalOp(op) ||
+        convKeptSingleSlice(op, sliceCount))
         return std::nullopt;
     if (isa<linalg::DepthwiseConv2DNchwChwOp, linalg::DepthwiseConv2DNhwcHwcOp>(op) &&
         inputFromConvInBlock(op))
@@ -815,10 +906,10 @@ getElementwiseSlicingDim(Operation *op, int64_t sliceCount, StringRef *reason) {
         if (hasNarrowingTrunc && !isBF16ComputedInF32 && !isMarkedFuseGroup(genericOp))
             return skip("standalone op with trunci/truncf not in any fuse group, skipping slicing");
 
-        // A conv TileAndFuse keeps on one slice must not have its single-use i32
-        // rescale epilogue sliced, or the conv can no longer fuse to an i8
+        // A conv kept on one slice must not have its single-use i32 rescale
+        // epilogue sliced, or the conv can no longer fuse to an i8
         // torq_hl.conv2d and the full i32 activation is pinned.
-        if (findBlockedConvProducer(genericOp, isFuseGroupPrincipalOp(genericOp)))
+        if (findBlockedConvProducer(genericOp, isFuseGroupPrincipalOp(genericOp), sliceCount))
             return skip("rescale of a single-slice conv, keep full so the conv fuses to i8");
     }
 
@@ -860,7 +951,8 @@ struct ElementwisePattern : public OpRewritePattern<linalg::GenericOp> {
             getElementwiseSlicingDim(genericOp, sliceCount_, &reason);
         if (!slicingIter)
             return rewriter.notifyMatchFailure(genericOp, reason);
-        return peelAndSlice(rewriter, genericOp, *slicingIter, kGrouping, sliceCount_);
+        int64_t grouping = getElementwiseChannelGrouping(genericOp, *slicingIter, sliceCount_);
+        return peelAndSlice(rewriter, genericOp, *slicingIter, grouping, sliceCount_);
     }
 }; // class ElementwisePattern
 

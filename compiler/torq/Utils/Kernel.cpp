@@ -2006,6 +2006,13 @@ void SlicePrivate::cedw(const IData &idata, int setId) {
     _ndls.add(NdlType::CEDW, regDims, setId);
 }
 
+// Number of ALU output groups for an outer-product weight vector of length `weightBlockSize`.
+// Hardware supports group counts 1, 4 (64x4), 8 (32x8), and 16 (16x16); returns 0 above 16.
+static int aluOuterGroupCount(int weightBlockSize) {
+    static const int sValidGroupSize[] = {1, 4, 8, 16, 0};
+    return roundUp(weightBlockSize, sValidGroupSize);
+}
+
 void SlicePrivate::cewr(const WData &wdata, bool outer, bool repeatWeight, int gatheredBlocks) {
     Shape shape = wdata.subShape();
     const int weightSize = sizeofType(wdata.elementType());
@@ -2051,13 +2058,10 @@ void SlicePrivate::cewr(const WData &wdata, bool outer, bool repeatWeight, int g
         // this if we also have an higher lever S with a stride that doesn't match:
         // (ss==0 || ss==g*b)
         // Not clear if this is an HW limitation or API limitation.
-        auto repeat = weightBlockSize;
-
         // Alu has a fixed set of outer group sizes (modes) it supports.
         // If the weightBlockSize is not one of the supported sizes we round it up, this
         // will produce some extra computation on junk data that will just be thrown away
-        static const int sValidGroupSize[] = {1, 4, 8, 16, 0};
-        repeat = roundUp(repeat, sValidGroupSize);
+        auto repeat = aluOuterGroupCount(weightBlockSize);
         // A gathered load has one ALU group per gathered block in each IRAM segment
         repeat *= gatheredBlocks;
 
@@ -2771,8 +2775,22 @@ PData SlicePrivate::aluProductAccumulate(
     // In some cases multiple partials are required to store the ALU result
     int partialElementWidth = isFloat(dataType) ? 2 : weightSize * sizeofType(dataType);
     const int blockSize = backDimCount(iShape) * partialElementWidth;
-    if (blockSize > HwInfo::max_input) {
-        llvm::errs() << "Actual block size: " << blockSize << " > " << HwInfo::max_input << "\n";
+    // ALU partials per outer-product group: the PRAM stride between groups, and the largest block
+    // a group can take. The weight count sets the ALU mode (see aluOuterGroupCount):
+    //   up to 4 weights: 64 partials per group (64x4)
+    //   5 to 8 weights:  32 partials per group (32x8)
+    //   9 to 16 weights: 16 partials per group (16x16)
+    // std::max(4, ...) keeps 64 for a single weight (aluOuterGroupCount returns 1) and for more
+    // than 16 weights (it returns 0).
+    // Gathered loads (gatheredBlocks > 1) and products that aren't outer products keep the
+    // 64-partial bound: cewr gives a gathered load one ALU group per gathered block, and those
+    // groups sit inside the first 64 partials (see outerStride below).
+    const int groupPartials =
+        (outer && gatheredBlocks == 1)
+            ? HwInfo::mac_count / std::max(4, aluOuterGroupCount(weightBlockSize))
+            : HwInfo::max_input;
+    if (blockSize > groupPartials) {
+        llvm::errs() << "Actual block size: " << blockSize << " > " << groupPartials << "\n";
         assert(false && "Block size too big");
     }
 
@@ -2791,7 +2809,7 @@ PData SlicePrivate::aluProductAccumulate(
     Shape pramShape = {actBlockCount, {actBlockSize, (HwInfo::pdat_width / sizeofType(resType))}};
     if (outer) {
         // In this case pram.shape becomes 3D
-        int outerStride = HwInfo::max_input * (HwInfo::pdat_width / sizeofType(resType));
+        int outerStride = groupPartials * (HwInfo::pdat_width / sizeofType(resType));
         if (gatheredBlocks > 1) {
             // Gathered load: the outer stride is inside the first 64 ALU partials
             outerStride = HwInfo::max_input / gatheredBlocks;
