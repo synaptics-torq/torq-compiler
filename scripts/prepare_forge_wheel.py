@@ -26,7 +26,15 @@ def _wheel_dependency_versions(dependency_wheels: Iterable[Path]) -> dict[str, s
             name = metadata["Name"]
             wheel_version = metadata["Version"]
             if name and wheel_version:
-                versions[canonicalize_name(name)] = str(Version(wheel_version))
+                name = canonicalize_name(name)
+                normalized_version = Version(wheel_version)
+                previous = versions.get(name)
+                if previous is not None and Version(previous) != normalized_version:
+                    raise ValueError(
+                        f"Conflicting versions for dependency {name}: "
+                        f"{previous} and {normalized_version}"
+                    )
+                versions[name] = str(normalized_version)
     return versions
 
 
@@ -120,7 +128,7 @@ def _replace_torq_dependency_pin(
             f"Cannot verify pinned dependency {name}=={old_version}: "
             "the dependency wheel is missing"
         )
-    if str(Version(old_version)) != expected_old_version:
+    if Version(old_version) != Version(expected_old_version):
         raise ValueError(
             f"Expected {name} pin to use {expected_old_version}, "
             f"but found {name}=={old_version}"

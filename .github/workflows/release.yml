@@ -84,9 +84,13 @@ jobs:
           WHEEL_VERSION: ${{ steps.version.outputs.wheel_version }}
         run: |
           dependency_wheels=()
-          while IFS= read -r wheel; do
+          for wheel in wheels/compiler/*.whl wheels/runtime/*.whl; do
+            if [[ ! -f "$wheel" ]]; then
+              echo "::error::Dependency wheel not found: $wheel"
+              exit 1
+            fi
             dependency_wheels+=(--dependency-wheel "$wheel")
-          done < <(find wheels -name '*.whl' -print)
+          done
           for wheel in wheels/*/*.whl; do
             python3 scripts/prepare_forge_wheel.py "$wheel" \
               "release-wheels/$(basename "$(dirname "$wheel")")" "$WHEEL_VERSION" \
