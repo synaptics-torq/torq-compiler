@@ -7,11 +7,13 @@
 #include "PassesDetail.h"
 #include "Patterns.h"
 
+#include "torq/Utils/ConversionUtils.h"
 #include "torq/Utils/TorqMatcherBase.h"
 
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tosa/IR/TosaOps.h"
@@ -1131,11 +1133,47 @@ struct PreCalcI8TablePattern : public OpRewritePattern<linalg::GenericOp> {
     }
 };
 
+/// Whether `op` is a unary elementwise generic from `in` to `out` element types.
+static bool
+isUnaryElementwise(Operation *op, function_ref<bool(Type)> in, function_ref<bool(Type)> out) {
+    auto generic = dyn_cast_or_null<linalg::GenericOp>(op);
+    return generic && isUnaryElementwiseGeneric(generic) &&
+           in(getElementTypeOrSelf(generic.getDpsInputs()[0].getType())) &&
+           out(getElementTypeOrSelf(generic.getResult(0).getType()));
+}
+
+/// Whether the tensor.expand_shape that owns `operand` may move above the generic that produces
+/// it: an i8-to-f32 elementwise generic (a dequantize) that only the reshape reads, with only
+/// f32-to-i8 elementwise generics (requantizes) reading the reshape. The region of a table stops
+/// at a reshape between two of its generics, and the f32 result of a dequantize cannot be its
+/// activation. So the dequantize and the requantize stayed in f32, on the host: e.g. the slices
+/// of a QDQ input, which dispatch creation loads rank-reduced (tensor<47xi8>) and expands back
+/// (tensor<1x47xf32>). With the reshape above it, the dequantize reads the reshaped i8 tensor,
+/// and the region goes from there to the requantize. A dequantize read otherwise (e.g. the
+/// weight of a matmul) keeps its reshape, which the patterns of its reader expect.
+static bool isExpandBetweenDequantizeAndRequantize(OpOperand *operand) {
+    auto isI8 = [](Type type) { return type.isInteger(8); };
+    auto isF32 = [](Type type) { return type.isF32(); };
+    auto expand = dyn_cast<tensor::ExpandShapeOp>(operand->getOwner());
+    if (!expand || expand->use_empty())
+        return false;
+    Operation *producer = operand->get().getDefiningOp();
+    if (!producer || !producer->hasOneUse() || !isUnaryElementwise(producer, isI8, isF32))
+        return false;
+    return llvm::all_of(expand->getUsers(), [&](Operation *user) {
+        return isUnaryElementwise(user, isF32, isI8);
+    });
+}
+
 } // namespace
 
 void populatePreCalcI8TablePatterns(MLIRContext *context, RewritePatternSet &patterns) {
-    if (!clDisablePreCalcI8Table)
-        patterns.add<PreCalcI8TablePattern>(context);
+    if (clDisablePreCalcI8Table)
+        return;
+    patterns.add<PreCalcI8TablePattern>(context);
+    linalg::populateFoldReshapeOpsByExpansionPatterns(
+        patterns, isExpandBetweenDequantizeAndRequantize
+    );
 }
 
 } // namespace mlir::syna::torq

@@ -1948,6 +1948,38 @@ def test_qdq_concat_shared_dequant(torq_compiler, tmp_path, c_q, lookups):
     assert_no_host_program(torq_compiler, tmp_path, model, "QDQ concat with a shared dequantize")
 
 
+def qdq_slices_model():
+    """As the packed input of an LSTM policy: an int8 x is dequantized, sliced in two, each slice
+    requantized with the scale of x (as ONNX Runtime quantizes a Slice), and the slices are
+    concatenated. Dispatch creation loads each slice rank-reduced (tensor<47xi8>), and expands
+    it back to 1x47 after its dequantize."""
+    nodes = [helper.make_node("DequantizeLinear", ["x", "x_s", "x_z"], ["x_f"])]
+    scalars = {**qdq_scalars(x=(0.196, -25), y=(0.0497, -20)), "axis": ([1], np.int64)}
+    for k, (start, end) in enumerate([(0, 47), (47, 111)]):
+        scalars |= {f"start{k}": ([start], np.int64), f"end{k}": ([end], np.int64)}
+        nodes += [helper.make_node("Slice", ["x_f", f"start{k}", f"end{k}", "axis"], [f"s{k}"]),
+                  helper.make_node("QuantizeLinear", [f"s{k}", "x_s", "x_z"], [f"q{k}"]),
+                  helper.make_node("DequantizeLinear", [f"q{k}", "x_s", "x_z"], [f"d{k}"])]
+    nodes += [helper.make_node("Concat", ["d0", "d1"], ["y_f"], axis=1),
+              helper.make_node("QuantizeLinear", ["y_f", "y_s", "y_z"], ["y"])]
+    return qdq_model(nodes, [("x", TensorProto.INT8, (1, 111))], [("y", TensorProto.INT8, (1, 111))],
+                     scalars)
+
+
+@pytest.mark.ci
+def test_qdq_slice_requantize_runs_in_int8(torq_compiler, tmp_path):
+    # The reshape between the dequantize and the requantize of each slice moves above the
+    # dequantize, so PreCalcI8Table replaces the pair (an identity here): no f32 op is left for
+    # the host, and the concat is i8.
+    model = qdq_slices_model()
+    before, after = optimize_dumps(torq_compiler, tmp_path, model)
+    assert re.search(r"tensor\.expand_shape .*tensor<47xf32> into", before), \
+        f"control: no reshape of a dequantized slice:\n{before}"
+    assert "xf32>" not in after, f"an f32 tensor is left:\n{after}"
+    assert re.search(r"tensor\.concat .*-> tensor<1x111xi8>", after), f"no i8 concat:\n{after}"
+    assert_no_host_program(torq_compiler, tmp_path, model, "QDQ slices")
+
+
 def bf16_unary_model(op, shape=(1, 32), **attrs):
     """bf16 x -> `op` -> bf16 y."""
     graph = helper.make_graph(
