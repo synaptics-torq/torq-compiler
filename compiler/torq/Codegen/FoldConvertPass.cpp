@@ -22,6 +22,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -503,6 +504,11 @@ class FoldConvertOfUnusedData : public OpRewritePattern<torq_hl::ConvertOp> {
 //
 // %1 = tensor.extract_slice(%0) {offsets = ..., sizes = ..., strides = ...}
 // %2 = convert(%1)
+//
+// A rank-reducing slice is swapped only when it crops a dispatch output (see
+// getOutputCropCollapse): the slice and the convert keep the unit dims, and a collapse_shape
+// drops them after the convert.
+
 // The LRAM size to size `op` against. With the stream schedule, TileAndFuse sets the tile
 // budget on each tile loop and, for the ops it does not tile, on the function: the nearest
 // one is the budget the probe sized `op` with. Without it, `lramSize`.
@@ -514,6 +520,23 @@ static int64_t lramSizeFor(Operation *op, int64_t lramSize) {
         }
     }
     return lramSize;
+}
+
+// For a static rank-reducing slice read only by stores to the dispatch output (the crop of an
+// output, e.g. the rows a transposed conv computes past the end), the reassociation that collapses
+// the same slice taken without the rank reduction into it; nothing for any other slice. Swapping
+// such a slice with the convert before it lets the convert write the cropped part straight into
+// the output, instead of storing the whole tensor to XRAM and copying the part to the output.
+static std::optional<SmallVector<ReassociationIndices>>
+getOutputCropCollapse(tensor::ExtractSliceOp extractOp) {
+    using mlir::iree_compiler::IREE::TensorExt::DispatchTensorStoreOp;
+    if (extractOp->use_empty() ||
+        !llvm::all_of(extractOp->getUsers(), llvm::IsaPred<DispatchTensorStoreOp>))
+        return std::nullopt;
+    ArrayRef<int64_t> sizes = extractOp.getStaticSizes();
+    if (ShapedType::isDynamicShape(sizes) || !extractOp.getResultType().hasStaticShape())
+        return std::nullopt;
+    return getReassociationIndicesForCollapse(sizes, extractOp.getResultType().getShape());
 }
 
 class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
@@ -553,9 +576,20 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
             extractOp.getMixedSizes(), extractOp.getMixedStrides()
         );
 
-        // convert back the slice to the type of the original extract slice result
-        auto postConvert =
-            convertTensorToType(rewriter, preExtract.getResult(), extractOp.getResult().getType());
+        // convert back the slice to the type of the original extract slice result; the slice of an
+        // output crop is converted with its unit dims, which a collapse_shape then drops
+        RankedTensorType resultType = extractOp.getResultType();
+        auto fullRankType = RankedTensorType::get(
+            preExtract.getResultType().getShape(), resultType.getElementType(),
+            resultType.getEncoding()
+        );
+        Value postConvert = convertTensorToType(rewriter, preExtract.getResult(), fullRankType);
+        if (fullRankType != resultType) {
+            postConvert = tensor::CollapseShapeOp::create(
+                rewriter, extractOp.getLoc(), resultType, postConvert,
+                *getOutputCropCollapse(extractOp)
+            );
+        }
 
         // use the new converted tensor instead of the original extract_op
         rewriter.replaceOp(extractOp, postConvert);
@@ -597,9 +631,10 @@ class SwapExtractAndConvert : public OpRewritePattern<torq_hl::ConvertOp> {
 
   private:
     static std::optional<Rejection> checkSliceAndConsumers(tensor::ExtractSliceOp extractOp) {
-        // we don't support rank reducing extract operations
+        // we support rank reducing extract operations only for an output crop
         if (extractOp.getSource().getType().getRank() !=
-            extractOp.getResult().getType().getRank()) {
+                extractOp.getResult().getType().getRank() &&
+            !getOutputCropCollapse(extractOp)) {
             return Rejection{"rank reducing", "rank reducing slice"};
         }
         if (auto rejection = checkSliceIsOneBlock(extractOp)) {
