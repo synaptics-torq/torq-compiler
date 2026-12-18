@@ -251,6 +251,8 @@ class OptimizeLinalgForTorqPass
 
             populateSplitQuantizedConvPatterns(ctx, patterns);
 
+            populateReversedCopyPatterns(ctx, patterns);
+
             populateOptimizeMatmuOpPatterns(ctx, patterns);
 
             // Fold k=1/n=1 matmuls (a single-term contraction) into the elementwise

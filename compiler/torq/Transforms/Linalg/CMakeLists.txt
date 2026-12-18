@@ -45,6 +45,7 @@ iree_cc_library(
     FoldScalarMatmulPattern.cpp
     MoveMatmulScaleToSmallerOperandPattern.cpp
     PadToConcatPattern.cpp
+    ReversedCopyPattern.cpp
     OptimizeConv1DPattern.cpp
     OptimizeArithElementwiseBinaryOpPattern.cpp
     CastI32MulPattern.cpp

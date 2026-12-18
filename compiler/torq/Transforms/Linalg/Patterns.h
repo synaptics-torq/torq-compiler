@@ -81,6 +81,10 @@ void populateMoveMatmulScaleToSmallerOperandPatterns(MLIRContext *ctx, RewritePa
 // tensor.concat of the source and a constant-filled tensor.
 void populatePadToConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
+// Rewrite a copy that reverses one short dimension (a reflect pad) as copies of single elements
+// along it, which run on the NPU.
+void populateReversedCopyPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
+
 void populateRaiseSoftmaxOpPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
 void populateRaiseDynamicQuantizeOpPatterns(MLIRContext *context, RewritePatternSet &patterns);
