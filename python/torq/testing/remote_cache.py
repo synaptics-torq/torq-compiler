@@ -20,8 +20,11 @@ Entries are only written for results that were computed successfully. A director
 from a store gets a .from_remote_cache file, so that the times measured when it was computed, on
 another machine, are not reported again (see measured_elsewhere): unless another job of the same
 CI run computed it, e.g. the compile job of a test whose simulate job reports the compile time.
-Any error of a store disables it for the rest of the process, with a warning: the tests then
-compute what they need.
+A transient error of a store (a connection, a timeout or a server error, after the client's
+retries) fails that one request, with a warning: the entry is then missing, which only fails the
+test that needs it in the simulate step (--torq-step). After _MAX_TRANSIENT_FAILURES in a row, or
+on any other error, the store is disabled for the rest of the process, with a warning: the tests
+then compute what they need.
 """
 
 import io
@@ -46,6 +49,14 @@ FROM_REMOTE_CACHE_MARKER = ".from_remote_cache"
 # in the archive of a directory computed in a CI run: the id of the run (GITHUB_RUN_ID)
 COMPUTED_IN_RUN_FILE = ".computed_in_run"
 
+# the requests that fail in a row with a transient error before the store is disabled: the
+# network or the store is then down, and each request would wait through the retries again
+_MAX_TRANSIENT_FAILURES = 5
+
+# the attempts of an S3 request, with exponential backoff (about 30 s in all): botocore's default
+# of 5 in "legacy" mode let an SSL error through on an overloaded runner
+_S3_ATTEMPTS = 6
+
 
 def measured_elsewhere(dir_path):
     """True for a directory fetched from a store that was computed outside this CI run: the times
@@ -66,6 +77,11 @@ class LocalStore:
     def __init__(self, root):
         self.root = Path(root)
         self.name = str(root)
+        self.failures_in_a_row = 0
+
+    @staticmethod
+    def is_transient(error):
+        return False
 
     def exists(self, key):
         return (self.root / key).exists()
@@ -94,11 +110,28 @@ class LocalStore:
 class S3Store:
     def __init__(self, url):
         import boto3
+        from botocore.config import Config
         bucket, _, prefix = url[len("s3://"):].partition("/")
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         self.name = url
-        self.s3 = boto3.client("s3")
+        self.failures_in_a_row = 0
+        self.s3 = boto3.client("s3", config=Config(retries={"mode": "standard", "max_attempts": _S3_ATTEMPTS}))
+
+    @staticmethod
+    def is_transient(error):
+        """True for an error that the same request may not get again: a connection error (e.g.
+        an SSL handshake cut short), a timeout, or a server error."""
+        import boto3
+        import botocore
+        if isinstance(error, (botocore.exceptions.ConnectionError, botocore.exceptions.HTTPClientError,
+                              boto3.exceptions.RetriesExceededError)):
+            return True
+        if isinstance(error, botocore.exceptions.ClientError):
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            code = error.response.get("Error", {}).get("Code")
+            return status >= 500 or code in ("SlowDown", "RequestTimeout", "InternalError")
+        return False
 
     def _key(self, key):
         return f"{self.prefix}/{key}" if self.prefix else key
@@ -188,6 +221,16 @@ class RemoteCache:
         if self.write_store is store:
             self.write_store = None
 
+    def _failed(self, store, error):
+        """A request of store failed: a transient error fails only that request, unless the store
+        had _MAX_TRANSIENT_FAILURES in a row; any other error disables the store."""
+        if store.is_transient(error):
+            store.failures_in_a_row += 1
+            if store.failures_in_a_row < _MAX_TRANSIENT_FAILURES:
+                warnings.warn(f"remote test cache {store.name}: request failed, the store stays on: {error}")
+                return
+        self._disable(store, error)
+
     @staticmethod
     def _get(store, key, dest, is_dir):
         """Puts the entry of store in dest (a file, or the contents of a directory); False if the
@@ -221,12 +264,14 @@ class RemoteCache:
         key = f"{fixture_name}/{version}.tar.gz"
         for store in list(self.read_stores):
             try:
-                if not self._get(store, key, dest, is_dir):
-                    continue
+                found = self._get(store, key, dest, is_dir)
+            except Exception as e:
+                self._failed(store, e)
+                continue
+            store.failures_in_a_row = 0
+            if found:
                 logger.debug(f"[remote cache hit] {key} from {store.name}")
                 return True
-            except Exception as e:
-                self._disable(store, e)
         return False
 
     def store(self, fixture_name, version, src, is_dir, use_stored=True):
@@ -240,21 +285,27 @@ class RemoteCache:
             return False
         key = f"{fixture_name}/{version}.tar.gz"
         try:
-            if not store.exists(key):
-                try:
-                    with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
-                        archive = Path(tmp) / "entry.tar.gz"
-                        _write_archive(archive, src, is_dir)
-                        store.put(key, archive)
-                    logger.debug(f"[remote cache store] {key} to {store.name}")
-                    return False
-                except EntryExists:
-                    pass  # written by another session since the check
-            # the stored entry, unless it expired since the check: this session then keeps its own
-            if use_stored and self._get(store, key, src, is_dir):
-                logger.debug(f"[remote cache] {key}: computed by another session first, its entry is used")
-                return True
-            return False
+            used_stored = self._store(store, key, src, is_dir, use_stored)
         except Exception as e:
-            self._disable(store, e)
+            self._failed(store, e)
             return False
+        store.failures_in_a_row = 0
+        return used_stored
+
+    def _store(self, store, key, src, is_dir, use_stored):
+        """store() in a store that is on: raises the store's errors."""
+        if not store.exists(key):
+            try:
+                with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
+                    archive = Path(tmp) / "entry.tar.gz"
+                    _write_archive(archive, src, is_dir)
+                    store.put(key, archive)
+                logger.debug(f"[remote cache store] {key} to {store.name}")
+                return False
+            except EntryExists:
+                pass  # written by another session since the check
+        # the stored entry, unless it expired since the check: this session then keeps its own
+        if use_stored and self._get(store, key, src, is_dir):
+            logger.debug(f"[remote cache] {key}: computed by another session first, its entry is used")
+            return True
+        return False

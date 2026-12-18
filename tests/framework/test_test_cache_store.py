@@ -95,6 +95,71 @@ def test_own_result_kept_without_use_stored(tmp_path):
     assert mine.read_text() == "b"
 
 
+def _failing_store(tmp_path, transient, failures):
+    """A cache whose store has the entry f/v, and fails its first failures gets with an error that
+    is transient or not."""
+    cache = RemoteCache([], str(tmp_path / "store"))
+    cache.store("f", "v", _result(tmp_path / "a", "a", False), False)
+    store = cache.write_store
+    store.is_transient = lambda error: transient
+    get = store.get
+    calls = []
+
+    def failing_get(key, dest):
+        calls.append(key)
+        if len(calls) <= failures:
+            raise OSError("connection reset")
+        return get(key, dest)
+
+    store.get = failing_get
+    return cache, store
+
+
+def test_transient_error_fails_one_request(tmp_path):
+    cache, store = _failing_store(tmp_path, transient=True, failures=1)
+    with pytest.warns(UserWarning, match="the store stays on"):
+        assert not cache.fetch("f", "v", tmp_path / "b", False)
+    assert cache.read_stores == [store] and cache.write_store is store
+    assert cache.fetch("f", "v", tmp_path / "b", False)
+    assert (tmp_path / "b").read_text() == "a"
+    assert store.failures_in_a_row == 0
+
+
+@pytest.mark.parametrize("transient, disabled_after", [(True, remote_cache._MAX_TRANSIENT_FAILURES), (False, 1)])
+def test_store_disabled(tmp_path, transient, disabled_after):
+    cache, store = _failing_store(tmp_path, transient, failures=100)
+    with pytest.warns(UserWarning):
+        for _ in range(disabled_after - 1):
+            assert not cache.fetch("f", "v", tmp_path / "b", False)
+        assert cache.read_stores == [store]
+        assert not cache.fetch("f", "v", tmp_path / "b", False)
+    assert cache.read_stores == [] and cache.write_store is None
+
+
+def _s3_errors():
+    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError, SSLError
+
+    def client_error(code, status):
+        return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "GetObject")
+
+    url = "https://bucket.s3.amazonaws.com/key"
+    return [
+        (SSLError(endpoint_url=url, error="EOF occurred in violation of protocol"), True),
+        (EndpointConnectionError(endpoint_url=url), True),
+        (ReadTimeoutError(endpoint_url=url), True),
+        (client_error("ServiceUnavailable", 503), True),
+        (client_error("SlowDown", 503), True),
+        (client_error("AccessDenied", 403), False),
+        (ValueError("not an S3 error"), False),
+    ]
+
+
+def test_s3_transient_errors():
+    pytest.importorskip("botocore")
+    for error, transient in _s3_errors():
+        assert S3Store.is_transient(error) == transient, error
+
+
 class _FakeS3:
     """Answers each put_object with the next error code of codes (None: written)."""
 
