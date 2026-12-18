@@ -35,8 +35,8 @@ sources:
   - compiler
   - runtime
   - python
-  - third_party
-  - third_party/iree/runtime/bindings/python
+  - third_party/iree
+  - third_party/torq-hw
   - scripts/configure_soc_build.sh
   - scripts/setup_soc_ko_build_deps.sh
   - scripts/build-wheel.sh

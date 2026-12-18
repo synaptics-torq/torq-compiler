@@ -37,8 +37,10 @@ sources:
   - compiler
   - runtime
   - python
-  - third_party
-  - third_party/iree/integrations/tensorflow/python_projects/iree_tf
+  - third_party/aws_fpga_mgmt
+  - third_party/iree
+  - third_party/runtimes-prebuilt
+  - third_party/torq-hw
   - scripts/configure_build.sh
   - scripts/build-wheel.sh
   - scripts/format-code
