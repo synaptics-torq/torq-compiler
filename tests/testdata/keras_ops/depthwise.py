@@ -53,6 +53,22 @@ _ONE_ROW_STRIDE1X2_CSS = [
     ((1, 33, 12), (1, 9), "same"),
 ]
 
+# Depthwise convs whose kernel, with its dilation, is wider than 7, and a 7-tap control: (input
+# H, W, C), kernel, padding, dilation. A one-row conv takes the 1D depthwise kernel only when its
+# channel tiles are whole blocks of 32 (int8), e.g. 32 channels on SR200. The "valid" 3x3 conv is
+# split into convs that fit; the others run on the CSS.
+_WIDE = [
+    ((1, 100, 8), (1, 3), "same", (1, 3)),
+    ((1, 100, 8), (1, 3), "same", (1, 4)),
+    ((1, 100, 32), (1, 3), "valid", (1, 4)),
+    ((1, 8000, 64), (1, 3), "same", (1, 9)),
+    ((1, 100, 8), (1, 9), "same", (1, 1)),
+    ((1, 100, 32), (1, 9), "same", (1, 1)),
+    ((100, 1, 8), (3, 1), "same", (4, 1)),
+    ((20, 20, 8), (3, 3), "same", (4, 4)),
+    ((20, 20, 8), (3, 3), "valid", (4, 4)),
+]
+
 
 CASES = {
     # a kernel as large as the frame
@@ -72,12 +88,20 @@ for _shape, _kernel, _padding in _LAYERS:
         raise ValueError(f"depthwise: {_key} is listed twice")
     CASES[_key] = sequential(_shape, layers.DepthwiseConv2D(kernel_size=_kernel, padding=_padding),
                              layers.ReLU())
+for _shape, _kernel, _padding, _dil in _WIDE:
+    _after = f"_d{_dil[0]}x{_dil[1]}" if _dil != (1, 1) else ""
+    CASES[_name(_shape, _kernel, _padding, _after)] = depthwise(
+        _shape, _kernel, (1, 1), _padding, dilation_rate=_dil
+    )
 
-# The stride-2 global cases and in-limit one-row stride (1, 2) cases must run on the slices.
+# The stride-2 global cases, the in-limit one-row stride (1, 2) cases, the 7-tap dilated conv and
+# the 64-channel one-row dilated conv must run on the slices.
 _NSS_ONLY = {"compiler_options": ["--torq-disable-host", "--torq-disable-css"]}
 CONFIG = {
     **{_name(shape, kernel, padding, strides=(2, 2)): _NSS_ONLY
        for shape, kernel, padding in _GLOBAL_STRIDE2},
     **{_name(shape, kernel, padding, strides=(1, 2)): _NSS_ONLY
        for shape, kernel, padding in _ONE_ROW_STRIDE1X2_NSS},
+    _name((1, 100, 8), (1, 3), "same", "_d1x3"): _NSS_ONLY,
+    _name((1, 8000, 64), (1, 3), "same", "_d1x9"): _NSS_ONLY,
 }

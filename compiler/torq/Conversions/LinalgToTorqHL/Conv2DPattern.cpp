@@ -324,6 +324,29 @@ static bool checkDW1DStride1(LinalgConvOp convOp, Value weights, int channelDim)
     return false;
 }
 
+// True when only the 1D depthwise stride-1 lowering takes the conv: a depthwise conv on a one-row
+// bf16 or int8 image whose dilated kernel is wider than the 2D limit (checkDW1DStride1).
+template <class LinalgConvOp> static bool needsDW1DStride1(LinalgConvOp convOp, int channelDim) {
+    if (!isa<linalg::DepthwiseConv2DNhwcHwcOp, linalg::DepthwiseConv2DNchwChwOp>(convOp))
+        return false;
+    auto inputType = cast<RankedTensorType>(convOp.image().getType());
+    Type elementType = inputType.getElementType();
+    const int heightDim = (channelDim == 3) ? 1 : 2;
+    bool isConv1D = (elementType.isBF16() || elementType.isInteger(8)) &&
+                    inputType.getRank() == 4 && inputType.getShape()[heightDim] == 1;
+    return isConv1D && checkDW1DStride1(convOp, convOp.filter(), channelDim);
+}
+
+// The 1D depthwise stride-1 lowering packs the weights of 16 bf16 or 32 int8 channels together
+// (ConvPoolKernelLayoutPass) and has no partial block: it takes whole blocks of channels only.
+template <class LinalgConvOp> static bool dw1dChannelsFit(LinalgConvOp convOp, int channelDim) {
+    Type weightType = cast<ShapedType>(convOp.filter().getType()).getElementType();
+    const int64_t block = weightType.isBF16() ? 16 : 32;
+    const int64_t channels =
+        cast<RankedTensorType>(convOp.image().getType()).getDimSize(channelDim);
+    return !ShapedType::isDynamic(channels) && channels % block == 0;
+}
+
 static bool isStridedInsertSlice(Value input, bool isDW1DStride1) {
     if (isDW1DStride1) {
         // Dedicated DW1D path handles stride semantics separately.
@@ -559,6 +582,26 @@ static auto tallKernelIsLowerable() {
     };
 }
 
+// The dilation of a conv is folded into its weights (getDilatedWts), so the dilated kernel must
+// fit the 2D kernel limit unless the conv takes the 1D depthwise stride-1 lowering, and that
+// lowering needs whole blocks of channels. A conv refused here stays in linalg (CSS): the torq op
+// would otherwise keep a dilation, or a channel count, that its lowering does not handle.
+static auto kernelIsLowerable(int channelDim) {
+    return [channelDim](auto op) -> bool {
+        if (needsDW1DStride1(op, channelDim))
+            return dw1dChannelsFit(op, channelDim);
+        auto dilations = op.getDilations().template getValues<int64_t>();
+        // NCHW weights end with [kH, kW]; NHWC depthwise weights are [kH, kW, C].
+        auto wShape = cast<RankedTensorType>(op.filter().getType()).getShape();
+        const size_t hDim =
+            isa<linalg::DepthwiseConv2DNhwcHwcOp>(op.getOperation()) ? 0 : wShape.size() - 2;
+        const int64_t kh = (wShape[hDim] - 1) * dilations[0] + 1;
+        const int64_t kw = (wShape[hDim + 1] - 1) * dilations[1] + 1;
+        return (dilations[0] == 1 && dilations[1] == 1) ||
+               (kh <= HwInfo::nss_max_kernel_height && kw <= HwInfo::nss_max_kernel_width);
+    };
+}
+
 template <typename MatchFn> static auto shapeMatchOrPass(MatchFn matchFn) {
     return [matchFn](auto op) {
         if (!matchFn) {
@@ -631,6 +674,7 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
                  .addPredicate(dataTypeCapable())
                  .addPredicate(depthwiseStridesCapable())
                  .addPredicate(tallKernelIsLowerable())
+                 .addPredicate(kernelIsLowerable(_channelDim))
                  .addPredicate(shapeMatchOrPass(_matchFn))
                  .match(convOp)) {
             return rewriter.notifyMatchFailure(convOp, "Conv2D match failed");
@@ -648,21 +692,12 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         Value convOutput = output;
 
         auto inputType = llvm::cast<RankedTensorType>(input.getType());
-        auto shape = inputType.getShape();
         // Layout: NHWC → height is dim 1,  NCHW → height is dim 2
         const int heightDim = (_channelDim == 3) ? 1 : 2;
-        // The 1D depthwise kernel packs bf16 weights by 16 channels and int8 weights by 32.
-        Type inputElementType = inputType.getElementType();
-        bool isConv1D = (inputElementType.isBF16() || inputElementType.isInteger(8)) &&
-                        (inputType.getRank() == 4 && shape[heightDim] == 1);
-
-        bool isDW1DStride1 = false;
-        if (isConv1D && isDepthwise) {
-            isDW1DStride1 = checkDW1DStride1(convOp, weights, _channelDim);
-            LLVM_DEBUG(
-                if (isDW1DStride1) llvm::dbgs() << "Detected depthwise 1D stride-1 convolution\n"
-            );
-        }
+        bool isDW1DStride1 = needsDW1DStride1(convOp, _channelDim);
+        LLVM_DEBUG(
+            if (isDW1DStride1) llvm::dbgs() << "Detected depthwise 1D stride-1 convolution\n"
+        );
 
         int groups = isDW1DStride1 ? inputType.getShape()[_channelDim] : 1;
         const auto loc = convOp.getLoc();
@@ -912,7 +947,8 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         auto dilations = convOp.getDilations().template getValues<int64_t>();
         std::vector<int64_t> finalDilationVec(dilations.begin(), dilations.end());
         auto mWts = getDilatedWts(torqWeights, finalDilationVec, isDW1DStride1, rewriter);
-        if (!failed(mWts)) {
+        assert(succeeded(mWts) && "kernelIsLowerable admits only kernels that fit once dilated");
+        if (succeeded(mWts)) {
             torqWeights = *mWts;
         }
 

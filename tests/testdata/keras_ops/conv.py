@@ -79,6 +79,12 @@ _ALU_MODE_DILATED_CONVS = [
     ((4, 4, 16), 12, (3, 3), (1, 1), "same", (2, 2)),
 ]
 
+# int8 "same" convs whose kernel, with its dilation, is wider than 7: they run on the CSS
+_WIDE_DILATED_CONVS = [
+    ((20, 20, 8), 8, (3, 3), (1, 1), "same", (4, 4)),
+    ((1, 100, 8), 8, (1, 3), (1, 1), "same", (1, 4)),
+]
+
 
 def _name(shape, filters, kernel, strides, padding, after=""):
     h, w, c = shape
@@ -125,7 +131,7 @@ for _c in _ALU_MODE_CONVS:
     _key = _name(*_c)
     _add(_key, conv2d(*_c))
     CONFIG[_key] = {"quantize": ("int8",)}
-for *_c, _dil in _ALU_MODE_DILATED_CONVS:
+for *_c, _dil in _ALU_MODE_DILATED_CONVS + _WIDE_DILATED_CONVS:
     _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
     _add(_key, conv2d(*_c, dilation_rate=_dil))
     CONFIG[_key] = {"quantize": ("int8",)}
