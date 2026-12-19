@@ -157,6 +157,23 @@ def make_depthwise_conv1d_bf16_c64_w32():
                          shape=shape))
 
 
+def _make_qdq_depthwise_conv1d(channels=8, length=100, kernel=3, dilation=1, same=True):
+    """An int8 QDQ depthwise Conv1d (rank 3), which torch-mlir lifts to a 2-D conv with the length
+    on H. With SAME padding the pad comes before the lift; without, the input is expanded from
+    rank 3."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=19)
+    x = g.input("x", F32, [1, channels, length])
+    weights = _dequantized(g, rng.integers(-127, 128, [channels, 1, kernel], dtype=np.int8), 0.01)
+    bias = _dequantized(g, rng.integers(-2000, 2000, [channels], dtype=np.int32),
+                        g.const([0.01 * 0.0078125], F32))
+    pad = (kernel - 1) * dilation // 2 if same else 0
+    y = g.op("Conv", g.qdq(x, 0.0078125, 3), weights, bias, dilations=[dilation], group=channels,
+             kernel_shape=[kernel], pads=[pad, pad], strides=[1])
+    out_length = length + 2 * pad - (kernel - 1) * dilation
+    return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, out_length]))
+
+
 def make_convtranspose1d_s2_crop_bf16():
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=22)
@@ -579,6 +596,17 @@ CASES = {
         dilations=[1], group=464, kernel_shape=[5], pads=[2, 2], strides=[1],
     ),
     "depthwise-conv1d-bf16-c64-w32": make_depthwise_conv1d_bf16_c64_w32,
+    # Int8 depthwise Conv1d on the NPU: padded, dilated (the 7-tap dilated kernel is the largest
+    # the NPU takes), unpadded, and tiled on both chips.
+    "depthwise_conv1d_qdq_8x3_8x100_i8": _make_qdq_depthwise_conv1d,
+    "depthwise_conv1d_qdq_8x3_d3_8x100_i8": partial(_make_qdq_depthwise_conv1d, dilation=3),
+    "depthwise_conv1d_qdq_8x3_valid_8x100_i8": partial(_make_qdq_depthwise_conv1d, same=False),
+    "depthwise_conv1d_qdq_64x3_64x8000_i8": partial(
+        _make_qdq_depthwise_conv1d, channels=64, length=8000,
+    ),
+    "depthwise_conv1d_qdq_64x3_valid_64x8000_i8": partial(
+        _make_qdq_depthwise_conv1d, channels=64, length=8000, same=False,
+    ),
     "depthwise_conv2d_bf16_8x3x3_s2_into_s2_segment_output_8x8x40": partial(
         _make_conv_relu_conv,
         convolved_shape=[1, 8, 4, 20],
@@ -758,6 +786,24 @@ CONFIG = {
     },
     "conv1d-qdq-wide-kernel-k11-8x100-i8": {
         "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.01},
+    },
+    # Gates of one int8 step: Torq quantizes the f32 input in bf16 and rounds requant ties away
+    # from zero, so up to 0.4% of the outputs differ from the reference by one step (0.03).
+    # The outputs only reach about 3, so the gate is 0.012 of that range, just above one step.
+    "depthwise_conv1d_qdq_8x3_8x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_8x3_d3_8x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_8x3_valid_8x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_64x3_64x8000_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_64x3_valid_64x8000_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
     },
     # The reduced Moonshine encoder convs and conv2d-host keep the host/CSS fallback.
     "conv1d-bf16-c288-k7-s3": {"compiler_options": []},

@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
@@ -516,6 +517,8 @@ bool adjustSliceForFoldedPad(
 // Recover a 4-D NCHW input from the 5-D expanded form and fold any padding.
 // Handles both the un-tiled case (input is the result of the expand_shape)
 // and the tiled case (input is an extract_slice of the expanded tensor).
+// An expand_shape from another rank (an unpadded conv1d lifted to 2-D expands
+// from rank 3) takes the fallback: the 5-D input is collapsed to 4-D.
 Value prepareDepthwiseInput(
     linalg::Conv2DNgchwGfchwQOp op, Value outputValue, PatternRewriter &rewriter,
     PaddingInfo &padInfo
@@ -544,8 +547,13 @@ Value prepareDepthwiseInput(
         return result;
     };
 
+    auto expandFrom4D = [](Value v) {
+        auto expand = v.getDefiningOp<tensor::ExpandShapeOp>();
+        return expand && expand.getSrcType().getRank() == 4 ? expand : tensor::ExpandShapeOp();
+    };
+
     // Non-tiled path: the conv input is produced directly by an expand_shape.
-    if (auto expand = input.getDefiningOp<tensor::ExpandShapeOp>()) {
+    if (auto expand = expandFrom4D(input)) {
         Value orig4D = expand.getSrc();
         Value input4D = orig4D;
         SmallVector<Operation *> foldOps;
@@ -560,7 +568,7 @@ Value prepareDepthwiseInput(
     // correctly.
     if (auto extractSlice = input.getDefiningOp<tensor::ExtractSliceOp>()) {
         Value expanded = extractSlice.getSource();
-        auto expand = expanded.getDefiningOp<tensor::ExpandShapeOp>();
+        auto expand = expandFrom4D(expanded);
         SmallVector<Operation *> foldOps;
         if (expand) {
             Value padded4D = expand.getSrc();
@@ -669,6 +677,34 @@ Value collapseDepthwiseWeights(Value weights, PatternRewriter &rewriter) {
         .getResult();
 }
 
+// A conv1d lifted to 2-D collapses its [N,G,1,L,1] result to rank 3 before the rescale, while the
+// padding fold and the torq op take the 4-D NCHW result [N,G,L,1]. Expand a rescale output of rank
+// below 4 to that shape, at the rescale, and return the reassociation that collapses it back.
+// For an output of rank 4 or more, return no reassociation and leave `outputInit` unchanged.
+FailureOr<SmallVector<ReassociationIndices>> expandDepthwiseOutputTo4D(
+    linalg::Conv2DNgchwGfchwQOp convOp, Operation *quantOp, Value &outputInit,
+    PatternRewriter &rewriter
+) {
+    auto initTy = cast<RankedTensorType>(outputInit.getType());
+    if (initTy.getRank() >= 4)
+        return SmallVector<ReassociationIndices>{};
+    auto convOutTy = cast<RankedTensorType>(convOp->getResult(0).getType());
+    if (!initTy.hasStaticShape() || !convOutTy.hasStaticShape())
+        return failure();
+    auto shape = convOutTy.getShape();
+    auto nchwTy = RankedTensorType::get(
+        {shape[0], shape[1] * shape[2], shape[3], shape[4]}, initTy.getElementType()
+    );
+    auto reassoc = getReassociationIndicesForReshape(initTy, nchwTy);
+    if (!reassoc)
+        return failure();
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPoint(quantOp);
+    outputInit =
+        tensor::ExpandShapeOp::create(rewriter, quantOp->getLoc(), nchwTy, outputInit, *reassoc);
+    return *reassoc;
+}
+
 struct QDepthwiseConv2DConvert : public OpRewritePattern<linalg::Conv2DNgchwGfchwQOp> {
   private:
     const bool _markFuseGroups;
@@ -730,6 +766,9 @@ struct QDepthwiseConv2DConvert : public OpRewritePattern<linalg::Conv2DNgchwGfch
             return failure();
 
         Value outputInit = qChain.quantOp.getDpsInitOperand(0)->get();
+        auto collapse1D = expandDepthwiseOutputTo4D(convOp, qChain.quantOp, outputInit, rewriter);
+        if (failed(collapse1D))
+            return rewriter.notifyMatchFailure(convOp, "unsupported depthwise output shape");
 
         PaddingInfo padInfo;
         Value input = prepareDepthwiseInput(convOp, outputInit, rewriter, padInfo);
@@ -772,6 +811,11 @@ struct QDepthwiseConv2DConvert : public OpRewritePattern<linalg::Conv2DNgchwGfch
                     /*segment_output=*/false, /*is_dw1d_stride1=*/false
                 )
                     .getResult(0);
+            if (!collapse1D->empty()) {
+                convResult = tensor::CollapseShapeOp::create(
+                    rewriter, convOp.getLoc(), convResult, *collapse1D
+                );
+            }
             rewriter.replaceOp(convOp, convOp.getDpsInitOperand(0)->get());
             rewriter.replaceOp(qChain.quantOp, convResult);
         }
