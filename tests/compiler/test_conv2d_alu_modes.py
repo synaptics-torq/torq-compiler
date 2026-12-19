@@ -1,8 +1,5 @@
 """IR checks for Conv2D 64x4, 32x8 and 16x16 ALU vectorization mode selection, tight weight
-layout, and slice channel grouping (synaptics-torq/torq-compiler-dev#1585).
-
-The 32x8 and 16x16 modes are off by default: the tests turn them on with
---torq-enable-conv2d-32x8-16x16-modes, except test_conv2d_alu_modes_off_by_default.
+layout, slice channel grouping, and CEDR D-size mode matching (synaptics-torq/torq-compiler-dev#1585).
 """
 
 import re
@@ -11,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-_ENABLE_MODES = "--torq-enable-conv2d-32x8-16x16-modes"
+_DISABLE_MODES = "--torq-enable-conv2d-32x8-16x16-modes=false"
 
 
 def _conv_tosa_mlir(h, w, ic, oc, stride=1, dtype="i8"):
@@ -50,7 +47,7 @@ module {{
 """
 
 
-def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dump_pass="torq-conv-pool-kernel-layout", enable_modes=True):
+def _compile_ir_dumps(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dump_pass="torq-conv-pool-kernel-layout"):
     src = tmp_path / "model.mlir"
     src.write_text(mlir_text)
     cmd = [
@@ -65,15 +62,16 @@ def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dum
         f"--mlir-print-ir-after={dump_pass}",
         "--mlir-disable-threading",
     ]
-    if enable_modes:
-        cmd.append(_ENABLE_MODES)
     if extra_args:
         cmd.extend(extra_args)
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr[-4000:]
+    return res.stderr.split("// -----// IR Dump After ")[1:]
+
+
+def _conv_layout_ir(torq_compiler, tmp_path, mlir_text, hw, extra_args=None, dump_pass="torq-conv-pool-kernel-layout"):
     # The final dump is the real dispatch (earlier dumps come from TileAndFuse's fit probe).
-    dumps = res.stderr.split("// -----// IR Dump After ")
-    return dumps[-1]
+    return _compile_ir_dumps(torq_compiler, tmp_path, mlir_text, hw, extra_args, dump_pass)[-1]
 
 
 @pytest.mark.ci
@@ -126,15 +124,91 @@ def test_conv2d_alu_mode_selection(
 
 
 @pytest.mark.ci
-def test_conv2d_alu_modes_off_by_default(torq_compiler, tmp_path):
-    # Without the option, the synaptics-torq/torq-compiler-dev#1585 case runs 64x4: its 12 output
-    # channels are packed in three groups of 4.
+def test_conv2d_alu_modes_disable_option(torq_compiler, tmp_path):
+    # With the option disabled, the synaptics-torq/torq-compiler-dev#1585 case runs 64x4: its 12
+    # output channels are packed in three groups of 4.
     ir = _conv_layout_ir(
-        torq_compiler, tmp_path, _conv_tosa_mlir(3, 4, 256, 12), "SR200", enable_modes=False
+        torq_compiler,
+        tmp_path,
+        _conv_tosa_mlir(3, 4, 256, 12),
+        "SR200",
+        extra_args=[_DISABLE_MODES],
     )
     convs = re.findall(r'"torq_hl\.conv2d".*vectorization_mode = (\d+) : i32', ir)
     assert convs == ["4"], f"expected mode 4, got {convs}"
     assert "tensor<3x256x3x3x4xi8>" in ir, "expected weight shape tensor<3x256x3x3x4xi8> in IR"
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    "h,w,oc,expected_cedr_d,expected_cewr_g",
+    [
+        # Small frames (<= 8 pixels) must still match the ALU mode's CEDR D size (64/32/16),
+        # never D = 8 (cedr_d_size = 1 falls back to 64x4 broadcast on hardware).
+        (1, 4, 4, 64, 4),
+        (1, 4, 8, 32, 8),
+        (1, 4, 12, 16, 16),
+        (2, 4, 16, 16, 16),
+    ],
+)
+def test_conv2d_small_frame_cedr_d_size(
+    torq_compiler,
+    tmp_path,
+    h,
+    w,
+    oc,
+    expected_cedr_d,
+    expected_cewr_g,
+):
+    dumps = _compile_ir_dumps(
+        torq_compiler,
+        tmp_path,
+        _conv_tosa_mlir(h, w, 16, oc),
+        "SL2610",
+        dump_pass="torq-convert-slice-program-to-torqhw",
+    )
+    # Earlier dumps can come from TileAndFuse's fit probe; keep the final conv2d program dump.
+    conv_dumps = [d for d in dumps if 'op : "conv2d"' in d]
+    assert conv_dumps, "expected a conv2d slice_task dump"
+    task = conv_dumps[-1]
+    assert f"CEDR dims = [B(L) [1, 1], D(L) [{expected_cedr_d}, 1]" in task, (
+        f"expected CEDR D={expected_cedr_d} in conv2d slice_task:\n{task}"
+    )
+    assert f"CEWR dims = [B(L) [1, 1], D(L) [1, 0], G(L) [{expected_cewr_g}, 1]" in task, (
+        f"expected CEWR G={expected_cewr_g} in conv2d slice_task:\n{task}"
+    )
+
+
+@pytest.mark.ci
+def test_matmul_fast_small_cedr_d_size(torq_compiler, tmp_path):
+    # A narrow int8 fast MatMul (8 columns -> 8-byte IRAM block) also uses 64x4 outer product
+    # and must emit CEDR D = 64 to match its 4-group ALU mode.
+    mlir = """
+module {
+  func.func @main(%arg0: tensor<1x16x32xi8>, %arg1: tensor<1x32x8xi8>) -> tensor<1x16x8xi32> {
+    %azp = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>
+    %bzp = tosa.const values(dense<0> : tensor<1xi8>) : () -> tensor<1xi8>
+    %mm = tosa.matmul %arg0, %arg1, %azp, %bzp : (tensor<1x16x32xi8>, tensor<1x32x8xi8>, tensor<1xi8>, tensor<1xi8>) -> tensor<1x16x8xi32>
+    return %mm : tensor<1x16x8xi32>
+  }
+}
+"""
+    dumps = _compile_ir_dumps(
+        torq_compiler,
+        tmp_path,
+        mlir,
+        "SL2610",
+        dump_pass="torq-convert-slice-program-to-torqhw",
+    )
+    mm_dumps = [d for d in dumps if 'op : "matmul-fast"' in d]
+    assert mm_dumps, "expected a matmul-fast slice_task dump"
+    task = mm_dumps[-1]
+    assert "CEDR dims = [B(L) [1, 1], D(L) [64, 1]" in task, (
+        f"expected CEDR D=64 in matmul-fast slice_task:\n{task}"
+    )
+    assert "CEWR dims = [B(L) [1, 1], D(L) [1, 0], G(L) [4, 1]" in task, (
+        f"expected CEWR G=4 in matmul-fast slice_task:\n{task}"
+    )
 
 
 @pytest.mark.ci
@@ -254,7 +328,6 @@ module {{
             str(iree_opt),
             str(src),
             "--pass-pipeline=builtin.module(func.func(torq-linalg-slicing{slice-count=2}))",
-            _ENABLE_MODES,
         ],
         capture_output=True,
         text=True,

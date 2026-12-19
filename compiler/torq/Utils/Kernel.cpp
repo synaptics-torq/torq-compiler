@@ -1350,7 +1350,7 @@ struct SlicePrivate {
 
     void ref(const LData &data);
 
-    void cedr(const IData &idata, uint32_t weightSize, bool transpose);
+    void cedr(const IData &idata, uint32_t weightSize, bool transpose, int outerGroupBytes = 0);
     void cedw(const IData &idata, int setId);
 
     void
@@ -1927,7 +1927,9 @@ void SlicePrivate::actSetNumberFormat(DType dtype) {
     }
 }
 
-void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose) {
+void SlicePrivate::cedr(
+    const IData &idata, uint32_t weightSize, bool transpose, int outerGroupBytes
+) {
     Shape shape = idata.subShape();
     const int elementSize = sizeofType(idata.elementType());
     int biCount = elementSize;
@@ -1947,14 +1949,8 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
     }
     bi.size /= idata.getRepeat();
     cedrDims.push_back({DimType::L, RegDimTag::B, elementSize, 1});
-    static const int sValidDataCount[] = {8, 16, 32, 64, 0};
     int dCount = biCount * bi.size;
-    int dSize = roundUp(dCount, sValidDataCount) / biCount;
-    if (!dSize) {
-        llvm::errs() << "Invalid CEDR block size: " << dSize << "\n";
-        assert(false && "Invalid CEDR block size");
-    }
-
+    int dSize;
     if (bi.sgGroups > 1) {
         // CEDR derives its number of ALU groups from its data size (256 / D), not from its G,
         // and splits each IRAM segment in (groups / segmentCount) parts (segmentCount is 4).
@@ -1963,6 +1959,26 @@ void SlicePrivate::cedr(const IData &idata, uint32_t weightSize, bool transpose)
         int partBytes = HwInfo::max_input / bi.sgGroups;
         assert(dCount <= partBytes && "Gathered block larger than its part of the ALU group");
         dSize = partBytes / biCount;
+    }
+    else if (outerGroupBytes > 0 && bi.outerGroups == 1) {
+        // Set CEDR D to the outer-product ALU group width (64 for 64x4, 32 for 32x8, 16 for 16x16)
+        // so CEDR broadcasts input data to the exact ALU groups that CEWR populates. On hardware,
+        // non-transpose D = 8 (cedr_d_size = 1) falls back to 64x4 broadcast while the C model
+        // repeats 8 bytes 32x.
+        const int dBytesPerUnit = biCount * idata.getRepeat();
+        assert(
+            dBytesPerUnit * bi.size <= outerGroupBytes &&
+            "Block larger than outer-product ALU group"
+        );
+        dSize = outerGroupBytes / dBytesPerUnit;
+    }
+    else {
+        static const int sValidDataCount[] = {8, 16, 32, 64, 0};
+        dSize = roundUp(dCount, sValidDataCount) / biCount;
+        if (!dSize) {
+            llvm::errs() << "Invalid CEDR block size: " << dSize << "\n";
+            assert(false && "Invalid CEDR block size");
+        }
     }
 
     cedrDims.push_back({DimType::L, RegDimTag::D, dSize, elementSize});
@@ -2798,12 +2814,7 @@ PData SlicePrivate::aluProductAccumulate(
         repeatWeight = true;
     }
 
-    cedr(idata, weightSize, false);
     const int gatheredBlocks = iramBlockInfo(iShape).sgGroups;
-    cewr(wdata, outer, repeatWeight, gatheredBlocks);
-
-    // Save a copy of current stack, will be needed later to add N and T dimensions
-    _stackCopy = _forStack;
 
     // In some cases multiple partials are required to store the ALU result
     int partialElementWidth = isFloat(dataType) ? 2 : weightSize * sizeofType(dataType);
@@ -2826,6 +2837,13 @@ PData SlicePrivate::aluProductAccumulate(
         llvm::errs() << "Actual block size: " << blockSize << " > " << groupPartials << "\n";
         assert(false && "Block size too big");
     }
+
+    const int outerGroupBytes = (outer && gatheredBlocks == 1) ? groupPartials : 0;
+    cedr(idata, weightSize, false, outerGroupBytes);
+    cewr(wdata, outer, repeatWeight, gatheredBlocks);
+
+    // Save a copy of current stack, will be needed later to add N and T dimensions
+    _stackCopy = _forStack;
 
     // Automatically infer the shape of the pram data
     int actWidth = HwInfo::act_width;

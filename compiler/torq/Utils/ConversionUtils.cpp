@@ -533,13 +533,11 @@ static bool isBetterConvMode(
            outChannels >= 2 * static_cast<int64_t>(currentMode) && outChannels <= modeChannels;
 }
 
-// Off by default: some convs in these modes give wrong results on the FPGA and the SL2610 board,
-// while the C model gives the right ones.
 static llvm::cl::opt<bool> clEnableConv2DWideModes(
     "torq-enable-conv2d-32x8-16x16-modes",
     llvm::cl::desc("Let small-frame int8 Conv2D ops use the 32x8 and 16x16 ALU modes "
-                   "(otherwise they use 64x4)"),
-    llvm::cl::init(false)
+                   "(on by default; set false to force 64x4)"),
+    llvm::cl::init(true)
 );
 
 torq_hl::VectorizationModeEnum selectConv2DVectorizationMode(
@@ -547,8 +545,8 @@ torq_hl::VectorizationModeEnum selectConv2DVectorizationMode(
     int64_t sliceCount
 ) {
     // Only int8*int8 small single-block frames (H*W <= 48, where 64x4 leaves at least a quarter of
-    // its 64 spatial lanes idle) use 32x8 or 16x16, and only with
-    // --torq-enable-conv2d-32x8-16x16-modes. Multi-block frames (H*W > 64) can also have a
+    // its 64 spatial lanes idle) use 32x8 or 16x16 (disable with
+    // --torq-enable-conv2d-32x8-16x16-modes=false). Multi-block frames (H*W > 64) can also have a
     // partial last 64-pixel block where 32x8 or 16x16 needs fewer ALU passes, but narrower spatial
     // vectors multiply per-vector WRAM weight loads and shorter ACT drains in Conv2DToHw; capping
     // at H*W <= 48 restricts 32x8/16x16 to small single-block frames.

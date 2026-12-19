@@ -407,8 +407,8 @@ bool hasEkLoweringMaxPool(mlir::syna::torq_hl::MaxPool2dOp op);
 
 // Select the Conv2D ALU vectorization mode (64x4, 32x8, or 16x16) that minimizes parallel ALU
 // passes for `outFrameSize` spatial elements and `outChannels` output channels across `sliceCount`
-// slices without adding weight channel padding. 32x8 and 16x16 are only used for int8*int8 and
-// with --torq-enable-conv2d-32x8-16x16-modes; otherwise the result is 64x4.
+// slices without adding weight channel padding. 32x8 and 16x16 are only used for int8*int8 unless
+// disabled with --torq-enable-conv2d-32x8-16x16-modes=false; otherwise the result is 64x4.
 torq_hl::VectorizationModeEnum selectConv2DVectorizationMode(
     int64_t outFrameSize, int64_t outChannels, Type inputElemType, Type weightElemType,
     int64_t sliceCount = 1
