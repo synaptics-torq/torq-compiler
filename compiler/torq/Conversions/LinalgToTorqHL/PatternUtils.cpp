@@ -1878,10 +1878,7 @@ int maximizeScaleShift(
     return shift;
 }
 
-// Largest common shift at which every multiplier * 2^(shift - tosaShift) still fits an int32. A
-// channel whose TOSA shift is above the common one loses its low multiplier bits, which costs a
-// 16-bit multiplier (int16 requantization) a noticeable part of its precision.
-static int maxCommonScaleShift(ArrayRef<int32_t> multiplier, ArrayRef<int8_t> tosaShift) {
+int maxCommonScaleShift(ArrayRef<int32_t> multiplier, ArrayRef<int8_t> tosaShift) {
     int shift = *std::max_element(tosaShift.begin(), tosaShift.end());
     for (auto [mult, chShift] : llvm::zip_equal(multiplier, tosaShift)) {
         while (shift > chShift && (std::abs(int64_t(mult)) << (shift - chShift)) >
