@@ -691,6 +691,14 @@ struct QDepthwiseConv2DConvert : public OpRewritePattern<linalg::Conv2DNgchwGfch
         if (!isDepthwiseNgchwGfchwQ(convOp))
             return rewriter.notifyMatchFailure(convOp, "not a depthwise grouped conv");
 
+        // getDilatedWts cannot fold a dilated kernel wider than the slice limit into the weights,
+        // and the hardware lowering never reads the dilation attribute: leave these to the CSS.
+        auto dilations = attrValuesAsVec(convOp.getDilations());
+        auto wShape = cast<RankedTensorType>(convOp.getInputs()[1].getType()).getShape();
+        if ((wShape[3] - 1) * dilations[0] + 1 > HwInfo::nss_max_kernel_height ||
+            (wShape[4] - 1) * dilations[1] + 1 > HwInfo::nss_max_kernel_width)
+            return rewriter.notifyMatchFailure(convOp, "dilated kernel exceeds the slice limit");
+
         int32_t inputZp, weightZp;
         if (failed(getConvQuantizationParams(convOp, rewriter, inputZp, weightZp)))
             return failure();
