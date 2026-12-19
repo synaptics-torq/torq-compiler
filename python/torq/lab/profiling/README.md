@@ -23,6 +23,18 @@ Dependency:
 
 ### Steps:
 
+To run a pytest test and print its estimated slice, DMA, and total elapsed cycles:
+
+```
+../venv/bin/python scripts/summarize_compile_profile.py 'tests/path/test_model.py::test_case[parameters]' -s
+```
+
+Additional arguments are passed to pytest. The script enables compile-time profiling, recomputes
+the cache, and uses `host_sim`. To summarize an existing compiler CSV instead, pass `--csv path`.
+Engine work is the sum of event durations, which may overlap; total elapsed is the last event end.
+These are compiler estimates, not hardware timings: host work is not modeled, and a CSV from a
+compile with multiple dispatches may not represent the whole test.
+
 1. Generate compile time profiling using flag `--torq-enable-profiling` and `--torq-dump-profiling=./compile_profile.csv`
 ```
 /buildsrc/iree-build/third_party/iree/tools/torq-compile /buildsrc/iree-synaptics-synpu/tests/testdata/tosa_ops/conv-stride1-notile.mlir -o ./output_torq.vmfb --dump-compilation-phases-to=output_torq_phases --mlir-print-ir-after-all --mlir-print-ir-tree-dir=output_torq_passes  --torq-enable-profiling --torq-dump-profiling=./compile_profile.csv

@@ -63,7 +63,7 @@ The EasyKernel code to express this computation is straightforward:
                 pdata = slice.alu.scalarProductAccumulate(b, a);
             }
             QData res = slice.act.rescaleClamp(
-                pdata[a], bdata, op.getShift(), op.getOutputZp(),
+                pdata, bdata, op.getShift(), op.getOutputZp(),
                 op.getOutputMin(), op.getOutputMax()
             );
             slice.store(output[im][in], res);
