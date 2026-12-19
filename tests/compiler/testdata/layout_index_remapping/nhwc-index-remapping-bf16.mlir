@@ -1,22 +1,26 @@
 // Pass-only regression: preserve all N/H/W/C queries when NHWC becomes NCHW.
+// A constant NHWC bias generic queries all four loops and enters the convolution epilogue
+// cluster. N, H and W are unit dims, so the bias is per-channel, as a term folded into the
+// convolution's bias must be.
 func.func @preserve_nhwc_indices(
-    %input: tensor<1x3x16x7xbf16>, %filter: tensor<1x1x7xbf16>
-) -> tensor<1x3x16x7xbf16> {
+    %input: tensor<1x1x1x7xbf16>, %filter: tensor<1x1x7x7xbf16>
+) -> tensor<1x1x1x7xbf16> {
   %zero = arith.constant 0.0 : bf16
-  %empty = tensor.empty() : tensor<1x3x16x7xbf16>
+  %empty = tensor.empty() : tensor<1x1x1x7xbf16>
   %init = linalg.fill ins(%zero : bf16)
-    outs(%empty : tensor<1x3x16x7xbf16>) -> tensor<1x3x16x7xbf16>
-  %conv = linalg.depthwise_conv_2d_nhwc_hwc {
+    outs(%empty : tensor<1x1x1x7xbf16>) -> tensor<1x1x1x7xbf16>
+  %conv = linalg.conv_2d_nhwc_hwcf {
     strides = dense<1> : vector<2xi64>, dilations = dense<1> : vector<2xi64>
-  } ins(%input, %filter : tensor<1x3x16x7xbf16>, tensor<1x1x7xbf16>)
-    outs(%init : tensor<1x3x16x7xbf16>) -> tensor<1x3x16x7xbf16>
-  %out = tensor.empty() : tensor<1x3x16x7xbf16>
-  %result = linalg.generic {
+  } ins(%input, %filter : tensor<1x1x1x7xbf16>, tensor<1x1x7x7xbf16>)
+    outs(%init : tensor<1x1x1x7xbf16>) -> tensor<1x1x1x7xbf16>
+  %bias_init = linalg.fill ins(%zero : bf16)
+    outs(%empty : tensor<1x1x1x7xbf16>) -> tensor<1x1x1x7xbf16>
+  %bias = linalg.generic {
     indexing_maps = [affine_map<(n, h, w, c) -> (n, h, w, c)>,
                      affine_map<(n, h, w, c) -> (n, h, w, c)>],
     iterator_types = ["parallel", "parallel", "parallel", "parallel"]
-  } ins(%conv : tensor<1x3x16x7xbf16>)
-    outs(%out : tensor<1x3x16x7xbf16>) {
+  } ins(%bias_init : tensor<1x1x1x7xbf16>)
+    outs(%empty : tensor<1x1x1x7xbf16>) {
   ^bb0(%value: bf16, %unused: bf16):
     %n = linalg.index 0 : index
     %h = linalg.index 1 : index
@@ -40,6 +44,21 @@ func.func @preserve_nhwc_indices(
     %sum = arith.addf %wide, %coordinate : f32
     %narrow = arith.truncf %sum : f32 to bf16
     linalg.yield %narrow : bf16
-  } -> tensor<1x3x16x7xbf16>
-  return %result : tensor<1x3x16x7xbf16>
+  } -> tensor<1x1x1x7xbf16>
+  %out = tensor.empty() : tensor<1x1x1x7xbf16>
+  %result = linalg.generic {
+    indexing_maps = [affine_map<(n, h, w, c) -> (n, h, w, c)>,
+                     affine_map<(n, h, w, c) -> (n, h, w, c)>,
+                     affine_map<(n, h, w, c) -> (n, h, w, c)>],
+    iterator_types = ["parallel", "parallel", "parallel", "parallel"]
+  } ins(%conv, %bias : tensor<1x1x1x7xbf16>, tensor<1x1x1x7xbf16>)
+    outs(%out : tensor<1x1x1x7xbf16>) {
+  ^bb0(%value: bf16, %bias_value: bf16, %unused: bf16):
+    %value_f32 = arith.extf %value : bf16 to f32
+    %bias_f32 = arith.extf %bias_value : bf16 to f32
+    %sum = arith.addf %value_f32, %bias_f32 : f32
+    %narrow = arith.truncf %sum : f32 to bf16
+    linalg.yield %narrow : bf16
+  } -> tensor<1x1x1x7xbf16>
+  return %result : tensor<1x1x1x7xbf16>
 }

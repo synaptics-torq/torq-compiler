@@ -39,6 +39,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
@@ -4349,6 +4350,246 @@ static std::optional<ArrayRef<int64_t>> anchorFilterShape(Value value) {
     return std::nullopt;
 }
 
+// The dim of the anchor result `value` that holds the output channels: the output channel of a
+// conv, the channel of a depthwise conv or a pooling, the N dim of a matmul.
+static std::optional<int64_t> anchorChannelDim(Value value) {
+    auto linalgOp = value.getDefiningOp<linalg::LinalgOp>();
+    if (!linalgOp || linalgOp.getNumDpsInits() != 1)
+        return std::nullopt;
+    AffineMap outputMap = linalgOp.getMatchingIndexingMap(linalgOp.getDpsInitOperand(0));
+    auto outputDim = [&](unsigned loop) {
+        return outputMap.getResultPosition(getAffineDimExpr(loop, value.getContext()));
+    };
+    SmallVector<unsigned> loops;
+    if (linalg::isaConvolutionOpInterface(linalgOp)) {
+        FailureOr<linalg::ConvolutionDimensions> dims = linalg::inferConvolutionDims(linalgOp);
+        if (failed(dims))
+            return std::nullopt;
+        loops.append(dims->outputChannel.empty() ? dims->depth : dims->outputChannel);
+        // A pooling has no filter channels: its channel loop is a batch loop, beside N.
+        if (loops.empty())
+            llvm::copy_if(dims->batch, std::back_inserter(loops), [&](unsigned loop) {
+                return outputDim(loop) != 0;
+            });
+    }
+    else if (linalg::isaContractionOpInterface(linalgOp)) {
+        FailureOr<linalg::ContractionDimensions> dims = linalg::inferContractionDims(linalgOp);
+        if (failed(dims))
+            return std::nullopt;
+        loops.append(dims->n);
+    }
+    if (loops.size() != 1)
+        return std::nullopt;
+    std::optional<unsigned> dim = outputDim(loops.front());
+    return dim ? std::optional<int64_t>(*dim) : std::nullopt;
+}
+
+// The dim of the result of `consumer` that holds dim `channelDim` of its operand `value`, the
+// chain value of the fusion walk; nullopt when the op merges the channels with other dims, drops
+// them, or is an op this does not see through.
+static std::optional<int64_t>
+channelDimAfter(Operation *consumer, Value value, std::optional<int64_t> channelDim) {
+    if (!channelDim)
+        return std::nullopt;
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(consumer)) {
+        if (linalgOp.getNumDpsInits() != 1)
+            return std::nullopt;
+        AffineMap outputMap = linalgOp.getMatchingIndexingMap(linalgOp.getDpsInitOperand(0));
+        for (OpOperand *operand : linalgOp.getDpsInputOperands()) {
+            AffineMap map = linalgOp.getMatchingIndexingMap(operand);
+            if (operand->get() != value || *channelDim >= map.getNumResults())
+                continue;
+            std::optional<unsigned> dim = outputMap.getResultPosition(map.getResult(*channelDim));
+            return dim ? std::optional<int64_t>(*dim) : std::nullopt;
+        }
+        return std::nullopt;
+    }
+    if (auto expand = dyn_cast<tensor::ExpandShapeOp>(consumer)) {
+        // The channels go to the one dim of their group that isn't a unit dim.
+        SmallVector<ReassociationIndices> groups = expand.getReassociationIndices();
+        std::optional<int64_t> result;
+        for (int64_t dim : groups[*channelDim]) {
+            if (expand.getResultType().getDimSize(dim) == 1)
+                continue;
+            if (result)
+                return std::nullopt;
+            result = dim;
+        }
+        return result ? result : std::optional<int64_t>(groups[*channelDim].front());
+    }
+    if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(consumer)) {
+        SmallVector<ReassociationIndices> groups = collapse.getReassociationIndices();
+        for (auto [dim, group] : llvm::enumerate(groups)) {
+            if (!llvm::is_contained(group, *channelDim))
+                continue;
+            bool otherDimsUnit = llvm::all_of(group, [&](int64_t srcDim) {
+                return srcDim == *channelDim || collapse.getSrcType().getDimSize(srcDim) == 1;
+            });
+            return otherDimsUnit ? std::optional<int64_t>(dim) : std::nullopt;
+        }
+        return std::nullopt;
+    }
+    if (auto extract = dyn_cast<tensor::ExtractSliceOp>(consumer)) {
+        llvm::SmallBitVector dropped = extract.getDroppedDims();
+        if (dropped.test(*channelDim))
+            return std::nullopt;
+        int64_t dim = *channelDim;
+        for (int64_t srcDim = 0; srcDim < *channelDim; ++srcDim)
+            dim -= dropped.test(srcDim);
+        return dim;
+    }
+    return std::nullopt;
+}
+
+// The loops an indexing map result reads.
+static llvm::SmallBitVector loopsOf(AffineExpr expr, unsigned numLoops) {
+    llvm::SmallBitVector loops(numLoops);
+    expr.walk([&](AffineExpr e) {
+        if (auto dimExpr = dyn_cast<AffineDimExpr>(e))
+            loops.set(dimExpr.getPosition());
+    });
+    return loops;
+}
+
+// Marks the dims of `dims` along which a slice inserted at `offsets` with `sizes` doesn't cover
+// the destination `shape`: the tensor differs there between the slice and the rest.
+static void addPartitionedDims(
+    llvm::SmallBitVector &dims, ArrayRef<int64_t> offsets, ArrayRef<int64_t> sizes,
+    ArrayRef<int64_t> shape
+) {
+    for (auto [dim, size] : llvm::enumerate(shape))
+        if (offsets[dim] != 0 || sizes[dim] != size)
+            dims.set(dim);
+}
+
+// The dims of `value` along which its elements may differ, for a constant the fusion walk may
+// fold into the anchor's bias (see tracesToEpilogueSource). A unit dim never differs; a value
+// made by an op this does not see through may differ along all its other dims.
+static llvm::SmallBitVector epilogueVaryingDims(Value value, int depth = 0) {
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!type)
+        return llvm::SmallBitVector(); // a scalar
+    llvm::SmallBitVector nonUnit(type.getRank());
+    for (auto [dim, size] : llvm::enumerate(type.getShape()))
+        nonUnit[dim] = size != 1;
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp || depth > 12)
+        return nonUnit;
+    llvm::SmallBitVector dims(type.getRank());
+    if (auto constOp = dyn_cast<arith::ConstantOp>(defOp))
+        return isa<SplatElementsAttr>(constOp.getValue()) ? dims : nonUnit;
+    if (isa<tensor::EmptyOp>(defOp))
+        return dims;
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(defOp)) {
+        // A loop varies when the payload reads an operand that varies along a dim the loop
+        // indexes, or queries the loop with linalg.index.
+        unsigned numLoops = linalgOp.getNumLoops();
+        llvm::SmallBitVector loops(numLoops);
+        for (OpOperand &operand : linalgOp->getOpOperands()) {
+            if (!linalgOp.payloadUsesValueFromOperand(&operand))
+                continue;
+            AffineMap map = linalgOp.getMatchingIndexingMap(&operand);
+            llvm::SmallBitVector operandDims = epilogueVaryingDims(operand.get(), depth + 1);
+            for (int dim : operandDims.set_bits())
+                loops |= loopsOf(map.getResult(dim), numLoops);
+        }
+        linalgOp.getBlock()->walk([&](linalg::IndexOp index) { loops.set(index.getDim()); });
+        AffineMap outputMap = linalgOp.getIndexingMapMatchingResult(cast<OpResult>(value));
+        for (auto [dim, expr] : llvm::enumerate(outputMap.getResults()))
+            dims[dim] = loopsOf(expr, numLoops).anyCommon(loops);
+        return dims &= nonUnit;
+    }
+    if (auto expand = dyn_cast<tensor::ExpandShapeOp>(defOp)) {
+        llvm::SmallBitVector srcDims = epilogueVaryingDims(expand.getSrc(), depth + 1);
+        SmallVector<ReassociationIndices> groups = expand.getReassociationIndices();
+        for (auto [srcDim, group] : llvm::enumerate(groups))
+            for (int64_t dim : group)
+                dims[dim] = srcDims.test(srcDim);
+        return dims &= nonUnit;
+    }
+    if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(defOp)) {
+        llvm::SmallBitVector srcDims = epilogueVaryingDims(collapse.getSrc(), depth + 1);
+        SmallVector<ReassociationIndices> groups = collapse.getReassociationIndices();
+        for (auto [dim, group] : llvm::enumerate(groups))
+            dims[dim] = llvm::any_of(group, [&](int64_t srcDim) { return srcDims.test(srcDim); });
+        return dims &= nonUnit;
+    }
+    if (auto extract = dyn_cast<tensor::ExtractSliceOp>(defOp)) {
+        llvm::SmallBitVector srcDims = epilogueVaryingDims(extract.getSource(), depth + 1);
+        llvm::SmallBitVector dropped = extract.getDroppedDims();
+        int64_t dim = 0;
+        for (int64_t srcDim = 0; srcDim < extract.getSourceType().getRank(); ++srcDim)
+            if (!dropped.test(srcDim))
+                dims[dim++] = srcDims.test(srcDim);
+        return dims &= nonUnit;
+    }
+    if (auto insert = dyn_cast<tensor::InsertSliceOp>(defOp)) {
+        if (insert.getSourceType().getRank() != type.getRank())
+            return nonUnit;
+        dims = epilogueVaryingDims(insert.getDest(), depth + 1);
+        dims |= epilogueVaryingDims(insert.getSource(), depth + 1);
+        addPartitionedDims(
+            dims, insert.getStaticOffsets(), insert.getStaticSizes(), type.getShape()
+        );
+        return dims &= nonUnit;
+    }
+    if (auto forall = dyn_cast<scf::ForallOp>(defOp)) {
+        // A result is its shared output with tiles inserted in parallel.
+        unsigned resultNumber = cast<OpResult>(value).getResultNumber();
+        dims = epilogueVaryingDims(forall.getOutputs()[resultNumber], depth + 1);
+        BlockArgument sharedOut = forall.getRegionIterArgs()[resultNumber];
+        for (Operation &op : forall.getTerminator().getYieldingOps()) {
+            auto insert = dyn_cast<tensor::ParallelInsertSliceOp>(op);
+            if (!insert || insert.getDest() != sharedOut)
+                continue;
+            if (insert.getSourceType().getRank() != type.getRank())
+                return nonUnit;
+            dims |= epilogueVaryingDims(insert.getSource(), depth + 1);
+            addPartitionedDims(
+                dims, insert.getStaticOffsets(), insert.getStaticSizes(), type.getShape()
+            );
+        }
+        return dims &= nonUnit;
+    }
+    return nonUnit;
+}
+
+// True when the inputs of `linalgOp` besides the chain value `value` hold one value per channel
+// (dim `channelDim` of `value`), and its payload queries no other loop with linalg.index. The
+// group folds such a merge into the anchor's per-channel bias, which computeBias reads at index 0
+// of every other dim: a term that differs along another dim (a positional term, the Add of a
+// [1, C, H, W] or [W] constant, a residual) must stay out of the group. With no known channel
+// dim, only terms that are the same everywhere fold.
+static bool otherInputsArePerChannel(
+    linalg::LinalgOp linalgOp, Value value, std::optional<int64_t> channelDim
+) {
+    std::optional<unsigned> channelLoop;
+    for (OpOperand *operand : linalgOp.getDpsInputOperands()) {
+        AffineMap map = linalgOp.getMatchingIndexingMap(operand);
+        if (operand->get() != value || !channelDim || *channelDim >= map.getNumResults())
+            continue;
+        if (auto dimExpr = dyn_cast<AffineDimExpr>(map.getResult(*channelDim)))
+            channelLoop = dimExpr.getPosition();
+    }
+    SmallVector<int64_t> loopRanges = linalgOp.getStaticLoopRanges();
+    auto isPerChannel = [&](unsigned loop) { return loopRanges[loop] == 1 || loop == channelLoop; };
+    for (OpOperand *operand : linalgOp.getDpsInputOperands()) {
+        if (operand->get() == value)
+            continue;
+        AffineMap map = linalgOp.getMatchingIndexingMap(operand);
+        llvm::SmallBitVector operandDims = epilogueVaryingDims(operand->get());
+        for (int dim : operandDims.set_bits()) {
+            llvm::SmallBitVector loops = loopsOf(map.getResult(dim), map.getNumDims());
+            if (!llvm::all_of(loops.set_bits(), isPerChannel))
+                return false;
+        }
+    }
+    WalkResult walk = linalgOp.getBlock()->walk([&](linalg::IndexOp index) {
+        return isPerChannel(index.getDim()) ? WalkResult::advance() : WalkResult::interrupt();
+    });
+    return !walk.wasInterrupted();
+}
+
 // Returns the single op that linearly consumes `value` in an elementwise
 // chain, or nullptr when the value is dead or consumed non-linearly.
 //
@@ -4475,6 +4716,8 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
     // tail, even though it clamps: the group ends before it.
     std::optional<ArrayRef<int64_t>> filterShape = anchorFilterShape(value);
     const bool lifted1D = isLifted1DConvResult(value);
+    // The dim of `value` that holds the channels, for the per-channel check of merged terms.
+    std::optional<int64_t> channelDim = anchorChannelDim(value);
     Value fallbackResult = value;
     bool onlyUnitDimCollapses = lifted1D; // since fallbackResult
     while (true) {
@@ -4486,6 +4729,10 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         }
         if (stopBefore && consumer == stopBefore)
             return value;
+        auto merge = dyn_cast<linalg::LinalgOp>(consumer);
+        if (merge && !otherInputsArePerChannel(merge, value, channelDim))
+            return fallbackResult;
+        std::optional<int64_t> nextChannelDim = channelDimAfter(consumer, value, channelDim);
         if (auto genericOp = dyn_cast<linalg::GenericOp>(consumer)) {
             if (hasNonEpilogueOtherInput(genericOp, value, filterShape) ||
                 !isa<FloatType>(getElementTypeOrSelf(genericOp.getResult(0))))
@@ -4511,6 +4758,7 @@ static FailureOr<Value> pickGroupResultFloat(Value value, Operation *stopBefore 
         else {
             return fallbackResult;
         }
+        channelDim = nextChannelDim;
     }
 }
 

@@ -66,14 +66,14 @@ def converted_generic(ir, result_type, expected_maps=None, expected_indices=None
 @pytest.mark.parametrize("loop_axes", list(itertools.permutations(range(3))))
 def test_hwc_to_chw_preserves_index_queries(torq_compiler, loop_axes):
     ir = convert_layout(torq_compiler, layout_index_ir(loop_axes))
-    assert "linalg.depthwise_conv_2d_nchw_chw" in ir
+    assert "linalg.conv_2d_nchw_fchw" in ir
     # New loops are C,H,W. Locate each original loop among those axes.
     chw_loops = (loop_axes[2], loop_axes[0], loop_axes[1])
     expected_indices = [chw_loops.index(axis) for axis in range(3)]
     identity = "affine_map<(d0, d1, d2) -> (d0, d1, d2)>"
     expected_maps = [identity, identity]
     maps, indices = converted_generic(
-        ir, "tensor<5x5x5xbf16>", expected_maps, expected_indices
+        ir, "tensor<1x1x1xbf16>", expected_maps, expected_indices
     )
     assert maps == expected_maps, ir
     assert indices == expected_indices, ir
@@ -83,8 +83,9 @@ def test_hwc_to_chw_preserves_index_queries(torq_compiler, loop_axes):
 def test_nhwc_to_nchw_preserves_index_queries(torq_compiler):
     source = (TESTDATA / "nhwc-index-remapping-bf16.mlir").read_text()
     ir = convert_layout(torq_compiler, source)
-    assert "linalg.depthwise_conv_2d_nchw_chw" in ir
-    maps, indices = converted_generic(ir, "tensor<1x7x3x16xbf16>")
+    assert "linalg.conv_2d_nchw_fchw" in ir
+    # The bias generic, not the bias add after the convolution (same type, no index queries).
+    maps, indices = converted_generic(ir, "tensor<1x7x1x1xbf16>", expected_indices=[0, 2, 3, 1])
     identity = "affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>"
     assert maps == [identity, identity], ir
     assert indices == [0, 2, 3, 1], ir

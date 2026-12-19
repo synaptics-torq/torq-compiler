@@ -210,6 +210,20 @@ def make_conv2d_bf16_chain_k5s2_k3s2_k3s2():
     return g.export(y)
 
 
+def _make_f32_conv_add(addend_shape, channels=4, height=6, width=8):
+    """An f32 3x3 SAME conv with a bias, then Add of a constant, for --torq-convert-dtypes."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=22)
+    shape = [1, channels, height, width]
+    x = g.input("x", F32, shape)
+    weights = rng.uniform(-0.5, 0.5, [channels, channels, 3, 3])
+    bias = rng.uniform(-1, 1, [channels])
+    y = g.op("Conv", x, g.const(weights, F32), g.const(bias, F32), dilations=[1, 1], group=1,
+             kernel_shape=[3, 3], pads=[1, 1, 1, 1], strides=[1, 1])
+    addend = g.const(rng.uniform(-2, 2, addend_shape), F32)
+    return g.export(g.op("Add", y, addend, dtype=F32, shape=shape))
+
+
 # Weights per channel of the 2-channel depthwise convs, from the tosa_ops MLIR files they replace
 # (dw_16x16-bf16 and dw_f5_16x16-bf16)
 _DW_3X3_WEIGHTS = [[[15, 18, 12], [14, 9, 8], [16, 11, 19.25]],
@@ -304,6 +318,12 @@ CASES = {
         strides=[2, 2],
     ),
     "conv2d_bf16_chain_k5s2_k3s2_k3s2_32x240x320": make_conv2d_bf16_chain_k5s2_k3s2_k3s2,
+    # f32 conv + Add of a constant, converted to bf16: the float fusion folds the constant into
+    # the conv's bias only if it's the same along H and W (4x1x1); the others stay an add.
+    "conv2d_f32_4x4x3x3_add_4x1x1_4x6x8": partial(_make_f32_conv_add, [4, 1, 1]),
+    "conv2d_f32_4x4x3x3_add_1x4x6x8_4x6x8": partial(_make_f32_conv_add, [1, 4, 6, 8]),
+    "conv2d_f32_4x4x3x3_add_1x1x6x8_4x6x8": partial(_make_f32_conv_add, [1, 1, 6, 8]),
+    "conv2d_f32_4x4x3x3_add_8_4x6x8": partial(_make_f32_conv_add, [8]),
     "depthwise_conv2d_bf16_8x3x5_stride2x2_pads1001_mixed_phase_8x32x32": partial(
         _make_conv, [1, 8, 32, 32], [8, 1, 3, 5], [1, 8, 16, 15], weight_range=(-0.5, 0.5),
         auto_pad="NOTSET", dilations=[1, 1], group=8, kernel_shape=[3, 5], pads=[1, 0, 0, 1],
@@ -684,6 +704,32 @@ CONFIG = {
     # bf16 intermediates: ~0.1% of the outputs are 1 ULP off after each of the first two convs,
     # which the next convs amplify past the default tolerance on near-cancelling outputs.
     "conv2d_bf16_chain_k5s2_k3s2_k3s2_32x240x320": {"comparison": {"allowed_wrong": 0.002}},
+    # bf16 output of an f32 model: compared with the abs gate, at about one bf16 ULP of the
+    # output range.
+    "conv2d_f32_4x4x3x3_add_4x1x1_4x6x8": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css",
+                             "--torq-convert-dtypes", "--torq-convert-io-dtype"],
+        "reference": "onnx_fp32_reference_results", "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
+    },
+    "conv2d_f32_4x4x3x3_add_1x4x6x8_4x6x8": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css",
+                             "--torq-convert-dtypes", "--torq-convert-io-dtype"],
+        "reference": "onnx_fp32_reference_results", "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
+    },
+    "conv2d_f32_4x4x3x3_add_1x1x6x8_4x6x8": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css",
+                             "--torq-convert-dtypes", "--torq-convert-io-dtype"],
+        "reference": "onnx_fp32_reference_results", "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
+    },
+    "conv2d_f32_4x4x3x3_add_8_4x6x8": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css",
+                             "--torq-convert-dtypes", "--torq-convert-io-dtype"],
+        "reference": "onnx_fp32_reference_results", "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
+    },
     # Gates of one int8 step, not two: a few outputs differ from the float reference by one step.
     "conv-qdq-sliced-remainder-i8": {
         "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.03},
