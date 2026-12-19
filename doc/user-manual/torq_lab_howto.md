@@ -96,11 +96,42 @@ $ torq-lab profile model.onnx --random-inputs
 trace (`.pb`) and `perfetto_viewer.html`. Each profile gets its own directory, so you can compare
 runs.
 
+The summary has an overview of the profile, for a first look without the viewer:
+
+- `measured`: the time of the run and of each NPU unit (slices, CSS, DMA, CDMA), the time in
+  which the NPU only moves data (`DMA/CDMA without compute`), and the host, HAL and idle times.
+  The run records when each NPU program starts and ends, not each unit: the time of a unit is
+  that of the programs that use it. A simulated run has no measured times, because its times are
+  not NPU times: the summary says `host_sim` for a run on the simulator (`--runtime-hw-type sim`)
+  and `sim` for a run on the [emulator](#run-a-model-on-the-emulator).
+- `compiler estimate`: the same times as the compiler estimates them, and the operators with the
+  most estimated time. The `@L` number is the line of the operator in the compiled MLIR (for an
+  ONNX or TFLite model, `<work-dir>/<model>.mlir`). The time of an operator includes its data
+  transfers, so the times of the operators overlap. The estimate does not model host work.
+
+For an int8 TFLite model on the simulator:
+
+```text
+  measured: none (host_sim: the C model gives no NPU timing)
+  compiler estimate (host work not modelled):
+    total: 6.505ms (6,505,344 cycles at 1000 MHz)
+    slices: 4.762ms (73.2%)
+    DMA: 3.237ms (49.8%)
+    DMA/CDMA without compute: 1.743ms (26.8%)
+    top operators (their times overlap):
+      tosa.rescale@L959: 774.146µs (11.9%)
+      tosa.conv2d@L441: 264.568µs (4.1%)
+      ...
+```
+
+With `--json`, the overview is in `profile_overview`, with the times in nanoseconds.
+`torq-lab compile --profile-compile` prints the compiler estimate too, without running the model.
+
 Profile from the source model rather than from a `.vmfb`: the annotated profile needs the debug
 information of the compile. Without it, `profile` reports `profile: raw` and writes only the CSV.
 
-Add `--profile-compile` to also get the compiler's estimate of each operation. See
-[Performance Profiling](profiling.md) for how to read the profile.
+Add `--profile-compile` to also get the compiler's estimate of each operation in the trace, and as
+a CSV. See [Performance Profiling](profiling.md) for how to read the profile.
 
 ## Find the best compiler options for a model
 

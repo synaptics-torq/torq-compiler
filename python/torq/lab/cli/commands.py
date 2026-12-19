@@ -85,6 +85,7 @@ def _build_plan(command: str, config: PipelineConfig, remote: Optional[RemoteTar
 def _run_summary(
     pipe, command: str, compile_result, run_result, status: str,
     reference: Optional[str] = None, next_command: Optional[str] = None,
+    profile_overview=None,
 ) -> Summary:
     config = pipe.config
     stages = []
@@ -112,6 +113,7 @@ def _run_summary(
         profile_quality=quality,
         reference=reference,
         next_command=next_command or _hint(f"inspect {pipe._vmfb_path()}"),
+        profile_overview=profile_overview,
     )
 
 
@@ -147,6 +149,7 @@ def _cmd_compile(args) -> int:
     _emit_summary(args, _run_summary(
         pipe, "compile", compile_result, None, "ok",
         next_command=_hint(f"run {compile_result.vmfb_path}"),
+        profile_overview=pipe.profile_overview() if pipe.config.profile_compile else None,
     ))
     return _OK
 
@@ -320,7 +323,10 @@ def _cmd_profile(args) -> int:
 
     manifest_path = pipe.write_manifest(compile_result=compile_result, run_result=run_result, status="ok")
     logger.info("Profiled (%s: %s); manifest: %s", quality, detail, manifest_path)
-    _emit_summary(args, _run_summary(pipe, "profile", compile_result, run_result, "ok"))
+    _emit_summary(args, _run_summary(
+        pipe, "profile", compile_result, run_result, "ok",
+        profile_overview=pipe.profile_overview(run_result),
+    ))
     return _OK
 
 

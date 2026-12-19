@@ -8,7 +8,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from torq.lab.debug import PROBE_CONCLUSIONS
 
@@ -53,7 +53,11 @@ class StageTime:
 
 @dataclass
 class Summary:
-    """What a command produced: per-stage timing, target, inputs, and what to do next."""
+    """What a command produced: per-stage timing, target, inputs, and what to do next.
+
+    ``profile_overview`` is the :class:`~torq.lab.profiling.overview.ProfileOverview` of a
+    profiled command, or None.
+    """
 
     command: str
     status: str
@@ -63,6 +67,7 @@ class Summary:
     profile_quality: Optional[str] = None
     reference: Optional[str] = None
     next_command: Optional[str] = None
+    profile_overview: Optional[Any] = None
 
     def to_dict(self) -> dict:
         return {
@@ -74,6 +79,7 @@ class Summary:
             "profile_quality": self.profile_quality,
             "reference": self.reference,
             "next_command": self.next_command,
+            "profile_overview": self.profile_overview.to_dict() if self.profile_overview else None,
         }
 
 
@@ -103,9 +109,80 @@ def format_summary(summary: Summary) -> str:
         lines.append(f"  profile: {summary.profile_quality}")
     if summary.reference:
         lines.append(f"  reference: {summary.reference}")
+    if summary.profile_overview:
+        lines.extend(format_profile_overview(summary.profile_overview, indent="  "))
     if summary.next_command:
         lines.append(f"  next: {summary.next_command}")
     return "\n".join(lines)
+
+
+# Metrics of a profile overview after the total, in display order: (dashboard name, label).
+# A metric that is absent or 0 is not shown.
+_OVERVIEW_METRICS = (
+    ("total_npu_operations", "NPU operations"),
+    ("slice_time", "slices"),
+    ("css_time", "CSS"),
+    ("dma_time", "DMA"),
+    ("cdma_time", "CDMA"),
+    ("dma_only_time", "DMA/CDMA without compute"),
+    ("host_time", "host"),
+    ("host_copy_time", "host copies"),
+    ("hal_time", "HAL"),
+    ("idle_time", "idle"),
+)
+
+
+def _duration(ns) -> str:
+    """Format a time as the profile viewer does, e.g. "1.234ms"."""
+    # Imported here: only an overview with times needs it, and such an overview was made
+    # with the same profiling modules
+    from torq.lab.profiling.perfetto import format_time_duration
+
+    return format_time_duration(ns)
+
+
+def _format_metrics(metrics: dict, total: str, indent: str) -> List[str]:
+    """The total and each non-zero metric of :data:`_OVERVIEW_METRICS`, with its percent."""
+    lines = [f"{indent}total: {total}"]
+    for name, label in _OVERVIEW_METRICS:
+        value = metrics.get(name)
+        if not value:
+            continue
+        # A time "x_time" has its percent of the total in "x_percent"
+        percent = metrics.get(name[:-len("_time")] + "_percent") if name.endswith("_time") else None
+        suffix = f" ({percent:.1f}%)" if percent is not None else ""
+        lines.append(f"{indent}{label}: {_duration(value)}{suffix}")
+    return lines
+
+
+def format_profile_overview(overview, indent: str = "") -> List[str]:
+    """Render a :class:`~torq.lab.profiling.overview.ProfileOverview` as summary lines."""
+    lines = []
+    inner = indent + "  "
+    if overview.measured:
+        note = f" ({overview.measured_note})" if overview.measured_note else ""
+        lines.append(f"{indent}measured{note}:")
+        total = _duration(overview.measured.get("total_duration", 0))
+        lines.extend(_format_metrics(overview.measured, total, inner))
+    elif overview.measured_note:
+        simulation = f"{overview.simulation}: " if overview.simulation else ""
+        lines.append(f"{indent}measured: none ({simulation}{overview.measured_note})")
+    several = len(overview.estimates) > 1
+    for estimate in overview.estimates:
+        caveats = "host work not modelled"
+        if estimate.metrics.get("css_time"):
+            caveats += ", a CSS program counts 8000 cycles"
+        dispatch = f" of {estimate.dispatch}, one call" if several else ""
+        lines.append(f"{indent}compiler estimate{dispatch} ({caveats}):")
+        total = (f"{_duration(estimate.metrics.get('total_duration', 0))} "
+                 f"({estimate.cycles:,} cycles at {estimate.frequency_mhz:g} MHz)")
+        lines.extend(_format_metrics(estimate.metrics, total, inner))
+        if estimate.top_operators:
+            lines.append(f"{inner}top operators (their times overlap):")
+            for operator in estimate.top_operators:
+                lines.append(f"{inner}  {operator.label}: {_duration(operator.time_ns)} "
+                             f"({operator.percent:.1f}%)")
+    return lines
 
 
 def format_diagnosis(d) -> str:

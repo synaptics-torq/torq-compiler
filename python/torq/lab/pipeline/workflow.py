@@ -278,7 +278,9 @@ class RunResult:
     unknown). ``wall_time`` is the end-to-end time in seconds. The profiling
     fields (``host_profile``, ``annotated_profile``, ``trace``,
     ``perfetto_viewer``) are populated only under a profiling mode; see
-    :mod:`torq.lab.profiling`. ``diagnostics`` carries the run's output/stderr.
+    :mod:`torq.lab.profiling`. ``measurements`` are the metrics of the annotated
+    host profile, with the names of the CI dashboard (see
+    ``perfetto.get_measurements``). ``diagnostics`` carries the run's output/stderr.
     """
 
     command: List[str]
@@ -291,6 +293,7 @@ class RunResult:
     wall_time: Optional[float] = None
     diagnostics: str = ""
     execution: dict = field(default_factory=dict)
+    measurements: Optional[dict] = None
 
 
 def build_compile_command(config, tool, source, vmfb_path, debug_dir, phases_dir, compile_profile) -> List[str]:
@@ -520,7 +523,7 @@ class ModelPipeline:
         """True when the compile emitted debug info to annotate against."""
         return self.debug_dir.is_dir() and any(self.debug_dir.iterdir())
 
-    def _finalize_profiles(self) -> None:
+    def _finalize_profiles(self) -> Optional[dict]:
         """Annotate the host profile, add compile trace(s), and render the viewer.
 
         No-op unless a profiling mode is enabled and the compile produced debug
@@ -531,13 +534,17 @@ class ModelPipeline:
         Safe to call after both ``compile`` (compile trace) and ``run`` (host
         annotation): the compile trace is written only once, so a subsequent run
         adds the annotated run trace and re-renders a combined viewer.
+
+        Returns the metrics of the annotated host profile (see
+        ``RunResult.measurements``), or None when no host profile was annotated.
         """
         if not (self.config.profile_runtime or self.config.profile_compile):
-            return
+            return None
         if not self._has_debug_info():
-            return
+            return None
         from torq.lab.profiling import annotate
 
+        measurements = None
         try:
             target_frequency_mhz = self.config.npu_frequency_mhz()
             if target_frequency_mhz is None:
@@ -555,11 +562,12 @@ class ModelPipeline:
                 else:
                     measured_frequency_mhz = target_frequency_mhz
 
-                annotate.annotate_run_profile(
+                annotated = annotate.annotate_run_profile(
                     self.debug_dir, host_profile, self.profiles_dir,
                     measured_frequency_mhz=measured_frequency_mhz,
                     target_frequency_mhz=target_frequency_mhz
                 )
+                measurements = annotated.get("measurements")
 
             if self.config.profile_compile and not any(self.profiles_dir.glob("*_compile.pb")):
                 annotate.write_compile_trace(
@@ -576,6 +584,7 @@ class ModelPipeline:
             # writing anything; keep the raw host profile and warn rather than
             # failing the run.
             logger.warning("%s; keeping the raw host profile", exc)
+        return measurements
 
     # -- stages ----------------------------------------------------------
 
@@ -791,7 +800,7 @@ class ModelPipeline:
         wall = time.perf_counter() - start
 
         outputs = io.load_outputs(runtime_spec.outputs, output_paths) if (runtime_spec and output_paths) else []
-        self._finalize_profiles()
+        measurements = self._finalize_profiles()
         host, annotated, trace = self._collect_profiles()
         return RunResult(
             command=cmds,
@@ -803,6 +812,7 @@ class ModelPipeline:
             perfetto_viewer=self._viewer_path(),
             wall_time=wall,
             diagnostics=_diagnostics(proc),
+            measurements=measurements,
         )
 
     @contextmanager
@@ -843,7 +853,7 @@ class ModelPipeline:
             ).run()
 
         outputs = io.load_outputs(spec.outputs, output_paths) if (spec and output_paths) else []
-        self._finalize_profiles()
+        measurements = self._finalize_profiles()
         host, annotated, trace = self._collect_profiles()
         return RunResult(
             command=outcome.command,
@@ -856,6 +866,7 @@ class ModelPipeline:
             wall_time=outcome.wall_time,
             diagnostics=outcome.output,
             execution=outcome.execution,
+            measurements=measurements,
         )
 
     def compile_run(self) -> Tuple[CompileResult, RunResult]:
@@ -878,6 +889,39 @@ class ModelPipeline:
         compile_result, vmfb = self.ensure_vmfb()
         run_result = self.run(vmfb)
         return compile_result, run_result
+
+    def profile_overview(self, run_result: Optional[RunResult] = None):
+        """Return the overview of a profile for the summary, or None when it has nothing to show.
+
+        It has the metrics of ``run_result``, when given, and the compiler estimate, read from
+        the debug info of a compile with ``--torq-enable-profiling``. A simulated run has no
+        metrics, because its times are those of the simulation, not of the NPU: a run on the
+        emulator (``sim`` in the tests) or on the C model of the runtime (``--torq_hw_type=sim``,
+        ``host_sim`` in the tests). Returns a :class:`~torq.lab.profiling.overview.ProfileOverview`.
+        """
+        from torq.lab.profiling.overview import ProfileOverview, compile_estimates
+
+        overview = ProfileOverview()
+        if run_result is not None:
+            if run_result.execution.get("emulator"):
+                overview.simulation = "sim"
+                overview.measured_note = "the emulated NPU gives no NPU timing"
+            elif self.config.runtime_hw_type == "sim":
+                overview.simulation = "host_sim"
+                overview.measured_note = "the C model gives no NPU timing"
+            else:
+                overview.measured = run_result.measurements
+                if overview.measured and self.config.runtime_hw_type == "aws_fpga":
+                    overview.measured_note = "FPGA times rescaled to the NPU clock, host work included"
+        frequency_mhz = self.config.npu_frequency_mhz()
+        if frequency_mhz is not None and self._has_debug_info():
+            try:
+                overview.estimates = compile_estimates(self.debug_dir, frequency_mhz)
+            except Exception as exc:  # the overview must not fail a finished command
+                logger.warning("Can't read the compiler estimate from %s: %s", self.debug_dir, exc)
+        if overview.measured is None and overview.measured_note is None and not overview.estimates:
+            return None
+        return overview
 
     # -- reporting -------------------------------------------------------
 

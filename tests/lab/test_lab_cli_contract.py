@@ -125,6 +125,7 @@ def test_json_summary_and_manifest_contract(tmp_path):
         "profile_quality",
         "reference",
         "next_command",
+        "profile_overview",
     }
     assert summary["command"] == "run"
     assert summary["status"] == "ok"
@@ -135,6 +136,7 @@ def test_json_summary_and_manifest_contract(tmp_path):
     assert summary["profile_quality"] is None
     assert summary["reference"] is None
     assert summary["next_command"] == f"torq-lab inspect {work_dir / 'model.vmfb'}"
+    assert summary["profile_overview"] is None
 
     manifest = json.loads((work_dir / "manifest.json").read_text())
     assert set(manifest) == {"schema_version", "status", "config", "results", "artifact"}

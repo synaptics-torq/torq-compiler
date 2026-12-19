@@ -10,9 +10,10 @@ Torq profiling helps you understand the performance characteristics of your mode
 The compiler estimates when each DMA transfer, slice program and CSS program of the model starts
 and how long it takes. Use these estimates to find the bottlenecks of a model without running it.
 
-The simplest way to see them is `torq-lab compile --profile-compile`, which writes a Perfetto
-trace of the estimates (see [Profile a model](torq_lab_howto.md#profile-a-model)). The steps below
-do the same with `torq-compile`.
+The simplest way to see them is `torq-lab compile --profile-compile`. It prints a summary of the
+estimates (the time of each NPU unit and the operators with the most estimated time) and writes a
+Perfetto trace of them (see [Profile a model](torq_lab_howto.md#profile-a-model)). The steps below
+get the same estimates with `torq-compile`.
 
 - Download the MobileNetV2 INT8 TFLite model from the [Synaptics Hugging Face repository](https://huggingface.co/Synaptics/MobileNetV2)
   and convert it to TOSA bytecode, the compiler's input (this needs the `tflite` extra):

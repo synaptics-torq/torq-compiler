@@ -22,6 +22,7 @@ import pytest
 from torq.lab.cli import commands as cli
 from torq.lab.cli import tuning
 from torq.lab.pipeline import io
+from torq.lab.profiling.overview import estimated_cycles
 from ._lab_fake_tools import write_fake_compile
 
 TOSA_MLIR = """
@@ -510,12 +511,12 @@ def test_dispatch_cycles_is_last_end_minus_first_start():
         # A workunit without timing (for example a host op) is skipped.
         SimpleNamespace(start_operation=_op(), end_operation=None),
     ])
-    assert tuning._dispatch_cycles(dispatch) == 400 - 50
+    assert estimated_cycles(dispatch) == 400 - 50
 
 
 def test_dispatch_cycles_without_timing_is_zero():
     dispatch = SimpleNamespace(workunits=[SimpleNamespace(start_operation=_op(), end_operation=_op())])
-    assert tuning._dispatch_cycles(dispatch) == 0
+    assert estimated_cycles(dispatch) == 0
 
 
 class _FakeDebugInfo:

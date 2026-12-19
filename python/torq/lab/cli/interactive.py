@@ -233,7 +233,10 @@ def _cmd_profile(pipe: ModelPipeline, reader, writer) -> None:
         return
     pipe.write_manifest(compile_result=compile_result, run_result=run_result, status="ok")
     writer(f"profile: {quality} ({detail})")
-    writer(format_summary(_run_summary(pipe, "profile", compile_result, run_result, "ok")))
+    writer(format_summary(_run_summary(
+        pipe, "profile", compile_result, run_result, "ok",
+        profile_overview=pipe.profile_overview(run_result),
+    )))
 
 
 def _cmd_verify(pipe: ModelPipeline, reader, writer) -> None:

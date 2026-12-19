@@ -207,6 +207,34 @@ def test_cli_profile_enables_profiling_and_reports_raw(fake_tools, caplog):
     assert "--torq-enable-profiling" in (fake_tools / "c_argv.txt").read_text()
     assert "--torq_profile_host=" in (fake_tools / "r_argv.txt").read_text()
     assert "raw" in caplog.text
+    # The default target is the C model of the runtime, whose times are not NPU times
+    assert "measured: none (host_sim: the C model gives no NPU timing)" in caplog.text
+
+
+def test_cli_compile_with_profile_compile_prints_the_estimate(fake_tools, monkeypatch, caplog):
+    pytest.importorskip("google.protobuf")
+    from torq.lab.profiling import overview
+
+    frequencies = []
+
+    def fake_estimates(debug_dir, frequency_mhz):
+        frequencies.append(frequency_mhz)
+        return [overview.DispatchEstimate(
+            "main_dispatch_0", 1_000, frequency_mhz, {"total_duration": 1_000},
+            [overview.OperatorTime("tosa.maximum@L3", 1_000, 100.0)])]
+
+    monkeypatch.setattr(overview, "compile_estimates", fake_estimates)
+    caplog.set_level("INFO")
+    model = _write_model(fake_tools)
+    work = fake_tools / "out"
+    (work / "debug").mkdir(parents=True)
+    (work / "debug" / "info.json").write_text("{}")
+    assert cli.main(["compile", str(model), "--work-dir", str(work), "--profile-compile"]) == 0
+    assert frequencies == [1000]
+    assert "compiler estimate (host work not modelled):" in caplog.text
+    assert "total: 1.000µs (1,000 cycles at 1000 MHz)" in caplog.text
+    assert "tosa.maximum@L3: 1.000µs (100.0%)" in caplog.text
+    assert "measured" not in caplog.text
 
 
 def test_profile_quality_classifies_annotated_raw_and_neither(tmp_path):

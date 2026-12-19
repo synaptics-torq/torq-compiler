@@ -294,21 +294,22 @@ def annotate_run_profile(
     """Annotate a runtime host profile against compile-time debug info.
 
     Writes ``annotated_profile.xlsx`` and ``trace.pb`` into ``out_dir`` and
-    returns a dict with their paths.
+    returns a dict with their paths and the metrics of the profile
+    (``measurements``, see ``perfetto.get_measurements``).
     """
     _require_profile_deps()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     annotated = out_dir / "annotated_profile.xlsx"
     trace = out_dir / "trace.pb"
-    annotate_host_profile_from_files(
+    measurements = annotate_host_profile_from_files(
         str(debug_dir),
         str(host_profile_csv),
         [str(annotated), str(trace)],
         target_frequency_mhz=target_frequency_mhz,
         measured_frequency_mhz=measured_frequency_mhz
     )
-    return {"annotated": annotated, "trace": trace}
+    return {"annotated": annotated, "trace": trace, "measurements": measurements}
 
 
 def write_compile_trace(debug_dir, out_dir, frequency_mhz) -> list:

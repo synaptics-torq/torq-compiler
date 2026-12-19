@@ -1127,6 +1127,17 @@ class AstraSLExecutor(RemoteExecutor):
             'then source /usr/local/bin/setup-test-environment ; fi ; "$IREE_RUN_MODULE"'
         ], None
 
+    def _is_emulator(self, runner) -> bool:
+        """Whether the board is emulated: ``torq-lab emulator start`` writes its version file into
+        the guest. Only a profiling run checks, for its summary: the times of an emulated NPU are
+        not NPU times."""
+        if not any(opt.startswith("--torq_profile_host=") for opt in self.runtime_opts):
+            return False
+        from torq.lab.emulator import EMULATOR_VERSION_FILE
+
+        output = runner.run_cmd(f"if [ -f {EMULATOR_VERSION_FILE} ]; then echo emulator; fi")
+        return (output or "").strip() == "emulator"
+
     def run(self) -> RemoteRunOutcome:
         """Run the staged VMFB on the board, reporting a failure by named stage.
 
@@ -1155,6 +1166,7 @@ class AstraSLExecutor(RemoteExecutor):
         with runner as r:
             with self._stage("connect"):
                 r.run_cmd(["mkdir", "-p", remote_root])
+                emulator = self._is_emulator(r)
 
             with self._stage("stage-runner"):
                 invoke, runner_path = self._build_invoke(r)
@@ -1215,7 +1227,8 @@ class AstraSLExecutor(RemoteExecutor):
                 except Exception as exc:
                     self._logger.warning("Could not remove remote scratch dir %s: %s", remote_root, exc)
 
-        return RemoteRunOutcome(command=cmd, wall_time=wall_time, output=output or "", pulled_files=pulled)
+        return RemoteRunOutcome(command=cmd, wall_time=wall_time, output=output or "", pulled_files=pulled,
+                                execution={"emulator": True} if emulator else {})
 
 
 def validate_remote_options(config, target: RemoteTarget | None, command: str = "run") -> None:

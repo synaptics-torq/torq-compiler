@@ -27,6 +27,7 @@ from typing import Dict, List, Optional
 
 from torq.lab import LabError
 from torq.lab.pipeline.workflow import ModelPipeline, PipelineConfig
+from torq.lab.profiling.overview import estimated_cycles
 
 # Built-in candidate list used when the user does not pass --candidates. It is a
 # normal candidates JSON shipped with the package, so a user can copy it, edit
@@ -110,33 +111,6 @@ def candidate_work_dir(work_dir, index: int, name: str) -> Path:
     return Path(work_dir) / "tune" / f"{index:02d}-{name}"
 
 
-def _cycles_attr(operation, name: str) -> Optional[int]:
-    """Return the integer cycle attribute ``name`` of ``operation``, or None."""
-    if operation is None or name not in operation.attributes:
-        return None
-    return operation.attributes[name].value
-
-
-def _dispatch_cycles(dispatch) -> int:
-    """Return the estimated cycles of one dispatch: last end minus first start.
-
-    This is the same span as ``dispatch.total_time_ns``, but it reads the
-    compiler's cycle attributes directly, so no clock frequency is needed.
-    """
-    starts = []
-    ends = []
-    for workunit in dispatch.workunits:
-        start = _cycles_attr(workunit.start_operation, "torq-start-time-cycles")
-        end = _cycles_attr(workunit.end_operation, "torq-end-time-cycles")
-        if start is not None:
-            starts.append(start)
-        if end is not None:
-            ends.append(end)
-    if not starts or not ends:
-        return 0
-    return max(ends) - min(starts)
-
-
 def _estimated_cycles(debug_dir) -> int:
     """Return the compiler's estimated latency (in cycles) from the debug info.
 
@@ -171,7 +145,7 @@ def _estimated_cycles(debug_dir) -> int:
             "gives more than one)"
         )
 
-    total = _dispatch_cycles(info.get_dispatch(dispatch_names[0]))
+    total = estimated_cycles(info.get_dispatch(dispatch_names[0]))
     if total <= 0:
         raise LabError(
             f"compile estimate is 0 cycles for {debug_dir}; was --torq-enable-profiling applied?"

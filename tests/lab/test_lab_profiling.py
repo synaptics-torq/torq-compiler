@@ -447,3 +447,114 @@ def test_compile_overlay_skips_nss_programs_without_runtime_window():
 
     assert [p.workunit for p in placements] == [complete]
     assert (placements[0].start, placements[0].end) == (1000, 1200)
+
+
+# -- overview of a profile ----------------------------------------------------
+
+
+@pytest.mark.parametrize("hw_type, measured, simulation, note", [
+    ("astra_machina", {"total_duration": 5_000}, None, None),
+    ("aws_fpga", {"total_duration": 5_000}, None,
+     "FPGA times rescaled to the NPU clock, host work included"),
+    # the times of a run on the C model are those of the simulation, not of the NPU
+    ("sim", None, "host_sim", "the C model gives no NPU timing"),
+])
+def test_profile_overview_has_the_metrics_of_the_run(
+        tmp_path, monkeypatch, hw_type, measured, simulation, note):
+    monkeypatch.setenv("FAKE_COMPILE_RECORD", str(tmp_path / "c.txt"))
+    monkeypatch.setenv("FAKE_RUN_RECORD", str(tmp_path / "r.txt"))
+    monkeypatch.setenv("FAKE_OUTPUT_SIZES", str(1 * 4 * 4))
+    compile_tool = write_fake_compile(tmp_path / "tools")
+    run_tool = write_fake_run(tmp_path / "tools")
+    monkeypatch.setattr(profiling, "annotate_run_profile",
+                        lambda *args, **kwargs: {"measurements": {"total_duration": 5_000}})
+    monkeypatch.setattr(profiling, "write_perfetto_report", lambda pb_files, out_html: None)
+
+    model = tmp_path / "model.mlir"
+    model.write_text(TOSA_MLIR)
+    work = tmp_path / "out"
+    (work / "debug").mkdir(parents=True, exist_ok=True)
+    (work / "debug" / "info.json").write_text("{}")
+    config = PipelineConfig(
+        model_path=model, work_dir=work, runtime_hw_type=hw_type,
+        compile_tool=str(compile_tool), run_tool=str(run_tool), random_inputs=True,
+    )
+    pipe = ModelPipeline(config)
+    _, run_result = pipe.profile()
+    assert run_result.measurements == {"total_duration": 5_000}
+
+    overview = pipe.profile_overview(run_result)
+    assert overview.measured == measured
+    assert overview.simulation == simulation
+    assert overview.measured_note == note
+    # the fake compiler writes no dispatch debug info, so there is no estimate
+    assert overview.estimates == []
+
+
+def test_profile_overview_of_an_emulated_board_has_no_measured_times(tmp_path):
+    from torq.lab.pipeline.workflow import RunResult
+
+    config = PipelineConfig(model_path=tmp_path / "m.mlir", work_dir=tmp_path / "w",
+                            runtime_hw_type="astra_machina")
+    run_result = RunResult(command=[], measurements={"total_duration": 5_000},
+                           execution={"emulator": True})
+    overview = ModelPipeline(config).profile_overview(run_result)
+    assert overview.measured is None
+    assert overview.simulation == "sim"
+    assert overview.measured_note == "the emulated NPU gives no NPU timing"
+
+
+MAXIMUM_MLIR = """module {
+  func.func @main(%arg0: tensor<4x64xbf16>, %arg1: tensor<4x64xbf16>) -> tensor<4x64xbf16> {
+    %0 = tosa.maximum %arg0, %arg1 : (tensor<4x64xbf16>, tensor<4x64xbf16>) -> tensor<4x64xbf16>
+    return %0 : tensor<4x64xbf16>
+  }
+}
+"""
+
+
+def test_compile_with_profile_compile_reports_the_estimate_of_the_compile_csv(tmp_path, capsys):
+    # The estimate is read from the cycle attributes and locations of the debug info: check it
+    # with the real compiler, against the compile CSV written by the same compile.
+    pytest.importorskip("google.protobuf")
+    pytest.importorskip("iree.compiler.ir")
+    from torq.lab.cli import commands
+    from torq.lab.pipeline import tools
+
+    try:
+        tools.find_compile_tool()
+    except FileNotFoundError:
+        pytest.skip("torq-compile not found")
+    model = tmp_path / "maximum.mlir"
+    model.write_text(MAXIMUM_MLIR)
+    work = tmp_path / "out"
+
+    argv = ["compile", str(model), "--work-dir", str(work), "--profile-compile", "--json"]
+    assert commands.main(argv) == 0
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    [estimate] = summary["profile_overview"]["estimates"]
+
+    manifest = json.loads((work / "manifest.json").read_text())
+    csv_lines = Path(manifest["results"]["compile"]["compile_profile"]).read_text().splitlines()
+    # columns: taskId, elapsed_time(cycles), timestamp(cycles), event, location, bytes
+    rows = [line.split(",") for line in csv_lines[1:]]
+    starts = [int(row[2]) for row in rows]
+    ends = [int(row[2]) + int(row[1]) for row in rows]
+    assert estimate["cycles"] == max(ends) - min(starts)
+    assert estimate["frequency_mhz"] == 1000
+    assert estimate["metrics"]["total_duration"] == estimate["cycles"]  # 1 ns per cycle at 1000 MHz
+    assert estimate["top_operators"][0]["label"] == "tosa.maximum@L3"
+
+
+@pytest.mark.parametrize("line, name", [
+    ("%4 = torch.aten.conv2d %arg0, %0, %none : !torch.vtensor<[1,3,224,224],bf16>",
+     "torch.aten.conv2d"),
+    ("%0:2 = linalg.generic {indexing_maps = [#map]} ins(%a : tensor<4xi8>)", "linalg.generic"),
+    ('%1 = "tosa.add"(%a, %b) : (tensor<4xi8>, tensor<4xi8>) -> tensor<4xi8>', "tosa.add"),
+    ("(%a, %b) = scf.for %i = %c0 to %c4 step %c1", "scf.for"),
+])
+def test_overview_names_operators_from_their_source_line(line, name):
+    # The trace names only TOSA and ONNX operators; the overview names the others too
+    from torq.lab.profiling.overview import _OPERATION_NAME
+
+    assert _OPERATION_NAME.match(line).group(1) == name

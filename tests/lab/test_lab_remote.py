@@ -117,6 +117,35 @@ def test_remote_executor_run(tmp_path, monkeypatch):
     assert local_prof.exists()
 
 
+@pytest.mark.parametrize("profile, emulated, execution", [
+    (True, True, {"emulator": True}),
+    (True, False, {}),
+    # Only a profiling run checks: a plain run sends no extra command to the board
+    (False, True, {}),
+])
+def test_remote_executor_tells_an_emulated_board(tmp_path, monkeypatch, profile, emulated, execution):
+    from torq.lab.emulator import EMULATOR_VERSION_FILE
+
+    vmfb = tmp_path / "model.vmfb"
+    vmfb.write_bytes(b"x")
+
+    class EmulatorRunner(FakeRunner):
+        def run_cmd(self, cmd):
+            output = super().run_cmd(cmd)
+            if isinstance(cmd, str) and EMULATOR_VERSION_FILE in cmd and emulated:
+                return "emulator\n"
+            return output
+
+    fake = EmulatorRunner()
+    monkeypatch.setattr("torq.lab.pipeline.remote.remote_command_runner_factory", lambda *a, **k: fake)
+    runtime_opts = [f"--torq_profile_host={tmp_path / 'host_profile.csv'}"] if profile else []
+    ex = AstraSLExecutor(RemoteTarget(address="user@host"), vmfb, "main", [], [], runtime_opts)
+
+    assert ex.run().execution == execution
+    checks = [cmd for cmd in fake.calls if isinstance(cmd, str) and EMULATOR_VERSION_FILE in cmd]
+    assert len(checks) == (1 if profile else 0)
+
+
 def test_stage_model_failure_is_reported_by_stage(tmp_path, monkeypatch):
     vmfb = tmp_path / "model.vmfb"
     vmfb.write_bytes(b"x")
