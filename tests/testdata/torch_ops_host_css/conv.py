@@ -30,13 +30,15 @@ def _make_f32_conv_reshape(height=4, width=80):
                          shape=[1, height, width]))
 
 
-def _make_qdq_depthwise_conv1d(channels=8, length=100, kernel=3, dilation=4):
-    """An int8 QDQ depthwise 1xK conv with SAME padding, run as a conv2d on one row."""
+def _make_qdq_depthwise_conv_row(channels=8, length=100, kernel=3, dilation=4, rank=4):
+    """An int8 QDQ depthwise conv along one row with SAME padding: a 1xK conv2d (rank 4), or a
+    conv1d (rank 3), which the compiler lifts to 2-D with the dilation on H."""
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=19)
-    x = g.input("x", F32, [1, channels, 1, length])
+    row = [] if rank == 3 else [1]  # the unit H of the rank-4 form
+    x = g.input("x", F32, [1, channels, *row, length])
     weights = g.dequantize(
-        g.const(rng.integers(-127, 128, [channels, 1, 1, kernel], dtype=np.int8), I8), 0.01, 0,
+        g.const(rng.integers(-127, 128, [channels, 1, *row, kernel], dtype=np.int8), I8), 0.01, 0,
         zp_dtype=I8,
     )
     bias = g.dequantize(
@@ -44,17 +46,19 @@ def _make_qdq_depthwise_conv1d(channels=8, length=100, kernel=3, dilation=4):
         g.const([0.01 * 0.0078125], F32), 0, zp_dtype=I32,
     )
     pad = (kernel - 1) * dilation // 2
-    y = g.op("Conv", g.qdq(x, 0.0078125, 3), weights, bias, dilations=[1, dilation],
-             group=channels, kernel_shape=[1, kernel], pads=[0, pad, 0, pad], strides=[1, 1])
-    return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, 1, length]))
+    pads = [0, pad, 0, pad] if row else [pad, pad]
+    y = g.op("Conv", g.qdq(x, 0.0078125, 3), weights, bias, dilations=[*row, dilation],
+             group=channels, kernel_shape=[*row, kernel], pads=pads, strides=[*row, 1])
+    return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, *row, length]))
 
 
 CASES = {
     "conv1x1_f32_16to1_reshape_4x80": _make_f32_conv_reshape,
-    # An int8 QDQ depthwise conv whose dilated kernel ((3 - 1) * 4 + 1 = 9 columns) is wider
-    # than the slices take: it must be refused to the CSS, as the plain conv is, and not run on
-    # the slices at dilation 1.
-    "depthwise_conv1d_qdq_8x1x3_d1x4_8x1x100_i8": _make_qdq_depthwise_conv1d,
+    # Int8 QDQ depthwise convs whose dilated kernel ((3 - 1) * 4 + 1 = 9 taps) is wider than
+    # the slices take: they must be refused to the CSS, as the plain conv is, and not run on the
+    # slices at dilation 1. The conv2d has the dilation on W; the conv1d, lifted to 2-D, on H.
+    "depthwise_conv2d_qdq_8x1x3_d1x4_8x1x100_i8": _make_qdq_depthwise_conv_row,
+    "depthwise_conv1d_qdq_8x3_d4_8x100_i8": partial(_make_qdq_depthwise_conv_row, rank=3),
     # One-row stride (1, 2) depthwise convs whose dilated kernel width exceeds 7:
     # UnitOutputStrideDepthwisePattern keeps stride (1, 2) so they run on the CSS.
     "depthwise_conv2d_bf16_8x1x9_stride1x2_pads0404_8x1x33": partial(
@@ -72,7 +76,10 @@ CASES = {
 # Gates of one int8 step, as for the other int8 QDQ convs: a few outputs differ from the float
 # reference by one step.
 CONFIG = {
-    "depthwise_conv1d_qdq_8x1x3_d1x4_8x1x100_i8": {
+    "depthwise_conv2d_qdq_8x1x3_d1x4_8x1x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.01},
+    },
+    "depthwise_conv1d_qdq_8x3_d4_8x100_i8": {
         "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.01},
     },
 }

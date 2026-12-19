@@ -62,6 +62,7 @@ def case_config(request, runtime_hw_type, chip_config):
                           "rescale-per-channel-sliced-i32-i8.mlir",
                           "rescale-per-channel-sliced-transpose-i32-i8.mlir",
                           "rescale-per-channel-sliced-shift-only-i32-i8.mlir",
+                          "rescale-per-channel-sliced-shifts-3-to-18-i32-i8.mlir",
                           "rescale-per-channel-double-round-i32-i8.mlir"]
     # Tensor-only files: auto-detection finds no input type, the reshape stays in place and runs
     # as empty dispatches, which time out on aws_fpga (synaptics-torq/torq-compiler-dev#3157).
