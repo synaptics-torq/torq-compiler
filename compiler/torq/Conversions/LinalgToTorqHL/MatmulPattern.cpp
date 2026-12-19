@@ -314,6 +314,8 @@ static Value maybeSliceLikeWithCols(
     return replaySliceWithCols(loc, value, sliceOp, wantedCols, rewriter);
 }
 
+} // namespace
+
 /// Build the negated zero-point tensor used to produce the ExpandWeightsOp bias.
 ///
 /// The result is a 2D constant [rows, cols]. If
@@ -433,9 +435,9 @@ FailureOr<Value> buildReductionDimBias(
 
     // The bias is the negated zero point. Negating in the zero point's native
     // width overflows for the most-negative value (e.g. i4: -(-8) wraps back to
-    // -8 instead of +8), which corrupts every block using that zero point. Only
-    // sub-byte zero points are at risk, so widen those to 8 bits before negating;
-    // 8-bit and wider zero points already have room and are left unchanged.
+    // -8 instead of +8), which corrupts every block using that zero point. Sub-byte
+    // zero points are widened to 8 bits, which always has room; an 8-bit or wider
+    // zero point whose negation does not fit (i8 -128, u8 above 128) fails instead.
     // getIntegerConstantValues returns the raw bit pattern, so sign-extend for
     // signed zero points and zero-extend for unsigned ones.
     bool zeroPointUnsigned = dequantHasUnsignedZeroPoint(anchorOp);
@@ -448,8 +450,17 @@ FailureOr<Value> buildReductionDimBias(
     std::vector<APInt> negatedBiasValues;
     negatedBiasValues.reserve(maybeBiasValues->size());
     for (APInt value : *maybeBiasValues) {
-        APInt widened = zeroPointUnsigned ? value.zext(biasWidth) : value.sext(biasWidth);
-        negatedBiasValues.push_back(-widened);
+        int64_t negated =
+            -(zeroPointUnsigned ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue()
+            );
+        if (!llvm::isIntN(biasWidth, negated)) {
+            LLVM_DEBUG(
+                llvm::dbgs() << "buildReductionDimBias: -zp " << negated << " does not fit i"
+                             << biasWidth << "\n"
+            );
+            return failure();
+        }
+        negatedBiasValues.push_back(APInt(biasWidth, negated, /*isSigned=*/true));
     }
     copyPaddedBiasValues(paddedBiasValues, negatedBiasValues);
 
@@ -465,6 +476,8 @@ FailureOr<Value> buildReductionDimBias(
     }
     return collapseReductionDimBlockParam(loc, bias, rewriter);
 }
+
+namespace {
 
 /// Sets splatZp to the value of a splat zero point, or to std::nullopt if it is
 /// not a splat. Fails if the splat is not an exact integer whose negation fits

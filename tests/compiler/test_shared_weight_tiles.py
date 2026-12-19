@@ -6,6 +6,7 @@
 
 import re
 import subprocess
+import zipfile
 
 import ml_dtypes
 import numpy as np
@@ -141,7 +142,7 @@ def _resource(rng, shape, dtype):
         data = rng.uniform(0.005, 0.2, n).astype(ml_dtypes.bfloat16).tobytes()
     else:  # si4, two per byte
         data = rng.integers(0, 256, n // 2, dtype=np.uint8).tobytes()
-    return "0x08000000" + data.hex().upper()
+    return data
 
 
 _META = ('torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, '
@@ -153,11 +154,12 @@ class _OnnxModule:
 
     def __init__(self):
         self.rng = np.random.default_rng(0)
-        self.ops, self.resources = [], []
+        self.ops, self.resources, self.data = [], [], {}
 
     def constant(self, name, shape, dtype):
         vtype = f"!torch.vtensor<[{','.join(map(str, shape))}],{dtype}>"
-        self.resources.append(f'      {name}: "{_resource(self.rng, shape, dtype)}"')
+        self.data[name] = _resource(self.rng, shape, dtype)
+        self.resources.append(f'      {name}: "0x08000000{self.data[name].hex().upper()}"')
         self.ops.append(f'    %{name} = torch.operator "onnx.Constant"() {{torch.onnx.value = dense_resource<{name}> : '
                         f'tensor<{"x".join(map(str, shape))}x{dtype}>}} : () -> {vtype}')
         return vtype
@@ -179,6 +181,7 @@ class _OnnxModule:
 
 
 def _gemma_mlp():
+    """The MLIR, and the raw bytes of each weight resource by name."""
     m = _OnnxModule()
     m.weight("gate", D, FF)
     m.weight("up", D, FF)
@@ -192,7 +195,7 @@ def _gemma_mlp():
         f'    %m = torch.operator "onnx.Mul"(%a, %u) : ({h}, {h}) -> {h}',
         f'    %y = torch.operator "onnx.MatMul"(%m, %down) : ({h}, {w_out}) -> {x}',
     ]
-    return m.text(x, [("y", x)])
+    return m.text(x, [("y", x)]), m.data
 
 
 @pytest.mark.ci
@@ -202,7 +205,7 @@ def test_shared_weight_tile_skips_the_producer_refit(torq_compiler, runtime_hw_t
     if chip_config.data["target"] != "SL2610":
         pytest.skip("on SR200 the tile has 32 columns with or without the refit")
     mlir = tmp_path / "mlp.mlir"
-    mlir.write_text(_gemma_mlp())
+    mlir.write_text(_gemma_mlp()[0])
     result = subprocess.run(
         [str(torq_compiler.file_path), str(mlir), "-o", str(tmp_path / "mlp.vmfb"), "--torq-hw=SL2610",
          "--torq-target-host-triple=native", "--torq-disable-slicing", "--torq-batch-sizes=1,128",
@@ -257,3 +260,52 @@ def test_weight_the_largest_size_reads_whole_stays_whole(torq_compiler, runtime_
     # Every size tiles the Q weight, and none the K and V weights.
     assert re.findall(rf"to %c{QD} step %c(\d+)", result.stderr) == ["128"] * 3
     assert not re.findall(rf"to %c{KVD}\w* step", result.stderr)
+
+
+@pytest.mark.ci
+def test_decode_mixed_quant_matmul_shares_scales(torq_compiler, runtime_hw_type, chip_config, tmp_path):
+    # The size-1 export lowers the int4 matmuls to torq_hl.mixed_quant_matmul, which reads the same
+    # tile windows of the scales and of the -zp bias (i8, one byte per zero point) as the prefill
+    # export's expand_weights, so it adds code but no weight data: every run of scale and zero-point
+    # bytes occurs as often in the image as without the size-1 export. Image sizes cannot show it,
+    # the size-1 code alone outgrows the zero points on SR200.
+    if runtime_hw_type.data not in ("sim", "host_sim"):
+        pytest.skip("compile-only check, run with the C model runtimes")
+    text, data = _gemma_mlp()
+    mlir = tmp_path / "mlp.mlir"
+    mlir.write_text(text)
+
+    scale_runs, bias_runs = [], []
+    for name in ("gate", "up", "down"):
+        scales = np.frombuffer(data[f"{name}_s"], np.uint8).reshape(-1, 2 * (FF if name != "down" else D))
+        zp = np.frombuffer(data[f"{name}_z"], np.uint8)
+        zp = np.stack([zp & 15, zp >> 4], -1).astype(np.int8).reshape(scales.shape[0], -1)
+        bias = -np.where(zp > 7, zp - 16, zp).astype(np.int8)
+        # 32-byte runs inside one row, aligned to 64 columns so that they sit inside a tile.
+        for runs, rows, step in ((scale_runs, scales, 128), (bias_runs, bias, 64)):
+            runs += [rows[r, c:c + 32].tobytes() for r in range(0, rows.shape[0], 3)
+                     for c in range(0, rows.shape[1], step)]
+
+    def compile(sizes, *flags):
+        vmfb = tmp_path / f"mlp_{sizes}.vmfb"
+        result = subprocess.run(
+            [str(torq_compiler.file_path), str(mlir), "-o", str(vmfb), f"--torq-hw={chip_config.data['target']}",
+             "--torq-target-host-triple=native", "--torq-disable-slicing",
+             "--torq-enable-split-constants-optimization", f"--torq-batch-sizes={sizes}", *flags],
+            check=True, capture_output=True, text=True, timeout=600,
+        )
+        with zipfile.ZipFile(vmfb) as image:
+            payload = b"".join(image.read(n) for n in image.namelist() if n.endswith("_torq_fb.fb"))
+        return [[payload.count(run) for run in runs] for runs in (scale_runs, bias_runs)], result.stderr
+
+    prefill, _ = compile("128")
+    # Every run is in the prefill image, so the comparison below checks each of them.
+    assert all(n > 0 for counts in prefill for n in counts)
+    both, ir = compile("1,128", "--mlir-print-ir-after=torq-linalg-to-torqhl-conversion",
+                       "--mlir-elide-resource-strings-if-larger=16")
+    # The size-1 export lowers every matmul to a mixed-quant matmul: the generic dequant would share
+    # the data as well. The TileAndFuse memory probes (extracted_ops_*) print dumps too.
+    exports = [dump for dump in ir.split("IR Dump After")[1:] if "func.func @main_" in dump]
+    decode = [dump for dump in exports if '"torq_hl.mixed_quant_matmul"' in dump]
+    assert len(decode) == 1 and not re.search(r"linalg\.(generic|matmul|batch_matmul)", decode[0])
+    assert both == prefill

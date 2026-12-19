@@ -210,6 +210,14 @@ bool matchMatmulRhsBlockQuantizedBody(linalg::GenericOp genericOp);
 // True when such a dequant body subtracts a zero-extended (unsigned) zero point.
 bool dequantHasUnsignedZeroPoint(linalg::GenericOp genericOp);
 
+// The negated zero point of a block dequant (anchorOp) as the [nB, cols] i8 (or wider) bias of
+// the expand_weights lowering, sliced like zeroPoints. Every user of a weight that takes it
+// from here gets the same constant bytes.
+FailureOr<Value> buildReductionDimBias(
+    Location loc, Value scales, Value zeroPoints, PatternRewriter &rewriter,
+    linalg::GenericOp anchorOp, int64_t biasCols
+);
+
 // `TorqStructuredOpMatcher::addPredicate` helper: reject ops already marked
 // as part of a fuse group when `active` is true (typically `_markFuseGroups`).
 // Used to gate discovery-mode patterns from re-marking already-marked ops.

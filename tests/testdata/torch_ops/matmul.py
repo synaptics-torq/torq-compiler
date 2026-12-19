@@ -60,13 +60,15 @@ def make_matmul_wi8_dequant_loop_reorder_bf16():
     return g.export(g.op("MatMul", x, weights, dtype=BF16, shape=[300, 3200]))
 
 
-def make_matmul_dql_q8_0(n=256):
+def make_matmul_dql_q8_0(n=256, zero_point_range=(-88, 77), zero_point=None):
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=22)
     x = g.input("x", BF16, [1, 1, 640])
     quantized = g.const(rng.integers(-128, 128, [640, n], dtype=np.int8), I8)
     scale = g.const(rng.uniform(0.00019168853759765625, 0.0023651123046875, [20, n]), BF16)
-    zero_point = g.const(rng.integers(-88, 77, [20, n], dtype=np.int8), I8)
+    if zero_point is None:
+        zero_point = rng.integers(*zero_point_range, [20, n], dtype=np.int8)
+    zero_point = g.const(np.full([20, n], zero_point, dtype=np.int8), I8)
     weights = g.dequantize(quantized, scale, zero_point, axis=0, block_size=32)
     return g.export(g.op("MatMul", x, weights, dtype=BF16, shape=[1, 1, n]))
 
@@ -192,6 +194,10 @@ CASES = {
     "matmul-wi8-dequant-loop-reorder-bf16": make_matmul_wi8_dequant_loop_reorder_bf16,
     "matmul_bias_stream_64x4096x1024": make_matmul_bias_stream_64x4096x1024,
     "matmul_dql_q8_0": make_matmul_dql_q8_0,
+    # Zero points of -128, whose negation does not fit i8: the mixed-quant matmul reads them raw
+    "matmul_dql_q8_0_zp_min": partial(make_matmul_dql_q8_0, zero_point_range=(-128, -120)),
+    # A splat zero point, read as a splat tile by the mixed-quant matmul
+    "matmul_dql_q8_0_zp_splat": partial(make_matmul_dql_q8_0, zero_point=127),
     # The decoder head of the Gemma3 int4/int8 model in small: its constant int8 weights (2.6 MB)
     # are larger than LRAM on every chip, and N (prime) leaves a partial last tile
     "matmul_dql_q8_0_wide_n": partial(make_matmul_dql_q8_0, 4099),
@@ -272,6 +278,8 @@ CONFIG = {
     # Torq's own error, so the fp32 reference does not help (more elements over the default
     # tolerance than with the llvm-cpu reference).
     "matmul_dql_q8_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    "matmul_dql_q8_0_zp_min": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
+    "matmul_dql_q8_0_zp_splat": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_q4_0": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     "matmul_dql_128x256_i4_zp": {"comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.015}},
     # The Gemma3 lm_head in small, which also lowers to mixed_quant_matmul when its weights are

@@ -36,8 +36,6 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <cmath>
-#include <limits>
 #include <optional>
 
 #define DEBUG_TYPE "linalg-torq-matmul-pattern"
@@ -58,12 +56,11 @@ namespace mlir::syna::torq {
 //   batch_matmul(x[1,1,K], expand(collapse(
 //       dequant_generic(wq[nB,B,tn] int, scale[nB,1,tn], zp))))
 // wq/scale/zp may be constants or extract_slices of constants (the tiled
-// form); the pattern reads the PARENT constants' bytes, builds the full-width
-// combined wscale table [2nB+1, N] = scale | -zp*scale | ones (or [nB, N] for
-// zp = 0) and the lane-replicated activation once, outside the tile loop, and
-// slices both with the tile's own offset. The parent constants are marked
-// torq-split-constant so SplitConstantsPass materializes each tile's window
-// after unrolling (the parents die with the dequant, so splitting is free).
+// form); the kernel reads the tile's window of the PARENT scale and zp
+// constants as they are, so SplitConstantsPass cuts the same pieces as for any
+// other user of the weight (e.g. the dequant of a prefill export) and they are
+// stored once. The lane-replicated activation is built once, outside the tile
+// loop.
 // ============================================================================
 
 namespace {
@@ -71,51 +68,18 @@ namespace {
 // MQMM alignment contract -- single source of truth for the paddings in the
 // mark and materialize paths below.
 // The kernel (MixedQuantMatMulPattern) drains kMqmmDrain bf16 output columns
-// per pass and pads ragged tiles to whole groups; the raise must size
-// wscale/scratch with that same width (the kernel asserts the equality).
+// per pass and reads the scale/zp rows in whole groups; the raise must size
+// scratch with that same width (the kernel asserts the equality).
 // TileAndFuse splits the N window uniformly across the slices of the target,
 // so at mark time the window must be a multiple of mqmmWindowAlign(); at
-// materialize time the tile offset/width are checked against kMqmmDrain and
-// the wscale table bounds. If tiling ever stops being a uniform split across
-// the slices, the checks fail the match and the matmul falls back to the
-// generic dequant path.
+// materialize time the tile width is checked against kMqmmDrain. If tiling
+// ever stops being a uniform split across the slices, the check fails the
+// match and the matmul falls back to the generic dequant path.
 constexpr int64_t kMqmmDrain = HwInfo::act_width / 2; // 8
 
 // The alignment of the N window: one drain group per slice (16 on SL2610, 8 on
 // SR200).
 int64_t mqmmWindowAlign() { return kMqmmDrain * TorqHw::get().getSliceCount(); }
-
-// bf16 <-> float helpers. Blob bytes are little-endian per the ONNX raw_data
-// spec (our producers), so read the 16-bit pattern explicitly LE rather than
-// assuming the host is LE. The combined wscale table is written back as a
-// native uint16_t array through getFromRawBuffer(), which is host-native on
-// both sides and needs no conversion.
-float bf16ToFloat(const char *p) {
-    uint16_t bits = llvm::support::endian::read16le(reinterpret_cast<const uint8_t *>(p));
-    return APFloat(APFloat::BFloat(), APInt(16, bits)).convertToFloat();
-}
-
-uint16_t floatToBf16(float f) {
-    APFloat a(f);
-    bool losesInfo;
-    a.convert(APFloat::BFloat(), APFloat::rmNearestTiesToEven, &losesInfo);
-    return (uint16_t)a.bitcastToAPInt().getZExtValue();
-}
-
-// One i4 element of a raw byte buffer, sign-extended. Used for resource
-// blobs only. The layout is a producer contract (ONNX raw_data, as emitted
-// by the importers): two elements per byte, first element in the LOW nibble,
-// signed. The one-per-byte case matches the inline layout MLIR uses (8-bit
-// storage per sub-byte element) and is kept as a defensive case for
-// importers that unpack. Which case applies is decided ONCE by
-// getMqmmConst from the pinned blob size (it sets i4Packed) -- the nibble
-// order itself carries no metadata in the blob, so the convention is pinned
-// on the producer side (the importers emit exactly this layout; the
-// branch's gemma q4 testdata case validates it end-to-end).
-int8_t i4At(ArrayRef<char> bytes, bool packed, int64_t i) {
-    uint8_t v = packed ? (uint8_t)bytes[i / 2] >> (4 * (i & 1)) & 0xF : (uint8_t)bytes[i] & 0xF;
-    return (int8_t)(v >= 8 ? v - 16 : v);
-}
 
 // An operand that is either a constant or an extract_slice of one: the
 // parent constant value, an element reader, and the tile's offset along the
@@ -123,51 +87,23 @@ int8_t i4At(ArrayRef<char> bytes, bool packed, int64_t i) {
 //
 // Element access goes through the official API per backing:
 //  - inline DenseElementsAttr: getValues<APInt/APFloat>() — layout-agnostic
-//    iterators (getRawData() is documented as internal storage, and the
-//    inline byte order of multi-byte elements is host-native);
-//  - resource blobs: MLIR defines no element layout for them (the base
-//    builder does no size checking and there is no
-//    DenseResourceElementsAttrBase<T> for i4/bf16), so the bytes are
-//    interpreted directly. The layout is the producer's — in our flow it is
-//    ONNX raw_data verbatim: fixed-width little-endian, i4 packed two per
-//    byte with the first element in the low nibble. getMqmmConst pins the
-//    expected blob sizes.
+//    iterators;
+//  - resource blobs: MLIR defines no element layout for them, so the bytes
+//    are interpreted directly. The layout is the producer's — in our flow it
+//    is ONNX raw_data verbatim: fixed-width little-endian, i4 packed two per
+//    byte. getMqmmConst pins the expected blob sizes.
 struct SlicedConstOperand {
     Value parent;
     std::optional<DenseTypedElementsAttr> dense; // inline backing
     ArrayRef<char> bytes;                        // blob backing, if !dense
     int64_t count = 0;                           // parent element count
     bool splat = false;                          // inline only
-    bool i4Packed = false;                       // blob only: 2 i4 per byte
     OpFoldResult offN;
 
     Type elemType() const { return cast<ShapedType>(parent.getType()).getElementType(); }
 
-    // Element i (row-major over the parent) as a float. Supports i4/i8/bf16.
-    float at(int64_t i) const {
-        const int64_t idx = splat ? 0 : i;
-        Type et = elemType();
-        if (dense) {
-            if (et.isBF16()) {
-                auto v = dense->getValues<APFloat>();
-                return (*(v.begin() + idx)).convertToFloat();
-            }
-            assert(et.isInteger(8) || et.isInteger(4));
-            auto iv = dense->getValues<APInt>();
-            return (float)(*(iv.begin() + idx)).getSExtValue();
-        }
-        // Blob: ONNX raw_data layout (see i4At / bf16ToFloat).
-        if (et.isBF16())
-            return bf16ToFloat(bytes.data() + 2 * idx);
-        if (et.isInteger(8))
-            return (float)(int8_t)bytes[idx];
-        assert(et.isInteger(4));
-        return (float)i4At(bytes, i4Packed, idx);
-    }
-
-    // True if any element is non-zero (the hasZp probe). Element-wise for
-    // both backings, so the i8 -128 / i4 high-nibble-8 / odd-count cases the
-    // old uint16 word scan missed are handled.
+    // True if any element is non-zero (the hasZp probe), element-wise for
+    // both backings.
     bool anyNonZero() const {
         if (dense) {
             if (elemType().isBF16())
@@ -207,15 +143,7 @@ bool getMqmmConst(Value v, SlicedConstOperand &out) {
             out.bytes = blob->getData();
             // Pin the producer contract (ONNX raw_data, as emitted by the
             // importers): i4 packed (count/2) or unpacked (count), i8 count,
-            // bf16 2*count. A foreign producer fails the match instead of
-            // corrupting weights. The size pinning also decides the i4
-            // packing layout (stored in i4Packed); the remaining convention
-            // details (low-nibble-first i4, little-endian bf16) carry no
-            // metadata in the blob itself; they are pinned on the producer
-            // side (the branch's gemma q4 testdata case validates the
-            // convention end-to-end) and the bf16 side is additionally
-            // validated by the normal-range sweep in the wscale
-            // construction.
+            // bf16 2*count. A foreign producer fails the match.
             int64_t bw = cast<ShapedType>(v.getType()).getElementTypeBitWidth();
             int64_t sz = (int64_t)out.bytes.size();
             bool ok = bw == 4    ? (sz == out.count / 2 || sz == out.count)
@@ -224,7 +152,6 @@ bool getMqmmConst(Value v, SlicedConstOperand &out) {
                                  : false;
             if (!ok)
                 return false;
-            out.i4Packed = (bw == 4 && sz == out.count / 2);
             return true;
         }
     }
@@ -280,12 +207,6 @@ FailureOr<SlicedConstOperand> resolveSlicedConst(Value v, OpBuilder &b, Location
     if (!getMqmmConst(r.parent, r))
         return failure();
     return r;
-}
-
-// One zero point of the parent constant, as a float. Zero points are stored
-// per block and per column, and may be bf16, i8 or i4.
-float zeroPointAt(const SlicedConstOperand &zp, int64_t zpW, int64_t g, int64_t col) {
-    return zp.at(g * zpW + (col % zpW));
 }
 
 // Widen a row-major constant's innermost dim from N to N8 with zeros.
@@ -436,10 +357,10 @@ LogicalResult padRaggedChain(
 // constants (wq/scale/zp), and the tile window. Filled by matchBlockQuantChain.
 struct MqmmChain {
     linalg::GenericOp dq;
-    Value x, wqV, zpV;
+    Value x, wqV;
     SlicedConstOperand wq, scale;
     std::optional<SlicedConstOperand> zp;
-    int64_t K, nB, B, N, tn, outerTn = 0;
+    int64_t K, nB, B, tn, outerTn = 0;
     bool hasZp = false;
 };
 
@@ -532,122 +453,34 @@ LogicalResult matchBlockQuantChain(linalg::BatchMatmulOp srcOp, PatternRewriter 
         // whatever window the dequant operands already have
         wq->offN = addIndexOfrs(rw, loc, wq->offN, outerOff);
         scale->offN = addIndexOfrs(rw, loc, scale->offN, outerOff);
+        if (zpV)
+            zp->offN = addIndexOfrs(rw, loc, zp->offN, outerOff);
     }
 
-    c = MqmmChain{dq, x, wqV, zpV, *wq, *scale, std::nullopt, K, nB, B, N, tn, outerTn, hasZp};
+    c = MqmmChain{dq, x, wqV, *wq, *scale, std::nullopt, K, nB, B, tn, outerTn, hasZp};
     if (zpV)
         c.zp = std::move(*zp);
     return success();
 }
 
-// Contract check (see kMqmmDrain): the table carries exactly one drain
-// group of slack, and the kernel assumes a drain-aligned tile window.
-// A uniform split across the slices guarantees both; if tiling ever changes
-// out from under the mark-time assumption, fail the match (generic
-// dequant path) instead of mis-sizing the DMA/scratch. A dynamic offset
-// (workgroup-indexed tiling) is not checked here: the baseline behavior
-// forms MQMM with dynamic offsets, whose alignment follows from the
-// tiler's uniform stride (a follow-up hardens this to check the stride
-// expression itself).
-LogicalResult checkTileAlignmentContract(
-    linalg::BatchMatmulOp srcOp, const MqmmChain &c, int64_t paddedTn, int64_t paddedN,
-    PatternRewriter &rw
+// The tile's [nB, 1, tn] window of a scale/zp parent constant, read by the
+// kernel as is. A splat (per-tensor) operand is re-materialized at the tile
+// shape, since its parent may already have been sized to some tile.
+Value buildOperandTile(
+    PatternRewriter &rw, Location loc, const SlicedConstOperand &c, int64_t nB, int64_t tn
 ) {
-    const auto offN = getConstantIntValue(c.wq.offN);
-    if (offN.has_value()) {
-        if (*offN < 0 || *offN % kMqmmDrain != 0 || *offN + paddedTn > paddedN)
-            return rw.notifyMatchFailure(
-                srcOp, "MQMM alignment contract violated: tile offset/width "
-                       "not drain-aligned (uniform split across the slices "
-                       "assumed at mark time)"
-            );
-        return success();
+    auto tileTy = RankedTensorType::get({nB, 1, tn}, c.elemType());
+    if (c.splat) {
+        auto attr =
+            cast<DenseElementsAttr>(cast<arith::ConstantOp>(c.parent.getDefiningOp()).getValue());
+        return arith::ConstantOp::create(rw, loc, attr.resizeSplat(tileTy));
     }
-    if (paddedTn > paddedN)
-        return rw.notifyMatchFailure(
-            srcOp, "MQMM alignment contract violated: tile wider than "
-                   "wscale table slack"
-        );
-    return success();
-}
-
-// The combined scale table [wsRows, paddedN] = scale | -zp*scale | ones, built
-// once from the parent bytes at the parent constant's position (outside any
-// tile loop); each tile slices its own columns out of it.
-struct WscaleTable {
-    Value wsCombined;
-    int64_t paddedTn, wsRows;
-};
-
-LogicalResult buildWscaleTable(
-    linalg::BatchMatmulOp srcOp, const MqmmChain &c, PatternRewriter &rw, Location loc, Type bf16,
-    WscaleTable &out
-) {
-    const int64_t scaleW = cast<RankedTensorType>(c.scale.parent.getType()).getDimSize(2);
-    const int64_t zpW = c.zp ? cast<RankedTensorType>(c.zp->parent.getType()).getDimSize(2) : 0;
-    const int64_t xLanes = kMqmmDrain;
-    const int64_t paddedTn = llvm::alignTo(c.tn, xLanes);
-    const int64_t paddedN = llvm::alignTo(c.N, xLanes) + xLanes;
-
-    if (failed(checkTileAlignmentContract(srcOp, c, paddedTn, paddedN, rw)))
-        return failure();
-
-    const int64_t wsRows = c.hasZp ? 2 * c.nB + 1 : c.nB;
-    // Row bands of the table: nB scale rows, then (with zp) nB -zp*scale
-    // rows, then a single row of ones the kernel multiplies xsum by.
-    const int64_t scaleBand = 0;
-    const int64_t nzsBand = c.nB * paddedN;
-    const int64_t onesBand = 2 * c.nB * paddedN;
-    SmallVector<uint16_t> wsFull(wsRows * paddedN);
-    for (int64_t g = 0; g < c.nB; ++g) {
-        for (int64_t col = 0; col < c.N; ++col) {
-            const int64_t i = g * paddedN + col;
-            const float sVal = c.scale.at(g * scaleW + (col % scaleW));
-            // Byte-order guard: a valid dequant scale is 0 (dead block,
-            // relied on by padRaggedChain) or a normal-range float. A
-            // denormal/NaN/huge reading means the values are not valid
-            // little-endian bf16 (byte-swapped or corrupt producer) ->
-            // fail the match instead of corrupting the table. A
-            // byte-swapped blob has the right size, so it is inlined
-            // upstream (InlineDenseResourcesPass) and reaches this
-            // check through the inline path; inline-constant models are
-            // layout-agnostic and unaffected.
-            if (sVal != 0.0f && (!std::isfinite(sVal) || sVal < 1e-30f || sVal > 1e30f))
-                return rw.notifyMatchFailure(
-                    srcOp, "MQMM scale is not a valid normal-range value "
-                           "(byte-swapped or corrupt producer)"
-                );
-            float zVal = 0.0f;
-            if (c.hasZp) {
-                zVal = zeroPointAt(*c.zp, zpW, g, col);
-                if (!std::isfinite(zVal) || zVal < -1e30f || zVal > 1e30f)
-                    return rw.notifyMatchFailure(
-                        srcOp, "MQMM zero-point is not a valid value "
-                               "(byte-swapped or corrupt producer)"
-                    );
-            }
-            wsFull[scaleBand + i] = floatToBf16(sVal);
-            if (c.hasZp)
-                wsFull[nzsBand + i] = floatToBf16(-sVal * zVal);
-        }
-    }
-    if (c.hasZp) {
-        for (int64_t i = 0; i < paddedN; ++i)
-            wsFull[onesBand + i] = floatToBf16(1.0f);
-    }
-    OpBuilder::InsertionGuard guard(rw);
-    if (Operation *parentDef = c.scale.parent.getDefiningOp()) {
-        rw.setInsertionPointAfter(parentDef);
-    }
-    Value wsCombined = arith::ConstantOp::create(
-        rw, loc,
-        DenseElementsAttr::getFromRawBuffer(
-            RankedTensorType::get({wsRows, paddedN}, bf16),
-            ArrayRef<char>((char *)wsFull.data(), wsFull.size() * 2)
-        )
+    auto zero = rw.getIndexAttr(0), one = rw.getIndexAttr(1);
+    return tensor::ExtractSliceOp::create(
+        rw, loc, tileTy, c.parent, ArrayRef<OpFoldResult>{zero, zero, c.offN},
+        ArrayRef<OpFoldResult>{rw.getIndexAttr(nB), one, rw.getIndexAttr(tn)},
+        ArrayRef<OpFoldResult>{one, one, one}
     );
-    out = WscaleTable{wsCombined, paddedTn, wsRows};
-    return success();
 }
 
 // x replicated into the drain lanes ([K] -> [K, kMqmmDrain]), built once next
@@ -664,48 +497,45 @@ Value buildLaneReplicatedX(PatternRewriter &rw, Location loc, Value x, int64_t K
     return op.getOutput();
 }
 
-// The per-tile MQMM op at the matmul's position: wscale slice, scratch, a
-// zero-padded init for ragged tiles, and the slice back to the tile width.
+// The per-tile MQMM op at the matmul's position: the scale/zp windows,
+// scratch, and (zp mode) the sign lanes the xsum is accumulated against.
 Value buildTileResult(
-    linalg::BatchMatmulOp srcOp, const MqmmChain &c, const WscaleTable &table, Value xRep,
-    PatternRewriter &rw, Location loc, Type bf16
+    linalg::BatchMatmulOp srcOp, const MqmmChain &c, Value xRep, PatternRewriter &rw, Location loc,
+    Type bf16
 ) {
     rw.setInsertionPoint(srcOp);
-    auto one = rw.getIndexAttr(1);
-    Value wsTile = tensor::ExtractSliceOp::create(
-        rw, loc, table.wsCombined, ArrayRef<OpFoldResult>{rw.getIndexAttr(0), c.wq.offN},
-        ArrayRef<OpFoldResult>{rw.getIndexAttr(table.wsRows), rw.getIndexAttr(table.paddedTn)},
-        ArrayRef<OpFoldResult>{one, one}
-    );
-    const int64_t scrSize = c.hasZp ? 2 * c.nB * table.paddedTn + 8 * c.nB : c.nB * table.paddedTn;
+    Value scale = buildOperandTile(rw, loc, c.scale, c.nB, c.tn);
+    Value zp, zpSign;
+    if (c.hasZp) {
+        zp = buildOperandTile(rw, loc, *c.zp, c.nB, c.tn);
+        // An integer zero point is read as the expand_weights bias -zp, which
+        // the dequant's other users (e.g. the prefill exports) store too.
+        double sign = -1.0;
+        if (!c.zp->splat && c.zp->elemType().isInteger()) {
+            if (auto bias = buildReductionDimBias(loc, scale, zp, rw, c.dq, c.tn);
+                succeeded(bias)) {
+                zp = *bias;
+                sign = 1.0;
+            }
+            else {
+                LLVM_DEBUG(
+                    llvm::dbgs() << "MQMM: no -zp bias for " << srcOp.getLoc()
+                                 << ", reading the raw zero point (not shared with prefill)\n"
+                );
+            }
+        }
+        auto signTy = RankedTensorType::get({kMqmmDrain}, bf16);
+        zpSign = arith::ConstantOp::create(
+            rw, loc, DenseElementsAttr::get(signTy, rw.getFloatAttr(bf16, sign))
+        );
+    }
+    const int64_t scrSize = c.hasZp ? 2 * c.nB * c.tn + kMqmmDrain * c.nB : c.nB * c.tn;
     Value scratch = tensor::EmptyOp::create(rw, loc, ArrayRef<int64_t>{scrSize}, bf16);
-    // A tile narrower than a whole group computes into a wider zero-filled
-    // destination; the extra columns are dropped from the result.
-    Value init = srcOp.getOutputs()[0];
-    auto initType = cast<RankedTensorType>(init.getType());
-    if (table.paddedTn != c.tn) {
-        SmallVector<int64_t> paddedShape(initType.getShape());
-        paddedShape.back() = table.paddedTn;
-        Value paddedInit = tensor::EmptyOp::create(rw, loc, paddedShape, initType.getElementType());
-        // torq_hl (not linalg) fill: a new linalg op would fail
-        // legalization here and roll the whole rewrite back.
-        init = torq_hl::FillOp::create(rw, loc, paddedInit.getType(), paddedInit, 0).getOutput();
-    }
-
-    auto mqmm = torq_hl::MixedQuantMatMulOp::create(
-        rw, loc, init.getType(), init, c.B, xRep, c.wqV, wsTile, scratch
-    );
-
-    Value result = mqmm->getResult(0);
-    if (table.paddedTn != c.tn) {
-        SmallVector<OpFoldResult> offsets(initType.getRank(), rw.getIndexAttr(0));
-        SmallVector<OpFoldResult> strides(initType.getRank(), rw.getIndexAttr(1));
-        SmallVector<OpFoldResult> sizes;
-        for (int64_t dim : initType.getShape())
-            sizes.push_back(rw.getIndexAttr(dim));
-        result = tensor::ExtractSliceOp::create(rw, loc, result, offsets, sizes, strides);
-    }
-    return result;
+    return torq_hl::MixedQuantMatMulOp::create(
+               rw, loc, srcOp.getOutputs()[0].getType(), srcOp.getOutputs()[0], c.B, xRep, c.wqV,
+               scale, scratch, zp, zpSign
+    )
+        ->getResult(0);
 }
 
 struct MixedQuantMatmulRewrite final : public OpRewritePattern<linalg::BatchMatmulOp> {
@@ -741,13 +571,12 @@ struct MixedQuantMatmulRewrite final : public OpRewritePattern<linalg::BatchMatm
             markFuseGroupBackward(srcOp.getResult(0), {c.x}, rw, id);
             return success();
         }
+        // The kernel reads the scale/zp rows in whole drain groups.
+        if (c.tn % kMqmmDrain != 0)
+            return rw.notifyMatchFailure(srcOp, "tile width is not a multiple of the drain width");
         auto bf16 = rw.getBF16Type();
-
-        WscaleTable table;
-        if (failed(buildWscaleTable(srcOp, c, rw, loc, bf16, table)))
-            return failure();
         Value xRep = buildLaneReplicatedX(rw, loc, c.x, c.K, bf16);
-        Value result = buildTileResult(srcOp, c, table, xRep, rw, loc, bf16);
+        Value result = buildTileResult(srcOp, c, xRep, rw, loc, bf16);
         rw.replaceOp(srcOp, result);
         return success();
     }
