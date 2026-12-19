@@ -258,6 +258,23 @@ def tile_loop_step(torq_compiler, tmp_path, model, hw, extra_flags, extent):
     return int(steps[-1])
 
 
+@pytest.mark.ci
+def test_scalar_bias_does_not_increase_conv_tile_count(torq_compiler, tmp_path):
+    # Growing width first picks 1x320 and leaves height at 1; relocation avoidance
+    # then cuts width to 216, producing 18 copies of the fused kernels. A 6x214
+    # tile fits without relocation and needs only three copies.
+    model = MODELS_DIR / "tosa_ops" / "conv_s2_dw_w_subview-bf16.mlir"
+    step = tile_loop_step(
+        torq_compiler, tmp_path, model, "SL2610",
+        ["--torq-disable-host", "--torq-disable-css", "--torq-disable-slicing=true"], 640,
+    )
+    assert step >= 214, f"expected at most three width tiles, got step {step}"
+    # The width alone does not detect height tiling; the duplicated kernels make
+    # the 18-tile model exceed this bound even though its width step is 216.
+    size = (tmp_path / "model.vmfb").stat().st_size
+    assert size < 65_000, f"unexpectedly large model: {size} bytes"
+
+
 # The resnet50 conv5_block2_1_conv layer: 4 tiles of 128 output channels relocate a buffer
 # on SL2610, and the only relocation-free tile within the budget has 103 channels.
 CHANNEL_MODEL = MODELS_DIR / "tiling" / "resnet50-conv5-block2-1-conv-i8.mlir"

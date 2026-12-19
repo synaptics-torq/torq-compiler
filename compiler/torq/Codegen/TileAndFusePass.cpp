@@ -4,6 +4,30 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+// Tile and fuse selects tiles that fit in slice-local LRAM while keeping useful
+// producer/consumer chains together. It visits consumers before producers, so a
+// tiled consumer can pull its producers into the same loop instead of writing
+// their full intermediate tensors to external memory.
+//
+// For each candidate root, the pass:
+// 1. Checks whether the root needs tiling and discovers the producers eligible
+//    for fusion, including operations that must stay together as a pattern.
+// 2. Determines tileable dimensions, minimum sizes and alignment constraints.
+//    It probes candidate tiles by lowering a temporary copy and planning its
+//    LRAM allocations, including the tile's fused producers and live inputs.
+// 3. If the full tile does not fit, shrinks dimensions until one does, then
+//    grows them back by searching for larger fitting sizes. The search compares
+//    applicable strategies; it is heuristic, not a global optimum.
+// 4. Weighs relocation-free alternatives against the extra tiles they require,
+//    and validates the selected tile at its positions when enabled. Relocation
+//    saves LRAM by storing a buffer to external memory and loading it back.
+// 5. Tiles the original operation and fuses the producers that are legal for
+//    the chosen tile. Producers left live for other users are considered later.
+//
+// The probe is deliberately conservative, so a rejected tile is not proof that
+// the real lowering cannot place it. If even the minimum probe tile does not
+// fit, the pass leaves the final placement decision to the real pipeline.
+
 #include "MatmulTilingHeuristics.h"
 #include "PassesDetail.h"
 #include "TileAndFuseUtils.h"
@@ -2678,38 +2702,79 @@ TileFit TileAndFusePass::fitTileToMemoryWithOrder(
         }
     }
 
-    // Grow-back pass: binary-search every shrunk domain up to the largest fitting
-    // tile, walking tilingOrder in reverse. Under desc-size ordering that grows
-    // the smallest domain first, landing near the maximum Tm*Tn (minimum tile
-    // count); sizes only grow here, so a single reverse sweep is a fixpoint.
-    // Preserve the legacy grow-back boundary for non-matmul tiles, particularly
-    // conv/pool fallback: only revisit domains through the last one shrunk in
-    // the successful pass. Matmuls also revisit the first pass's N floor.
+    // Both grow-back orders start from the same fitting tile left by shrinkPass.
+    // Preserve the legacy boundary for non-matmul tiles: only domains through the
+    // last one shrunk are eligible. Matmuls also revisit the first pass's N floor.
     if (isMatmulTile)
         growBackEnd = tilingInfo.tilingOrder.size();
     auto growBackDomains = tilingInfo.tilingOrder.getArrayRef().take_front(growBackEnd);
-    for (int64_t domain : llvm::reverse(growBackDomains)) {
-        if (iterDomainSizes[domain] == 1)
-            continue;
-        if (getConstantIntValue(sizes[domain]) == iterDomainSizes[domain])
-            continue;
+    SmallVector<OpFoldResult> minimumSizes(sizes.begin(), sizes.end());
+    // Fails if a probe breaks while growing. Otherwise returns whether the final
+    // re-probe confirms that the grown tile fits.
+    auto growTile = [&](MutableArrayRef<OpFoldResult> candidate,
+                        ArrayRef<int64_t> order) -> FailureOr<bool> {
+        for (int64_t domain : order) {
+            if (iterDomainSizes[domain] == 1 ||
+                getConstantIntValue(candidate[domain]) == iterDomainSizes[domain])
+                continue;
 
-        int64_t fittingSize = *getConstantIntValue(sizes[domain]);
-        int64_t maxFactor = div_ceil(iterDomainSizes[domain], fittingSize);
-        sizes[domain] = rewriter.getIndexAttr(iterDomainSizes[domain]);
-        tileFits = probeTileFits(*moduleOp, tilingInfo, offsets, sizes);
-        if (failed(tileFits))
-            return TileFit::ProbeFail;
-        if (*tileFits)
-            continue;
+            int64_t fittingSize = *getConstantIntValue(candidate[domain]);
+            int64_t maxFactor = div_ceil(iterDomainSizes[domain], fittingSize);
+            candidate[domain] = rewriter.getIndexAttr(iterDomainSizes[domain]);
+            FailureOr<bool> fits = probeTileFits(*moduleOp, tilingInfo, offsets, candidate);
+            if (failed(fits))
+                return failure();
+            if (*fits)
+                continue;
 
-        // The full domain failed, while the pre-growth size fits. Bound the
-        // search by that known fitting size instead of starting over at 1.
-        if (failed(searchTileSizeForDim(
-                rewriter, *moduleOp, tilingInfo, offsets, sizes, domain, iterDomainSizes[domain],
-                /*minFactor=*/1, maxFactor
-            )))
-            return TileFit::ProbeFail;
+            if (failed(searchTileSizeForDim(
+                    rewriter, *moduleOp, tilingInfo, offsets, candidate, domain,
+                    iterDomainSizes[domain], /*minFactor=*/1, maxFactor
+                )))
+                return failure();
+        }
+        // The last search probe may have tested a different size. Restore the
+        // selected tile's relocation count for the caller, including cache hits.
+        FailureOr<bool> fits = probeTileFits(*moduleOp, tilingInfo, offsets, candidate);
+        return succeeded(fits) && *fits;
+    };
+
+    // Here the final re-probe only restores the relocation count: keep the grown
+    // tile even if the re-probe can't confirm it.
+    SmallVector<int64_t> reverseOrder(llvm::reverse(growBackDomains));
+    if (failed(growTile(sizes, reverseOrder)))
+        return TileFit::ProbeFail;
+
+    // Growing dimensions one at a time is order-dependent: a wider tile may fit only
+    // by relocating, then prevent the height from growing. For example, 1x320 tiles
+    // can relocate and need 12 iterations while 6x214 tiles fit without relocation
+    // and need only 3. Retry in the opposite order from the original fitting tile
+    // before the relocation-free search cuts the first candidate into even more tiles.
+    //
+    // Limit the extra probes to substantial relocations with multiple shrunk domains.
+    // Keep matmul's tuned order and honor the options that disable relocation avoidance.
+    int64_t relocated = lastFitRelocatedBytes_;
+    auto shrunkDomains = llvm::count_if(growBackDomains, [&](int64_t domain) {
+        return getConstantIntValue(minimumSizes[domain]) != iterDomainSizes[domain];
+    });
+    if (!isMatmulTile && clProbeAvoidRelocation && clProbeRelocationMaxTileGrowth > 0 &&
+        relocated >= clProbeRelocationMinBytes && relocated > 0 && shrunkDomains > 1) {
+        SmallVector<OpFoldResult> alternative(minimumSizes);
+        // The retry probes tiles the first growth never tried. If one of them
+        // breaks the probe, keep the tile found above instead of leaving the op
+        // untiled.
+        FailureOr<bool> alternativeFits = growTile(alternative, growBackDomains);
+        // Do not exchange fewer tiles for more relocated bytes. Equal tile counts
+        // keep the existing choice, including its established alignment preferences.
+        if (succeeded(alternativeFits) && *alternativeFits && lastFitRelocatedBytes_ <= relocated &&
+            countTiles(TileFit::FitsShrunk, alternative, tilingInfo, iterDomainSizes) <
+                countTiles(TileFit::FitsShrunk, sizes, tilingInfo, iterDomainSizes)) {
+            llvm::copy(alternative, sizes.begin());
+        }
+        else {
+            // searchTile consumes the relocation count of whichever tile we keep.
+            lastFitRelocatedBytes_ = relocated;
+        }
     }
 
     return TileFit::FitsShrunk;
