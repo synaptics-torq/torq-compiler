@@ -249,6 +249,21 @@ def _make_depthwise_16x16(weights, channels):
     return g.export(y)
 
 
+def _make_f32_conv_activation(activation, channels=16, width=64):
+    """An f32 1x3 SAME conv with a bias, then Relu or Clip(-1, 1), for --torq-convert-dtypes."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=22)
+    shape = [1, channels, 1, width]
+    x = g.input("x", F32, shape)
+    weights = rng.standard_normal([channels, channels, 1, 3]) / np.sqrt(channels * 3)
+    bias = rng.standard_normal([channels]) * 0.5
+    y = g.op("Conv", x, g.const(weights, F32), g.const(bias, F32), dilations=[1, 1], group=1,
+             kernel_shape=[1, 3], pads=[0, 1, 0, 1], strides=[1, 1])
+    if activation == "relu":
+        return g.export(g.op("Relu", y, dtype=F32, shape=shape))
+    return g.export(g.op("Clip", y, g.const(-1.0, F32), g.const(1.0, F32), dtype=F32, shape=shape))
+
+
 # Conv attributes as the original models spelled them out.
 _CONV_3X3_ATTRS = {"auto_pad": "NOTSET", "dilations": [1, 1], "kernel_shape": [3, 3],
                "pads": [1, 1, 1, 1]}
@@ -690,6 +705,10 @@ CASES = {
     "depthwise_conv2d_bf16_2x5x5_pad2_2x16x16": partial(_make_depthwise_16x16, _DW_5X5_WEIGHTS, 2),
     "depthwise_conv2d_bf16_4x3x3_pad1_4x16x16": partial(_make_depthwise_16x16, _DW_3X3_WEIGHTS, 4),
     "depthwise_conv2d_bf16_4x5x5_pad2_4x16x16": partial(_make_depthwise_16x16, _DW_5X5_WEIGHTS, 4),
+    # f32 conv -> activation converted to bf16: the activation arrives as its own bf16 generic
+    # after the conv, which the float fusion must not fold into the bias and erase.
+    "conv2d_f32_16x16x1x3_relu_16x1x64": partial(_make_f32_conv_activation, "relu"),
+    "conv2d_f32_16x16x1x3_clip_m1_1_16x1x64": partial(_make_f32_conv_activation, "clip"),
 }
 
 CONFIG = {
@@ -763,5 +782,25 @@ CONFIG = {
     # memory, so fill it with NaN to fail when the row is not written.
     "depthwise_conv2d_bf16_8x3x1_stride2x2_pad0_8x512x1024": {
         "runtime_options": ["--torq_fill_memory=0xff"],
+    },
+    # bf16 output: unit inputs keep the Clip(-1, 1) range meaningful, and near-zero outputs are
+    # judged by the absolute gate, about one bf16 ULP of the output range.
+    "conv2d_f32_16x16x1x3_relu_16x1x64": {
+        "compiler_options": [
+            "--torq-disable-host", "--torq-disable-css", "--torq-convert-dtypes",
+            "--torq-convert-io-dtype",
+        ],
+        "reference": "onnx_fp32_reference_results",
+        "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
+    },
+    "conv2d_f32_16x16x1x3_clip_m1_1_16x1x64": {
+        "compiler_options": [
+            "--torq-disable-host", "--torq-disable-css", "--torq-convert-dtypes",
+            "--torq-convert-io-dtype",
+        ],
+        "reference": "onnx_fp32_reference_results",
+        "input_range": [-1, 1],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.01},
     },
 }
