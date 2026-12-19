@@ -756,6 +756,43 @@ func.func @main(%lhs: {input_type}, %rhs: {rhs_type}) -> {output_type} {{
 
 
 @pytest.mark.ci
+# A splat holds a single value: it must reach the kernel as a scalar, not as a broadcast tensor.
+@pytest.mark.parametrize("body, dtype, value", [
+    ("arith.addi", "i32", "3"),
+    ("arith.muli", "i32", "3"),
+    ("arith.addf", "bf16", "1.500000e+00"),
+    ("arith.mulf", "bf16", "1.500000e+00"),
+])
+def test_splat_operand_becomes_scalar(torq_compiler, tmp_path, body, dtype, value):
+    output_type = f"tensor<1x32x8x16x{dtype}>"
+    rhs_type = f"tensor<1x32x1x1x{dtype}>"
+    module = f"""
+func.func @main(%lhs: {output_type}) -> {output_type} {{
+  %rhs = arith.constant dense<{value}> : {rhs_type}
+  %empty = tensor.empty() : {output_type}
+  %result = linalg.generic {{indexing_maps = [
+      affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>,
+      affine_map<(d0, d1, d2, d3) -> (d0, d1, 0, 0)>,
+      affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>],
+      iterator_types = ["parallel", "parallel", "parallel", "parallel"]}}
+      ins(%lhs, %rhs : {output_type}, {rhs_type}) outs(%empty : {output_type}) {{
+  ^bb0(%left: {dtype}, %right: {dtype}, %init: {dtype}):
+    %v = {body} %left, %right : {dtype}
+    linalg.yield %v : {dtype}
+  }} -> {output_type}
+  return %result : {output_type}
+}}
+"""
+    result = run_optimize_pass_standalone(
+        torq_compiler, tmp_path, module,
+        "torq-optimize-linalg-for-torq,torq-broadcast-elementwise-inputs",
+    )
+    assert re.search(rf"arith.constant dense<{re.escape(value)}> : tensor<1x{dtype}>", result), result
+    assert "broadcasted = true" not in result, result
+    assert rhs_type not in result, result
+
+
+@pytest.mark.ci
 # x + 0 and x - 0 are x, on floats too (the sign of zero is ignored).
 @pytest.mark.parametrize("body, dtype, zero, zero_first, folded", [
     ("arith.addi", "i32", "0", False, True),

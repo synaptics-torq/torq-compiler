@@ -1240,6 +1240,8 @@ bool foldBackwardRescale(Value &value, ScaleInfo &scaleInfo) {
             if (auto blockArg = dyn_cast<BlockArgument>(shiftVal)) {
                 shiftVal = shiftGen.getDpsInputOperand(blockArg.getArgNumber())->get();
             }
+            // The constant may have been broadcast to the shape of the op.
+            shiftVal = lookThroughBroadcastCopies(shiftVal);
             // Try scalar constant first, then dense splat tensor constant
             // (e.g. arith.constant dense<15> : tensor<1x1x1x1xi32>).
             std::optional<int64_t> maybeC = getConstIntValue(shiftVal);

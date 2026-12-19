@@ -117,15 +117,19 @@ class RewriteIfScalarConstantPattern : public OpRewritePattern<linalg::GenericOp
     using OpRewritePattern::OpRewritePattern;
     // Rewrites a multi dimensional scalar value passed to a linalg genericOp as single dim scalar
     // Ex: tensor<1x1x1xbf16> -> tensor<1xbf16>
+    // A splat constant holds one value too, so it is rewritten the same way and never broadcast:
+    // Ex: dense<0> : tensor<1x32x1x1xi32> -> dense<0> : tensor<1xi32>
     // While doing this any linalg iteration map has to be changed. Since the input is multi
     // dimensional with 1x1x1 or similar shape the indexing map will have affine dim expressions
     // like (d0, d1, d2) -> (d0, d1, d2) or (d0, d1, d2) -> (d0, d1, 0) etc. After the rewrite the
     // indexing map has to be changed to (d0, d1, d2) -> (0)
     LogicalResult rewriteIfScalarConstant(
-        linalg::GenericOp gOp, OpOperand &operand, PatternRewriter &rewriter
+        linalg::GenericOp gOp, OpOperand &operand, bool allowSplat, PatternRewriter &rewriter
     ) const {
         auto denseAttr = returnDenseElementAttr(operand.get());
-        if (!denseAttr || denseAttr.getType().getRank() == 1 || denseAttr.getNumElements() != 1) {
+        if (!denseAttr ||
+            (denseAttr.getNumElements() != 1 && !(allowSplat && denseAttr.isSplat())) ||
+            (denseAttr.getType().getRank() == 1 && denseAttr.getNumElements() == 1)) {
             return failure();
         }
 
@@ -140,8 +144,10 @@ class RewriteIfScalarConstantPattern : public OpRewritePattern<linalg::GenericOp
         auto elementType = type.getElementType();
         auto newType = RankedTensorType::get({1}, elementType);
         auto loc = operand.get().getLoc();
-        auto newConst =
-            arith::ConstantOp::create(rewriter, loc, newType, denseAttr.reshape(newType));
+        auto newConst = arith::ConstantOp::create(
+            rewriter, loc, newType,
+            DenseElementsAttr::get(newType, denseAttr.getSplatValue<Attribute>())
+        );
 
         auto opIdx = operand.getOperandNumber();
         auto itrMap = gOp.getIndexingMapsArray();
@@ -178,9 +184,11 @@ class RewriteIfScalarConstantPattern : public OpRewritePattern<linalg::GenericOp
         }
 
         // Only handle elementwise binary ops for now, we can add more ops later if needed
+        // Other ops (e.g. dequantization) may rely on the shape of their splat operands.
+        bool allowSplat = getElementwiseBinaryOp(srcOp, true) != nullptr;
         bool changed = false;
         for (auto operand : srcOp.getDpsInputOperands()) {
-            if (succeeded(rewriteIfScalarConstant(srcOp, *operand, rewriter))) {
+            if (succeeded(rewriteIfScalarConstant(srcOp, *operand, allowSplat, rewriter))) {
                 changed = true;
             }
         }

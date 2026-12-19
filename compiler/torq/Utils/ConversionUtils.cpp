@@ -107,6 +107,26 @@ static Value getMatchingDpsInput(linalg::GenericOp op, Value val) {
     return nullptr;
 }
 
+// Looks through pure copies/broadcasts (linalg.broadcast or a linalg.generic that only yields its
+// input), which replicate the elements of their source without changing their values.
+Value lookThroughBroadcastCopies(Value val) {
+    while (true) {
+        if (auto broadcast = val.getDefiningOp<linalg::BroadcastOp>()) {
+            val = broadcast.getInput();
+            continue;
+        }
+        auto generic = val.getDefiningOp<linalg::GenericOp>();
+        if (!generic || generic.getNumDpsInputs() != 1 || generic.getNumDpsInits() != 1 ||
+            generic.getNumResults() != 1 || generic.getNumLoops() != generic.getNumParallelLoops())
+            return val;
+        auto yield = dyn_cast<linalg::YieldOp>(generic.getBody()->getTerminator());
+        if (!yield || yield.getNumOperands() != 1 ||
+            yield.getOperand(0) != generic.getBody()->getArgument(0))
+            return val;
+        val = generic.getDpsInputs()[0];
+    }
+}
+
 std::optional<llvm::APFloat>
 traceToConstFloat(linalg::GenericOp op, Value val, SplatPolicy policy) {
     assert(
@@ -129,7 +149,7 @@ traceToConstFloat(linalg::GenericOp op, Value val, SplatPolicy policy) {
     if (Value input = getMatchingDpsInput(op, val)) {
         return traceToConstFloat(op, input, policy);
     }
-    auto constOp = val.getDefiningOp<arith::ConstantOp>();
+    auto constOp = lookThroughBroadcastCopies(val).getDefiningOp<arith::ConstantOp>();
     if (!constOp) {
         return std::nullopt;
     }
@@ -147,7 +167,7 @@ std::optional<int64_t> traceToConstInt(linalg::GenericOp op, Value val, SplatPol
     if (Value input = getMatchingDpsInput(op, val)) {
         val = input;
     }
-    auto constOp = val.getDefiningOp<arith::ConstantOp>();
+    auto constOp = lookThroughBroadcastCopies(val).getDefiningOp<arith::ConstantOp>();
     if (!constOp) {
         return std::nullopt;
     }

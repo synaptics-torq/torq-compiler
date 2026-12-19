@@ -265,6 +265,10 @@ std::pair<int32_t, int32_t> getDTypeRange(Type type);
 /// Returns true and writes \p out on success; returns false otherwise.
 bool extractBF16ConstantValue(Value v, double &out);
 
+/// Looks through pure copies/broadcasts (linalg.broadcast or a linalg.generic that only yields
+/// its input) and returns the value they replicate.
+Value lookThroughBroadcastCopies(Value val);
+
 /// Which dense splat constants qualify as a scalar.
 enum class SplatPolicy { Any, SingleElement };
 

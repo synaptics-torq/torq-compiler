@@ -62,7 +62,9 @@ def test_broadcast_region_kept_when_disabled(torq_compiler, tmp_path):
     # Guards the case: without the table it is the broadcast multiply the pattern has to match.
     dump = dispatch_after_optimize(torq_compiler, tmp_path, "--torq-disable-precalc-i8-table")
     assert "arith.muli" in dump, dump
-    assert "affine_map<(d0, d1, d2, d3) -> (d0, 0, 0, d3)>" in dump, dump
+    assert "affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, 0)>" in dump, dump
+    # The uniform gamma is a splat, read as a scalar.
+    assert "affine_map<(d0, d1, d2, d3) -> (0)>" in dump, dump
 
 
 # Inline regions on an i8 activation, run through OptimizeLinalgForTorq with iree-opt: a

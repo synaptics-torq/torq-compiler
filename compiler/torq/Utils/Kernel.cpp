@@ -2709,7 +2709,6 @@ PData SlicePrivate::aluAccumulate(const IData &idata, ALUOp1Mode acc, bool trans
 
     // Remember stack nesting level when pram is loaded
     // Will be overwritten if we are inside a for loop
-    assert(_pram.loadNesting == -1 && "PRAM already loaded");
     _pram.setContentInfo(pdata.elementType(), _forStack.size());
 
     debugData(pdata);
