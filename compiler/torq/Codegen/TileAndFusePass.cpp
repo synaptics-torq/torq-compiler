@@ -4692,9 +4692,11 @@ bool TileAndFusePass::hasSharedWeightTile(TilingInterface tiOp) const {
     if (!sharedWeightTiles_ || sharedWeightTiles_->record)
         return false;
     // Its own operands only: a producer that reads the weight is checked on its own, so an op
-    // that fits is not made the root of a tile loop it would not otherwise have.
+    // that fits is not made the root of a tile loop it would not otherwise have. A weight shared
+    // whole needs no loop either.
     return llvm::any_of(getWeightOperands(tiOp, [](Operation *) { return false; }), [&](auto &w) {
-        return sharedWeightTiles_->tiles.contains(w.key);
+        auto it = sharedWeightTiles_->tiles.find(w.key);
+        return it != sharedWeightTiles_->tiles.end() && it->second != w.shape;
     });
 }
 
@@ -4944,13 +4946,14 @@ void TileAndFusePass::tileAndFuse(
         );
 
     // Share the weight tiles with the other exports of the executable: the first export records
-    // the tile of each weight it reads (below, once tiled), the others take that tile if it fits,
-    // also when they would not tile the op at all. The first export, the largest size, can have
-    // fitted a matmul against the whole LRAM where a smaller size keeps the streaming budget: an
-    // export checks the tile against its own budget first, and takes the budget the tile was
-    // fitted with only if it does not fit in its own. An export that keeps its own tile stores
-    // its own pieces of the weight, nothing worse, but warns, here or after the tiling (see
-    // shareWeightTiles).
+    // the tile of each weight it reads (below, once tiled), or its whole shape when it leaves the
+    // op untiled (only the op's own operands then, not those of other members of its pattern fuse
+    // group). The others take that tile if it fits, also when they would not tile the op at all.
+    // The first export, the largest size, can have fitted a matmul against the whole LRAM where a
+    // smaller size keeps the streaming budget: an export checks the tile against its own budget
+    // first, and takes the budget the tile was fitted with only if it does not fit in its own. An
+    // export that keeps its own tile stores its own pieces of the weight, nothing worse, but warns,
+    // here or after the tiling (see shareWeightTiles).
     bool checkSharedTiles = sharedWeightTiles_;
     if (sharedWeightTiles_ && !sharedWeightTiles_->record) {
         int ownBudget = tileBudgetPercent_;
@@ -5007,14 +5010,18 @@ void TileAndFusePass::tileAndFuse(
         LLVM_DEBUG(assert(false));
         return;
 
-    // FIXME: this should be an assert. An untiled op that does not fit in memory
-    // cannot fit as a single tile either. It still fires because Conv2dConvert
-    // calls foldBackwardPadding when convertToInterleaved fails, after marking
-    // has already returned. Fix that, then drop this case.
+    // A matmul that needsTiling checked against the smaller matmul budget can fit untiled
+    // when finishTileFit refits it against the whole LRAM. FIXME: other ops should not get
+    // here (an untiled op that does not fit cannot fit as a single tile either), but they do
+    // because Conv2dConvert calls foldBackwardPadding when convertToInterleaved fails, after
+    // marking has already returned. Fix that, then keep this case for the matmul refit only.
     // $ pytest
     // tests/test_keras_app.py::test_keras_app_tflite_torq[layer_inceptionv3_conv2d_13-sim-xxx-v4]
     // --torq-chips=xxx-v4
     case TileFit::FitsUnchanged:
+        // Record the whole weights, so the other exports keep them whole too.
+        if (checkSharedTiles)
+            shareWeightTiles(tiOp, {}, iterDomainSizes);
         return;
 
     case TileFit::NoFit:
@@ -5033,9 +5040,12 @@ void TileAndFusePass::tileAndFuse(
     // The fit can settle on the whole iteration domain, when the needs-tiling
     // check counts more live memory than the tile probe does. Tiling to the full
     // domain makes nothing smaller and only splits the pattern fuse group, so
-    // keep the op untiled as FitsUnchanged does.
-    if (llvm::equal(tileSizes, iterDomainSizes))
+    // keep the op untiled, and record its whole weights, as FitsUnchanged does.
+    if (llvm::equal(tileSizes, iterDomainSizes)) {
+        if (checkSharedTiles)
+            shareWeightTiles(tiOp, {}, iterDomainSizes);
         return;
+    }
 
     LLVM_DEBUG({
         llvm::dbgs() << "  iteration sizes: ";

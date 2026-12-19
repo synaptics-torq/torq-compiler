@@ -144,40 +144,55 @@ def _resource(rng, shape, dtype):
     return "0x08000000" + data.hex().upper()
 
 
+_META = ('torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, '
+         'torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "2.14.1"')
+
+
+class _OnnxModule:
+    """Builds an ONNX-dialect module with seeded int4 weights, as the importer emits them."""
+
+    def __init__(self):
+        self.rng = np.random.default_rng(0)
+        self.ops, self.resources = [], []
+
+    def constant(self, name, shape, dtype):
+        vtype = f"!torch.vtensor<[{','.join(map(str, shape))}],{dtype}>"
+        self.resources.append(f'      {name}: "{_resource(self.rng, shape, dtype)}"')
+        self.ops.append(f'    %{name} = torch.operator "onnx.Constant"() {{torch.onnx.value = dense_resource<{name}> : '
+                        f'tensor<{"x".join(map(str, shape))}x{dtype}>}} : () -> {vtype}')
+        return vtype
+
+    def weight(self, name, k, n):
+        q = self.constant(f"{name}_q", (k, n), "si4")
+        s = self.constant(f"{name}_s", (k // QBLOCK, n), "bf16")
+        z = self.constant(f"{name}_z", (k // QBLOCK, n), "si4")
+        self.ops.append(f'    %{name} = torch.operator "onnx.DequantizeLinear"(%{name}_q, %{name}_s, %{name}_z) '
+                        f'{{torch.onnx.axis = 0 : si64, torch.onnx.block_size = {QBLOCK} : si64}} : '
+                        f'({q}, {s}, {z}) -> !torch.vtensor<[{k},{n}],bf16>')
+
+    def text(self, arg, results):
+        types = ", ".join(t for _, t in results)
+        values = ", ".join(f"%{v}" for v, _ in results)
+        return "\n".join(["module {", f"  func.func @main(%x: {arg}) -> ({types}) attributes {{{_META}}} {{",
+                          *self.ops, f"    return {values} : {types}", "  }", "}", "{-#", "  dialect_resources: {",
+                          "    builtin: {", ",\n".join(self.resources), "    }", "  }", "#-}", ""])
+
+
 def _gemma_mlp():
-    rng = np.random.default_rng(0)
-    ops, resources = [], []
-
-    def weight(name, k, n):
-        types = {}
-        for part, shape, dtype in (("q", (k, n), "si4"), ("s", (k // QBLOCK, n), "bf16"),
-                                   ("z", (k // QBLOCK, n), "si4")):
-            res = f"{name}_{part}"
-            types[part] = f"!torch.vtensor<[{shape[0]},{shape[1]}],{dtype}>"
-            resources.append(f'      {res}: "{_resource(rng, shape, dtype)}"')
-            ops.append(f'    %{res} = torch.operator "onnx.Constant"() {{torch.onnx.value = dense_resource<{res}> : '
-                       f'tensor<{shape[0]}x{shape[1]}x{dtype}>}} : () -> {types[part]}')
-        ops.append(f'    %{name} = torch.operator "onnx.DequantizeLinear"(%{name}_q, %{name}_s, %{name}_z) '
-                   f'{{torch.onnx.axis = 0 : si64, torch.onnx.block_size = {QBLOCK} : si64}} : '
-                   f'({types["q"]}, {types["s"]}, {types["z"]}) -> !torch.vtensor<[{k},{n}],bf16>')
-
-    weight("gate", D, FF)
-    weight("up", D, FF)
-    weight("down", FF, D)
+    m = _OnnxModule()
+    m.weight("gate", D, FF)
+    m.weight("up", D, FF)
+    m.weight("down", FF, D)
     x, h = f"!torch.vtensor<[1,?,{D}],bf16>", f"!torch.vtensor<[1,?,{FF}],bf16>"
     w_in, w_out = f"!torch.vtensor<[{D},{FF}],bf16>", f"!torch.vtensor<[{FF},{D}],bf16>"
-    ops += [
+    m.ops += [
         f'    %g = torch.operator "onnx.MatMul"(%x, %gate) : ({x}, {w_in}) -> {h}',
         f'    %u = torch.operator "onnx.MatMul"(%x, %up) : ({x}, {w_in}) -> {h}',
         f'    %a = torch.operator "onnx.Gelu"(%g) {{torch.onnx.approximate = "tanh"}} : ({h}) -> {h}',
         f'    %m = torch.operator "onnx.Mul"(%a, %u) : ({h}, {h}) -> {h}',
         f'    %y = torch.operator "onnx.MatMul"(%m, %down) : ({h}, {w_out}) -> {x}',
     ]
-    meta = ('torch.onnx_meta.ir_version = 10 : si64, torch.onnx_meta.opset_version = 22 : si64, '
-            'torch.onnx_meta.producer_name = "pytorch", torch.onnx_meta.producer_version = "2.14.1"')
-    return "\n".join(["module {", f"  func.func @main(%x: {x}) -> {x} attributes {{{meta}}} {{", *ops,
-                      f"    return %y : {x}", "  }", "}", "{-#", "  dialect_resources: {", "    builtin: {",
-                      ",\n".join(resources), "    }", "  }", "#-}", ""])
+    return m.text(x, [("y", x)])
 
 
 @pytest.mark.ci
@@ -196,3 +211,49 @@ def test_shared_weight_tile_skips_the_producer_refit(torq_compiler, runtime_hw_t
     )
     # The down projection's column loops, in both exports.
     assert re.findall(rf"to %c{D} step %c(\d+)", result.stderr) == ["64", "64"]
+
+
+# Consider an attention input projection: Q, K and V matmuls with int4 weights and a bias each. The
+# largest size reads the K and V weights whole, while a smaller size would tile them. It must keep
+# them whole too, or each would store its own pieces next to the whole weights.
+
+QD, KVD = 896, 128
+
+
+def _whole_weight_qkv():
+    m = _OnnxModule()
+    x = f"!torch.vtensor<[1,?,{QD}],bf16>"
+    results = []
+    for name, n in (("q", QD), ("k", KVD), ("v", KVD)):
+        m.weight(name, QD, n)
+        bias = m.constant(f"{name}_b", (n,), "bf16")
+        y = f"!torch.vtensor<[1,?,{n}],bf16>"
+        m.ops += [
+            f'    %{name}_mm = torch.operator "onnx.MatMul"(%x, %{name}) : ({x}, !torch.vtensor<[{QD},{n}],bf16>) -> {y}',
+            f'    %{name}_y = torch.operator "onnx.Add"(%{name}_b, %{name}_mm) : ({bias}, {y}) -> {y}',
+        ]
+        results.append((f"{name}_y", y))
+    return m.text(x, results)
+
+
+@pytest.mark.ci
+def test_weight_the_largest_size_reads_whole_stays_whole(torq_compiler, runtime_hw_type, chip_config, tmp_path):
+    if runtime_hw_type.data not in ("sim", "host_sim"):
+        pytest.skip("compile-only check, run with the C model runtimes")
+    if chip_config.data["target"] != "SL2610":
+        pytest.skip("on SR200 every size tiles the K and V weights the same way")
+    mlir = tmp_path / "qkv.mlir"
+    mlir.write_text(_whole_weight_qkv())
+    result = subprocess.run(
+        [str(torq_compiler.file_path), str(mlir), "-o", str(tmp_path / "qkv.vmfb"), "--torq-hw=SL2610",
+         "--torq-target-host-triple=native", "--torq-disable-slicing",
+         "--torq-enable-split-constants-optimization", "--torq-prefetch-algorithm=stream-schedule",
+         "--torq-batch-sizes=1,4,126", "--mlir-print-ir-after=torq-tile-and-fuse",
+         "--mlir-elide-resource-strings-if-larger=16"],
+        check=True, capture_output=True, text=True, timeout=600,
+    )
+    # One IR dump per size, plus the dynamic fallback export, whose body is emptied (ADR0011).
+    assert result.stderr.count("IR Dump After TileAndFuse") == 4
+    # Every size tiles the Q weight, and none the K and V weights.
+    assert re.findall(rf"to %c{QD} step %c(\d+)", result.stderr) == ["128"] * 3
+    assert not re.findall(rf"to %c{KVD}\w* step", result.stderr)

@@ -184,8 +184,9 @@ createReductionTilingPass(bool longReductionsOnly = false);
 struct SharedWeightTiles {
     // Set while TileAndFuse runs on the export whose tiles the others reuse.
     bool record = true;
-    // The tile of each operand that reads a weight, keyed by its op, its operand number and the
-    // weight constants it is computed from.
+    // The tile of each weight operand, keyed by its shape and the weight constants it is computed
+    // from (see WeightOperand in TileAndFusePass.cpp); its whole shape if the first export reads
+    // it whole.
     DenseMap<Attribute, SmallVector<int64_t>> tiles;
     // The LRAM budget each tile was fitted against (percent, -1 for the whole LRAM).
     DenseMap<Attribute, int> budgets;
