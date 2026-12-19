@@ -17,11 +17,11 @@
 
 namespace mlir::syna::torq {
 
-// Attribute names carrying async DMA cost estimates. Set on torq_hl ops by the
-// annotation pass and, independently, on the lowered torq_hw start ops by
-// ProfilingPass. The two are not connected: TorqHL->TorqHW lowering rebuilds DMA
-// transfers as cfg/start/wait without copying attributes, so the torq_hl tags exist
-// only for inspecting HL-level IR and ProfilingPass recomputes from the NDLs.
+/// Attribute names carrying async DMA cost estimates. Set on torq_hl ops by the
+/// annotation pass and, independently, on the lowered torq_hw start ops by
+/// ProfilingPass. The two are not connected: TorqHL->TorqHW lowering rebuilds DMA
+/// transfers as cfg/start/wait without copying attributes, so the torq_hl tags exist
+/// only for inspecting HL-level IR and ProfilingPass recomputes from the NDLs.
 inline constexpr llvm::StringLiteral kAsyncDurationAttr = "torq-async-duration-cycles";
 inline constexpr llvm::StringLiteral kAsyncBytesAttr = "torq-async-bytes";
 
@@ -29,28 +29,29 @@ inline constexpr llvm::StringLiteral kAsyncBytesAttr = "torq-async-bytes";
 // simultaneously). Once bidirectional DMA support is available, the
 // estimation formula must account for shared bandwidth between
 // concurrent DMA in and DMA out transfers.
-// Effective DMA throughput (bytes/cycle) for a given MTU.
+/// Effective DMA throughput (bytes/cycle) for a given MTU.
 double dmaThroughputBytesPerCycle(unsigned mtu);
 
-// Total transfer size in bytes for a contiguous shape.
+/// Total transfer size in bytes for a contiguous shape.
 uint64_t transferBytes(llvm::ArrayRef<int64_t> shape, int64_t elementSizeBytes);
 
-// Estimated DMA-in/out cycles = ceil(bytes / throughput).
+/// Estimated DMA-in/out cycles = ceil(bytes / throughput).
 uint64_t estimateDmaCycles(uint64_t bytes, double throughputBytesPerCycle);
 
-// Returns the total DMA transfer size in BYTES.
-//
-// DMA NDL dims are constructed in bytes, not elements: the innermost contiguous
-// dim is a byte count (contiguousElementsSizeBytes) and any outer dims are plain
-// repeat counts (see createNdl and the StoreOp/LoadOp lowering in
-// TorqHLToTorqHW/Patterns.cpp). The product of the dim counts is therefore
-// already the total transfer size in bytes.
+/// Returns the total DMA transfer size in BYTES.
+///
+/// DMA NDL dims are constructed in bytes, not elements: the innermost contiguous
+/// dim is a byte count (contiguousElementsSizeBytes) and any outer dims are plain
+/// repeat counts (see createNdl and the StoreOp/LoadOp lowering in
+/// TorqHLToTorqHW/Patterns.cpp). The product of the dim counts is therefore
+/// already the total transfer size in bytes.
 uint64_t dmaNdlTransferBytes(mlir::syna::torq_hw::DmaNdlAttr ndl);
 
-// CDMA (LRAM<->DTCM/ITCM) transfer size in bytes for the source value.
+/// Returns the encoded data span in bytes (getEncodedDataSizeBytes()), used by
+/// CDMA profiling and prefetch estimates. Returns zero for a non-shaped source.
 uint64_t cdmaTransferBytes(mlir::Value src);
 
-// Estimated CDMA cycles using the config-dependent throughput factor.
+/// Estimated CDMA cycles using the config-dependent throughput factor.
 uint64_t estimateCdmaCycles(uint64_t bytes);
 
 /// Cycle counts grouped by descriptor type for a slice task.
@@ -75,8 +76,8 @@ struct SliceTaskCycleCounts {
 /// Sums memory descriptor cycles and uses the last register descriptor per type.
 SliceTaskCycleCounts getSliceTaskCycleCounts(torq_hw::SliceTaskOp sliceTaskOp);
 
-// Estimated cycles of a slice task: its busiest bus, as
-// AnnotateDmaAndSliceCyclesPass records it for ProfilingPass.
+/// Estimated cycles of a slice task: its busiest bus, as
+/// AnnotateDmaAndSliceCyclesPass records it for ProfilingPass.
 uint64_t estimateSliceTaskCycles(torq_hw::SliceTaskOp sliceTaskOp);
 
 } // namespace mlir::syna::torq

@@ -36,9 +36,12 @@ namespace mlir::syna::torq {
 /// Supports 3D (HWC→CHW) and 4D (NHWC→NCHW) tensors.
 SmallVector<int64_t> nhwcToNchwShape(ArrayRef<int64_t> shape);
 
-/// Adapt 4D layout permutation to arbitrary rank (handles 3D/5D tensors).
-/// Keeps leading batch dims unchanged, applies layout swap to last 3 dims.
-/// Examples: rank=3: [2,0,1] (HWC→CHW), rank=4: [0,3,1,2], rank=5: [0,1,4,2,3]
+/// Adapts a 4D layout permutation that leaves axis zero in place to a rank
+/// of at least three. Leaves leading axes in place and applies the
+/// permutation to the last three axes.
+///
+/// For example, [0,3,1,2] becomes [2,0,1] at rank three and [0,1,4,2,3]
+/// at rank five.
 SmallVector<int64_t> adaptPermToRank(ArrayRef<int64_t> perm4D, int64_t rank);
 
 //===----------------------------------------------------------------------===//

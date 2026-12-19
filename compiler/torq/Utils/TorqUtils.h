@@ -42,7 +42,8 @@ constexpr uint32_t div_ceil(uint32_t dividend, uint32_t divisor) {
 /// @return val rounded upward to alignment a
 constexpr uint32_t align_ceil(uint32_t val, uint32_t a) { return llvm::alignTo(val, a); }
 
-// C++20 std::midpoint: computes average without overflow
+/// Returns the midpoint rounded toward min. Requires min <= max and
+/// max - min to be representable in int64_t.
 inline int64_t midpoint(int64_t min, int64_t max) { return min + ((max - min) / 2); }
 
 template <typename IntegerT> IntegerT doubleToInt(double value) {

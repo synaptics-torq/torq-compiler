@@ -13,63 +13,67 @@ using InvocationReturns = SmallVector<Value>;
 
 struct WalkExecutionOptions {
 
-    // whether the invocation should be walked into
+    /// whether the invocation should be walked into
     std::function<bool(torq_hl::StartProgramOp, InvocationValue, const IRMapping &)> walkInto;
 
-    // an invocation is started
+    /// an invocation is started
     std::function<LogicalResult(torq_hl::StartProgramOp, InvocationValue, const IRMapping &)>
         onStart;
 
-    // an invocation has been waited for
+    /// an invocation has been waited for
     std::function<LogicalResult(torq_hl::WaitProgramOp, InvocationValue, InvocationReturns)>
         onFinish;
 
-    // an operation is executed in a given invocation
-    // onExecute receives the current mapping. The mapping contains:
-    //   - block arguments (mapped via NextOp)
-    //   - wait program / return op results
-    //   - all intermediate op results (mapped during walk)
-    // Callbacks should use mapping.lookup() — missing keys indicate a bug
-    // in walkExecution and will trigger an assertion failure.
+    /// an operation is executed in a given invocation
+    /// onExecute receives the current mapping. The mapping contains:
+    ///   - block arguments (mapped via NextOp)
+    ///   - wait program / return op results
+    ///   - all intermediate op results (mapped during walk)
+    /// Callbacks should use mapping.lookup() — missing keys indicate a bug
+    /// in walkExecution and will trigger an assertion failure.
     std::function<LogicalResult(Operation *, InvocationValue, const IRMapping &)> onExecute;
 };
 
-// simulate the execution of the program following any start_program operation
-// and notify the events object about the execution events
+/// simulate the execution of the program following any start_program operation
+/// and notify the events object about the execution events
 LogicalResult walkExecution(Operation *op, WalkExecutionOptions options);
 
-// Returns the NSS invocation associated with the given operation
+/// Returns the invocation for the NSS program containing op. The program
+/// result must have one use, a torq_hl.create_invocation op.
 InvocationValue getNssInvocation(Operation *op);
 
-// Returns the executor id for the given invocation when evaluated within the contextInvocation
+/// Resolves the executor ID of invocation in contextInvocation.
+/// Returns std::nullopt if the ID cannot be resolved.
 std::optional<int64_t> getExecutorId(InvocationValue invocation, InvocationValue contextInvocation);
 
-// Returns true when the value (looking through views and block arguments) is a
-// program code block produced by a torq_hl.get_block op. The XRAM addresses such
-// values read from are assigned and resolved by AssignNSSProgramsAddresses, not by
-// general address resolution.
+/// Returns true when the value (looking through views and block arguments) is a
+/// program code block produced by a torq_hl.get_block op. The XRAM addresses such
+/// values read from are assigned and resolved by AssignNSSProgramsAddresses, not by
+/// general address resolution.
 bool isGetBlockValue(Value value);
 
-// Resolves static addresses of values. Results and symbol lookups are cached, so a resolver must
-// not be used across changes to the IR it has been queried on.
+/// Resolves static addresses and caches results and symbol lookups.
+/// Create a new resolver after changing the IR it has queried.
 class AddressResolver {
   public:
-    // Returns the address of the given value when it is accesses within the given program
-    // invocation
+    /// Resolves the base address of value, optionally in an invocation context.
+    /// Returns std::nullopt if the address cannot be resolved.
     std::optional<int64_t> getAddress(Value value, InvocationValue invocation = nullptr);
 
-    // Returns the address of the first byte of the given value (this is the base address plus the
-    // offset in the layout), the optional invocation parameter can be used to resolve the address
-    // within the given invocation context
+    /// Returns the first byte address of a memref, including its layout offset.
+    /// Returns std::nullopt if the base address cannot be resolved in the
+    /// given context or the offset is dynamic.
     std::optional<int64_t> getDataStartAddress(Value value, InvocationValue invocation = nullptr);
 
-    // return the address of the first entry of a memref as seen by the executor, if it is
-    // accessible
+    /// Returns the first byte address as seen by executor. Returns std::nullopt
+    /// if the address cannot be resolved or executor cannot access the memory
+    /// space.
     std::optional<int64_t> getExecutorDataStartAddress(
         torq_hl::Executor executor, Value value, InvocationValue invocation = nullptr
     );
 
-    // return the address of the first entry of a memref as seen by the CDMA, if it is accessible
+    /// Returns the first byte address as seen by CDMA. Returns std::nullopt
+    /// if the address cannot be resolved or CDMA cannot access the memory space.
     std::optional<int64_t>
     getCdmaDataStartAddress(Value value, InvocationValue invocation = nullptr);
 
@@ -78,8 +82,8 @@ class AddressResolver {
     SymbolTableCollection symbolTables;
 };
 
-// Single-query form of AddressResolver::getAddress, for callers that resolve one value while
-// mutating the IR
+/// Single-query form of AddressResolver::getAddress, for callers that resolve one value while
+/// mutating the IR
 std::optional<int64_t> getAddress(Value value, InvocationValue invocation = nullptr);
 
 } // namespace mlir::syna::torq

@@ -10,12 +10,15 @@
 
 namespace mlir::syna {
 
-// Sub-byte integer types are currently stored as one byte per element, except
-// i4, which is packed at 4 bits per element.
-// TODO: Packing i1 values at 1 bit per element currently regresses because the
-// lowerings/kernels expect i1 values to occupy one byte each.
+/// Returns the storage width of one element in bits. Torq packs i2 and i4
+/// at their original widths and rounds other widths up to a whole byte.
+/// TODO: pack i1 at 1 bit per element; this regresses for now because the
+/// lowerings and kernels expect each i1 element to occupy one byte.
 int64_t getStorageBitWidth(int64_t elementBitWidth);
 
+/// Returns the bytes needed to store elementCount elements of the given
+/// element bit width, packed as in getStorageBitWidth() and rounded up to a
+/// whole byte.
 int64_t getStorageSizeBytes(int64_t elementCount, int64_t elementBitWidth);
 
 } // namespace mlir::syna

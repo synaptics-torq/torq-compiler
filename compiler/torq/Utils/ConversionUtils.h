@@ -19,8 +19,8 @@
 
 namespace mlir::syna::torq {
 
-// return the single operation using the value
-// return nullptr if no user or more than one user
+/// return the single operation using the value
+/// return nullptr if no user or more than one user
 Operation *getSingleUser(Value value);
 
 template <class OpT> OpT getSingleUser(Value value) {
@@ -49,9 +49,9 @@ Value createInitTensor(T &srcOp, R &rewriter, RankedTensorType type) {
         .getResult();
 }
 
-// Unlike the overloads above, keeps the full `type` (its encoding included) and
-// supports dynamic dims, reading their sizes from `shapeSource`, which must have
-// the same shape.
+/// Unlike the overloads above, keeps the full `type` (its encoding included) and
+/// supports dynamic dims, reading their sizes from `shapeSource`, which must have
+/// the same shape.
 Value createInitTensor(OpBuilder &builder, Location loc, RankedTensorType type, Value shapeSource);
 
 inline bool isBF16(const llvm::APFloat &x) { return &x.getSemantics() == &llvm::APFloat::BFloat(); }
@@ -87,7 +87,7 @@ template <typename T> Type getMLIRFloatType(MLIRContext *context, const T &value
     else
         static_assert(!std::is_same_v<T, T>, "Unsupported C++ Float type for MLIR type conversion");
 }
-// Get the MLIR type corresponding to a C++ type
+/// Get the MLIR type corresponding to a C++ type
 template <typename T> Type getMLIRType(MLIRContext *context) {
     if constexpr (std::is_same_v<T, float>) {
         return Float32Type::get(context); // Map C++ float to MLIR f32
@@ -131,7 +131,7 @@ arith::ConstantOp createIntegerTensorConstant(
 
 } // namespace detail
 
-// Create a constant op from a std::vector
+/// Create a constant op from a std::vector
 template <typename T>
 Value createConst(const std::vector<T> &values, OpBuilder &builder, Location loc) {
     DenseTypedElementsAttr denseAttr;
@@ -151,7 +151,7 @@ Value createConst(const std::vector<T> &values, OpBuilder &builder, Location loc
     return arith::ConstantOp::create(builder, loc, denseAttr);
 }
 
-// Create a constant op from a DenseTypedElementsAttr
+/// Create a constant op from a DenseTypedElementsAttr
 inline Value createConst(DenseTypedElementsAttr denseAttr, OpBuilder &builder, Location loc) {
     if (!denseAttr) {
         return {};
@@ -254,7 +254,9 @@ createFConst(R &rewriter, T &op, ArrayRef<APFloat> values, llvm::ArrayRef<int64_
     }
 }
 
-// return a pair with the minimum and maximum value for the given type
+/// Returns the clamp bounds used by Torq lowering. Floating-point types
+/// use the f32 bit patterns for negative and positive infinity. Integer
+/// types use the signed i32 limits regardless of their element width.
 std::pair<int32_t, int32_t> getDTypeRange(Type type);
 
 /// Try to extract a scalar double value from a bf16 arith.constant Value.
@@ -319,24 +321,24 @@ inline double computeScaleDouble(int32_t tosaMultiplier, int8_t tosaShift) {
 std::vector<double>
 computeScaleDouble(::llvm::ArrayRef<int32_t> tosaMultiplier, ::llvm::ArrayRef<int8_t> tosaShift);
 
-// Convert a range of DenseElementsAttr iterators to an std::vector of the same item type
-// eg std::vector<int64_t> vec = denseToVector(denseElementAttr.getValues<int64_t>());
+/// Convert a range of DenseElementsAttr iterators to an std::vector of the same item type
+/// eg std::vector<int64_t> vec = denseToVector(denseElementAttr.getValues<int64_t>());
 template <typename T>
 std::vector<T>
 rangeValues(mlir::detail::ElementsAttrRange<mlir::DenseElementsAttr::ElementIterator<T>> range) {
     return std::vector<T>(range.begin(), range.end());
 }
 
-// Convert a DenseIntElementsAttr to an std::vector<int64_t>
+/// Convert a DenseIntElementsAttr to an std::vector<int64_t>
 inline std::vector<int64_t> attrValuesAsVec(DenseIntElementsAttr denseElementAttr) {
     return rangeValues(denseElementAttr.getValues<int64_t>());
 }
 
-// Returns the DenseTypedElementsAttr from a arith::ConstantOp Value
+/// Returns the DenseTypedElementsAttr from a arith::ConstantOp Value
 DenseTypedElementsAttr returnDenseElementAttr(Value constV);
 
-// Returns the Attribute from a arith::ConstantOp Value. In cases of scalar constant this will be
-// useful
+/// Returns the Attribute from a arith::ConstantOp Value. In cases of scalar constant this will be
+/// useful
 Attribute returnAttr(Value constV);
 
 template <typename T> std::vector<T> attrValuesAsVec(Value constV) {
@@ -350,10 +352,10 @@ RankedTensorType convertTypeNHWCtoNCHW(Type origType);
 Value convertNHWCtoNCHW(Value input, Location loc, PatternRewriter &rewriter);
 Value convertNCHWtoNHWC(Value input, Location loc, PatternRewriter &rewriter);
 
-// Transpose the type of a tensor according to the specifed  permutation
+/// Transpose the type of a tensor according to the specifed  permutation
 RankedTensorType transposeType(Type origType, const SmallVector<int64_t> &permutation);
 
-// Transpose the value of a tensor according to the specifed  permutation
+/// Transpose the value of a tensor according to the specifed  permutation
 Value transposeValue(
     Value input, const SmallVector<int64_t> &permutation, Location loc, OpBuilder &rewriter
 );
@@ -366,7 +368,8 @@ Value createInitTensorNCHW(Operation *srcOp, PatternRewriter &rewriter);
 struct Permutation : SmallVector<int64_t> {
     using SmallVector::SmallVector;
 
-    // return the reverse of this permutation
+    /// Returns the inverse of this permutation. The entries must contain
+    /// each index in the permutation's range exactly once.
     Permutation reverse() const;
 
     // Common permutations
@@ -378,28 +381,28 @@ struct Permutation : SmallVector<int64_t> {
     static const Permutation &none();
 };
 
-// Check if a transpose permutation keeps the first batchDims dimensions in place and swaps the two
-// groups of adjacent dimensions that follow: perm = [0, .., L-1, L+R, .., rank-1, L, .., L+R-1]
-// with L = batchDims and R = rowDims. Such a transpose is a 2D transpose of a
-// (rows, cols) matrix, rows being the first group (R dimensions) and cols the second one.
-// For example NCHW -> NHWC (perm [0, 2, 3, 1]) has batchDims = 1 and rowDims = 1 (C),
-// NHWC -> NCHW (perm [0, 3, 1, 2]) has batchDims = 1 and rowDims = 2 (H, W).
+/// Check if a transpose permutation keeps the first batchDims dimensions in place and swaps the two
+/// groups of adjacent dimensions that follow: perm = [0, .., L-1, L+R, .., rank-1, L, .., L+R-1]
+/// with L = batchDims and R = rowDims. Such a transpose is a 2D transpose of a
+/// (rows, cols) matrix, rows being the first group (R dimensions) and cols the second one.
+/// For example NCHW -> NHWC (perm [0, 2, 3, 1]) has batchDims = 1 and rowDims = 1 (C),
+/// NHWC -> NCHW (perm [0, 3, 1, 2]) has batchDims = 1 and rowDims = 2 (H, W).
 bool isGroupSwapTranspose(ArrayRef<int64_t> perm, int &batchDims, int &rowDims);
 
-// Whether a transpose of an input of the given shape and element size is lowered with the block
-// transpose (TransposePattern.cpp): for group-swap permutations of 8 and 16-bit elements with at
-// least 32 rows and cols.
+/// Whether a transpose of an input of the given shape and element size is lowered with the block
+/// transpose (TransposePattern.cpp): for group-swap permutations of 8 and 16-bit elements with at
+/// least 32 rows and cols.
 bool useBlockTranspose(
     ArrayRef<int64_t> perm, ArrayRef<int64_t> inputShape, int elementSize, int &batchDims,
     int &rowDims
 );
 
-// Whether a block transpose (see useBlockTranspose()) writes whole blocks into a padded output.
-// This is the case for a swap of the last two dims, as before other group swaps were supported:
-// transposing the rows and cols that don't fill a block with the generalized transpose is much
-// slower there. Other group swaps do that instead, so that their output isn't padded: the padding
-// can make tile-and-fuse pick smaller tiles of the surrounding ops (e.g. NCHW <-> NHWC around
-// convs).
+/// Whether a block transpose (see useBlockTranspose()) writes whole blocks into a padded output.
+/// This is the case for a swap of the last two dims, as before other group swaps were supported:
+/// transposing the rows and cols that don't fill a block with the generalized transpose is much
+/// slower there. Other group swaps do that instead, so that their output isn't padded: the padding
+/// can make tile-and-fuse pick smaller tiles of the surrounding ops (e.g. NCHW <-> NHWC around
+/// convs).
 bool usePaddedBlockTranspose(int batchDims, int rank);
 
 std::vector<int8_t> genD2SWeights(size_t result_size);
@@ -409,16 +412,16 @@ bool hasEkLoweringConv(mlir::syna::torq_hl::Conv2DOp op);
 bool hasEkLoweringConv(mlir::syna::torq_hl::DepthwiseConv2DOp op);
 bool hasEkLoweringMaxPool(mlir::syna::torq_hl::MaxPool2dOp op);
 
-// Select the Conv2D ALU vectorization mode (64x4, 32x8, or 16x16) that minimizes parallel ALU
-// passes for `outFrameSize` spatial elements and `outChannels` output channels across `sliceCount`
-// slices without adding weight channel padding. 32x8 and 16x16 are only used for int8*int8 unless
-// disabled with --torq-enable-conv2d-32x8-16x16-modes=false; otherwise the result is 64x4.
+/// Select the Conv2D ALU vectorization mode (64x4, 32x8, or 16x16) that minimizes parallel ALU
+/// passes for `outFrameSize` spatial elements and `outChannels` output channels across `sliceCount`
+/// slices without adding weight channel padding. 32x8 and 16x16 are only used for int8*int8 unless
+/// disabled with --torq-enable-conv2d-32x8-16x16-modes=false; otherwise the result is 64x4.
 torq_hl::VectorizationModeEnum selectConv2DVectorizationMode(
     int64_t outFrameSize, int64_t outChannels, Type inputElemType, Type weightElemType,
     int64_t sliceCount = 1
 );
 
-// How a maxpool is lowered to the NSS (see MaxPool2dPattern.cpp)
+/// How a maxpool is lowered to the NSS (see MaxPool2dPattern.cpp)
 enum class MaxPoolLowering {
     None,         // Not supported on the NSS
     Vertical1D,   // kw == 1, stride == kernel along H, no padding, H multiple of kh
@@ -426,16 +429,16 @@ enum class MaxPoolLowering {
     Generic       // Equal strides of 1 or 2, kernel within the HW limits
 };
 
-// Get the NSS lowering of a maxpool from its kernel [kh, kw], stride [sh, sw], padding
-// [left, right, top, bottom] (-1 if unknown) and unpadded input height and width
+/// Get the NSS lowering of a maxpool from its kernel [kh, kw], stride [sh, sw], padding
+/// [left, right, top, bottom] (-1 if unknown) and unpadded input height and width
 MaxPoolLowering getMaxPoolLowering(
     ArrayRef<int64_t> kernel, ArrayRef<int64_t> stride, ArrayRef<int64_t> pad, int64_t inputH,
     int64_t inputW
 );
 
-// Get the [left, right, top, bottom] padding of the input of a linalg max pooling without folding
-// it: the static padding of a tensor.pad, 0 if not padded, -1 if it can't be known (padding with a
-// fill + insert_slice, or behind a reshape)
+/// Get the [left, right, top, bottom] padding of the input of a linalg max pooling without folding
+/// it: the static padding of a tensor.pad, 0 if not padded, -1 if it can't be known (padding with a
+/// fill + insert_slice, or behind a reshape)
 SmallVector<int64_t> getMaxPoolInputPadding(Value input, int hDim, int wDim);
 
 struct FusionPlan {
@@ -446,9 +449,9 @@ struct FusionPlan {
     std::optional<Operation *> includedTranspose;
     std::optional<Operation *> includedCollapseShape;
     std::optional<int64_t> channelDim;
-    // The op whose result channelDim is a dim of; nullptr means the fused output. It differs
-    // when the bias was found in a broadcast, or in an op reading it through a broadcast map,
-    // that comes before an included reshape.
+    /// The op whose result channelDim is a dim of; nullptr means the fused output. It differs
+    /// when the bias was found in a broadcast, or in an op reading it through a broadcast map,
+    /// that comes before an included reshape.
     Operation *channelDimOp = nullptr;
 
     Value getFusedOutput() const {
@@ -469,22 +472,22 @@ Value getDefaultBiasScale(
     Operation *srcOp, RankedTensorType opType, PatternRewriter &rewriter, int biasDim
 );
 
-// Stride-2 NSS conv and depthwise conv kernels (both strides 2): output o of an axis reads the
-// input window starting at 2*o + s - B, B = (k - 1) / 2 the leading kernel border, and s the
-// stride_offset they infer from the pads. Pad values only enable border forging.
+/// Stride-2 NSS conv and depthwise conv kernels (both strides 2): output o of an axis reads the
+/// input window starting at 2*o + s - B, B = (k - 1) / 2 the leading kernel border, and s the
+/// stride_offset they infer from the pads. Pad values only enable border forging.
 int64_t stride2LoweringOffset(::llvm::ArrayRef<int64_t> pads, int64_t kh, int64_t kw);
 
-// True when the windows the kernels compute (see stride2LoweringOffset) are the windows the pads
-// describe and the shapes fit the quadrant layout: even input extents, leading pads B - s, an
-// output W of half the input W and an output H no taller. Shapes NCHW, pads LRTB.
+/// True when the windows the kernels compute (see stride2LoweringOffset) are the windows the pads
+/// describe and the shapes fit the quadrant layout: even input extents, leading pads B - s, an
+/// output W of half the input W and an output H no taller. Shapes NCHW, pads LRTB.
 bool isStride2ConvPadLegal(
     ::llvm::ArrayRef<int64_t> inputShape, ::llvm::ArrayRef<int64_t> outputShape, int64_t kh,
     int64_t kw, ::llvm::ArrayRef<int64_t> pads
 );
 
-// A stride-2 conv/depthwise conv rewritten into a legal one: the input is copied at growBegin
-// into a buffer of paddedInputShape (filled with the pad value if needsFill), the op runs with
-// newPads into newOutShape, and the original output is extracted at extractOffset.
+/// A stride-2 conv/depthwise conv rewritten into a legal one: the input is copied at growBegin
+/// into a buffer of paddedInputShape (filled with the pad value if needsFill), the op runs with
+/// newPads into newOutShape, and the original output is extracted at extractOffset.
 struct Stride2PadPlan {
     SmallVector<int64_t, 4> growBegin;        // NCHW
     SmallVector<int64_t, 4> paddedInputShape; // NCHW
