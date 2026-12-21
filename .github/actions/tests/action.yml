@@ -85,6 +85,11 @@ inputs:
     required: false
     default: ''
 
+  zephyr_image:
+    description: 'Zephyr binary flashed on the SR boards before the bench setup when bench_backend is sr-cli'
+    required: false
+    default: ''
+
   start_emulators:
     description: 'Start emulated Astra SL boards for the ADB bench'
     required: false
@@ -280,14 +285,27 @@ runs:
         JENKINS_JOB: ${{ inputs.jenkins_job }}
         BENCH_BACKEND: ${{ inputs.bench_backend }}
         ADB_DEVICE: ${{ steps.start_emulators.outputs.adb_devices || inputs.adb_device }}
+        ZEPHYR_IMAGE: ${{ inputs.zephyr_image }}
       run: |
         if [[ "$BENCH_BACKEND" == 'sr-cli' ]]; then
           [[ -r "$ASTRA_SR_POOL_CONFIG_FILE" ]] || { echo "$ASTRA_SR_POOL_CONFIG_FILE is not readable: mount the Astra Machina SR pool config into the job container" >&2; exit 1; }
-          torq-lab boards setup-for-ci \
+          # one board, pinned until "Release bench"
+          # a board that is about to be flashed may not show the torq> prompt yet
+          PROVISION_ARGS=()
+          [[ -n "$ZEPHYR_IMAGE" ]] && PROVISION_ARGS=(--sr-provision)
+          torq-lab boards acquire \
               --backend sr-cli \
               --sr-board-pool "$ASTRA_SR_POOL_CONFIG_FILE" \
               --sr-acquire-timeout 120 \
+              "${PROVISION_ARGS[@]}" \
               --control-file bench-control.json
+          if [[ -n "$ZEPHYR_IMAGE" ]]; then
+            # without --sr-board-id the burn targets the board just acquired
+            torq-lab burn \
+                --board-lease bench-control.json \
+                --sr-board-pool "$ASTRA_SR_POOL_CONFIG_FILE" \
+                --zephyr-image "$(realpath "$ZEPHYR_IMAGE")"
+          fi
         elif [[ "$BENCH_BACKEND" == 'adb' ]]; then
           BACKEND_ARGS=(--backend adb)
           read -r -a ADB_DEVICES <<< "$ADB_DEVICE"

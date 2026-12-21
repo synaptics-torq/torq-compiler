@@ -119,8 +119,16 @@ reported as `new`, and acquisition skips it until it is burned.
 
 `torq-lab burn --board-lease <control-file> --sr-board-id <id|all>` initializes boards:
 
+- `--sr-board-id` defaults to the board that the control file reserves (`boards acquire`). A plain
+  `boards acquire` only takes a board that already shows the `torq>` prompt; add `--sr-provision`
+  to also take a board that does not (connected, not leased), so it can be burned under the lease.
+  Without it, a board that was never flashed could not be reserved and then burned. Plain acquire
+  stays strict so a run that does not flash never gets a board without a shell.
 - If a `torq>` shell already responds, burn only publishes readiness. `--force-flash` always
-  flashes.
+  flashes, and so does `--zephyr-image`, because an explicit image must run on the board.
+- A reserved board is burned under its own lease: `burn` sends the lease with the request, and the
+  host flashes the board without releasing it, so no other job can take it in between. This needs a
+  `torq-cli` host that accepts `lease` in the `burn` request.
 - Flashing starts with an APBL/ROM check: one SPI ping with a 2-second timeout. A ROM reply means
   APBL must be uploaded first. Any other result skips APBL.
 - The Zephyr image is then RAM-booted over JTAG, and `torq>` must respond before the board is ready.
@@ -132,7 +140,10 @@ reported as `new`, and acquisition skips it until it is burned.
 
 The host protocol is JSON on stdin/stdout: `TORQ_CLI_ROOT=<assets_root> <torq_cli> pool <action>`,
 with actions `discover`, `acquire`, `renew`, `release` and `burn`. Lease tokens go through stdin,
-never argv or logs.
+never argv or logs. `acquire` takes an optional `provisioning` flag that also accepts a board that
+is not ready yet. `burn` takes an optional `lease` field: with it, the host burns that leased board
+and keeps the lease valid (renewed) afterwards; without it, the host takes a lease of its own for
+the burn and releases it, so the board must be unreserved.
 
 ### Run a model on an SR board
 

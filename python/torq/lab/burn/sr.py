@@ -23,8 +23,6 @@ class _StagedImage(NamedTuple):
 
 def burn_board(args):
     """Burn one board by ID, or every connected board when the ID is ``all``."""
-    if not args.sr_board_id:
-        raise LabError("SR burn requires --sr-board-id; use boards list to find it")
     if not math.isfinite(args.timeout) or not 1 <= args.timeout <= 3600:
         raise LabError("SR burn timeout must be between 1 and 3600 seconds")
     if args.zephyr_image and not Path(args.zephyr_image).is_file():
@@ -33,6 +31,10 @@ def burn_board(args):
         if getattr(args, name, None):
             raise LabError(f"--{name.replace('_', '-')} is not supported with SR burn")
     with _sr_control_for_burn(args) as controller:
+        if not args.sr_board_id:
+            args.sr_board_id = _pinned_board_id(controller)
+        if not args.sr_board_id:
+            raise LabError("SR burn requires --sr-board-id, or a control file with an acquired board; use boards list to find it")
         inventories = controller.list_inventory()
         errors = [inventory["error"] for inventory in inventories if "error" in inventory]
         if args.sr_board_id.lower() == "all":
@@ -49,10 +51,25 @@ def burn_board(args):
         if len(matches) != 1:
             detail = "; ".join(errors)
             raise LabError("SR board ID must identify exactly one connected board" + (f": {detail}" if detail else ""))
-        # the host refuses to provision a board that a lease holds, so burn frees it first
-        controller.release_reservation(args.sr_board_id)
-        _burn_on_host(controller, matches[0], args.sr_board_id, args)
+        # a pinned board is burned under its own lease, so no other job can take it in between
+        lease = _pinned_lease(controller, args.sr_board_id)
+        _burn_on_host(controller, matches[0], args.sr_board_id, args, lease=lease)
     return 0
+
+
+def _pinned_board_id(controller):
+    """The board held by the control file's explicit reservation, or None."""
+    document = controller._read_document()
+    if document.get("status") != "active":
+        return None
+    return document["reservation"]["lease"]["board"]["board_id"]
+
+
+def _pinned_lease(controller, board_id):
+    """The lease of the control file's reservation when it holds *board_id*, or None."""
+    if _pinned_board_id(controller) != board_id:
+        return None
+    return controller._read_document()["reservation"]["lease"]
 
 
 def _sr_control_for_burn(args):
@@ -72,13 +89,16 @@ def _is_connected(board):
     return state != "disconnected"
 
 
-def _burn_on_host(controller, index, board_id, args):
+def _burn_on_host(controller, index, board_id, args, lease=None):
     settings = controller.hosts[index].sr
     payload = {
         "profile": controller.config["profile"], "board_id": board_id,
         "jtag_cfg": settings.jtag_cfg, "timeout": args.timeout,
-        "force": bool(args.force_flash),
+        # the host only publishes readiness when a torq> shell already responds, so an explicit image must force the flash
+        "force": bool(args.force_flash or args.zephyr_image),
     }
+    if lease is not None:
+        payload["lease"] = lease
     staged = None
     if args.zephyr_image:
         staged = _stage_zephyr_image(controller, index, args.zephyr_image)

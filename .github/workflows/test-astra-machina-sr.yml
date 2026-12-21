@@ -11,6 +11,11 @@ on:
         description: ECR reference of the test image exported by the build workflow
         type: string
         required: true
+      zephyr_image:
+        description: Flash the Zephyr sample built by the build workflow on the SR boards before the tests
+        type: boolean
+        required: false
+        default: false
     secrets:
       CI_APP_PRIVATE_KEY:
         required: true
@@ -91,6 +96,14 @@ jobs:
               print(f"protected={bucket_from_config('PROTECTED_CONFIG')}", file=output)
           PY
 
+      - name: Fetch the Zephyr sample
+        if: ${{ inputs.zephyr_image }}
+        uses: synaptics-torq/forge/.github/actions/fetch-forge-artifacts@main
+        with:
+          manifest: ${{ inputs.manifest }}
+          artifacts: |
+            zephyr-sample dist name=zephyr.bin
+
       - name: Run Astra Machina SR tests
         uses: ./.github/actions/tests
         env:
@@ -111,6 +124,7 @@ jobs:
           hf_token: ${{ secrets.HF_TOKEN }}
           use_bench: true
           bench_backend: sr-cli
+          zephyr_image: ${{ inputs.zephyr_image && 'dist/zephyr.bin' || '' }}
           pytest_args: >-
             -m "astra_machina_sr_ci${{ env.RUN_RELEASE_ONLY != 'true' && ' and not release_only' || '' }}" -n 4
             --torq-runtime-hw-type astra_machina_sr

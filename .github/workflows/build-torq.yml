@@ -19,6 +19,8 @@ on:
     secrets:
       LINUX_KERNEL_SSH_KEY:
         required: true
+      SRSDK_SSH_PRIVATE_KEY:
+        required: true
 
 permissions:
   contents: read
@@ -57,8 +59,13 @@ jobs:
         id: detect
         env:
           DISABLE_TESTS: ${{ vars.DISABLE_TESTS }}
+          SRSDK_REPOSITORY_URL: ${{ vars.SRSDK_REPOSITORY_URL }}
         run: |
           components=(torq-host-build torq-astra-build torq-turbine-wheel user-manual website mpact qemu astra-image astra-sysroot ko-dependencies docker-image-localdev)
+          # the Zephyr sample needs the private SR SDK, so it is only built when the repository is configured
+          if [[ -n "$SRSDK_REPOSITORY_URL" ]]; then
+            components+=(zephyr-sample)
+          fi
           if [[ "$DISABLE_TESTS" != true ]]; then
             components+=(docker-image-tests)
           fi
@@ -153,6 +160,8 @@ jobs:
           LINUX_DRIVER_REPO_URL: ${{ vars.LINUX_DRIVER_REPO_URL }}
           LINUX_KERNEL_SSH_OPTIONS: ${{ vars.LINUX_KERNEL_SSH_OPTIONS }}
           LINUX_KERNEL_SSH_HOST_KEY: ${{ vars.LINUX_KERNEL_SSH_HOST_KEY }}
+          SRSDK_SSH_PRIVATE_KEY: ${{ secrets.SRSDK_SSH_PRIVATE_KEY }}
+          SRSDK_REPOSITORY_URL: ${{ vars.SRSDK_REPOSITORY_URL }}
           ASTRA_SDK_BASE_URL: ${{ vars.ASTRA_SDK_BASE_URL }}
           ASTRA_SDK_IMAGE_SUBDIR: ${{ vars.ASTRA_SDK_IMAGE_SUBDIR }}
         run: |

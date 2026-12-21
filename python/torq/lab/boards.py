@@ -591,7 +591,7 @@ class BoardsControl(ABC):
     def list_inventory(self):
         raise NotImplementedError(f"list is not supported for the {self.backend_name} backend")
 
-    def renew_reservation(self):
+    def renew_reservation(self, wait=False):
         raise NotImplementedError(f"renew is not supported for the {self.backend_name} backend")
 
     @abstractmethod
@@ -1415,12 +1415,14 @@ def _save(path: Path, data: dict):
 
 
 @contextmanager
-def lease_file_lock(path):
+def lease_file_lock(path, wait=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(descriptor, "w") as stream:
-        if not _try_lock(stream):
+        if wait:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        elif not _try_lock(stream):
             raise LabError(f"Board lease file is already in use: {path}")
         yield
 
@@ -1494,7 +1496,9 @@ class SrBoardsControl(BoardsControl):
             raise LabError("SR boards are selected from the pool, not by address")
         reservation = self._explicit_reservation()
         if reservation is not None:
-            yield self._target(reservation)
+            # renew on each use so a long test run keeps the board it was pinned to; a worker already renewing is enough
+            self.renew_reservation(wait=True)
+            yield self._target(self._explicit_reservation())
             return
         reservation = self.acquire()
         try:
@@ -1619,7 +1623,7 @@ class SrBoardsControl(BoardsControl):
                 result.append({"host": host.address, "boards": boards})
         return result
 
-    def acquire(self, *, budget: list[float] | None = None, exclude=(), board_id=None):
+    def acquire(self, *, budget: list[float] | None = None, exclude=(), board_id=None, provisioning=False):
         budget = budget if budget is not None else [self.acquire_timeout]
         start = time.monotonic()
         deadline = start + budget[0]
@@ -1640,6 +1644,8 @@ class SrBoardsControl(BoardsControl):
                     }
                     if board_id:
                         payload["board_id"] = board_id
+                    if provisioning:
+                        payload["provisioning"] = True
                     try:
                         # One slow host must not consume the entire multi-host deadline.
                         lease = self.call(
@@ -1747,14 +1753,17 @@ class SrBoardsControl(BoardsControl):
                 "acquire_timeout": self.acquire_timeout, "status": "pending", "reservation": None,
             })
 
-    def acquire_reservation(self, board_id=None):
-        """Lease one board for the control file until `boards release` (acquire)."""
+    def acquire_reservation(self, board_id=None, provisioning=False):
+        """Lease one board for the control file until `boards release` (acquire).
+
+        With *provisioning* the board may be one that is not ready yet, so it can be burned under the lease.
+        """
         self._require_control_file()
         with lease_file_lock(self.control_file):
             path = Path(self.control_file)
             if path.exists() and self._read_document().get("status") == "active":
                 raise LabError("Control file contains an active reservation; release it first")
-            reservation = self.acquire(board_id=board_id)
+            reservation = self.acquire(board_id=board_id, provisioning=provisioning)
             try:
                 _save(path, {
                     "schema_version": 1, "backend": self.backend_name, "pool": self.config,
@@ -1765,10 +1774,13 @@ class SrBoardsControl(BoardsControl):
                 raise
         print(f"Acquired {reservation['lease']['board']['board_id']}; lease: {self.control_file}")
 
-    def renew_reservation(self):
-        """Extend the explicit reservation's lease; an invalid lease is recorded so it is not reused."""
+    def renew_reservation(self, wait=False):
+        """Extend the explicit reservation's lease; an invalid lease is recorded so it is not reused.
+
+        With *wait*, concurrent workers queue on the control file lock instead of failing.
+        """
         self._require_control_file()
-        with lease_file_lock(self.control_file):
+        with lease_file_lock(self.control_file, wait=wait):
             document = self._read_document()
             if document.get("status") != "active":
                 raise LabError("Control file does not contain an active SR reservation")
@@ -1812,6 +1824,7 @@ def main(argv, prog="torq-lab boards"):
     create_parser.add_argument("--build-version", type=str, help="Optional build version to specify when creating the board, if not provided the default build will be used")
     create_parser.add_argument("--private-key-path", type=str, help="Path to an existing private key to use for board creation, if not provided a new key pair will be generated")    
     create_parser.add_argument("--control-file", default=default_control_file, help="Path to the control file with allocation info (default: %(default)s)")
+    create_parser.add_argument("--sr-provision", action="store_true", help="SR: also accept a board that is not ready (no torq> prompt yet), to burn it under the lease")
 
     subcommands.add_parser("list-queue", help="List the current queue items in Jenkins, this can be used to check the status of the board creation request", parents=[backend_parent])
 
@@ -1924,7 +1937,7 @@ def main(argv, prog="torq-lab boards"):
                 print("Acquiring boards...")
                 control.create_boards(args.build_version)
         elif isinstance(control, SrBoardsControl):
-            control.acquire_reservation(board_id=args.sr_board_id)
+            control.acquire_reservation(board_id=args.sr_board_id, provisioning=args.sr_provision)
         else:
             if args.private_key_path or args.board_build_id:
                 raise Exception("--private-key-path and --board-build-id are only supported for the Jenkins backend")

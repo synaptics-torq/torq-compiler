@@ -95,6 +95,20 @@ def test_burn_requires_board_id_and_routes_exact_host(config, tmp_path, monkeypa
     assert "SR burn: ready" in capsys.readouterr().out
 
 
+def test_acquire_asks_the_host_for_a_provisioning_lease_only_on_request(config, monkeypatch):
+    payloads = []
+
+    def call(self, index, action, payload, **kwargs):
+        payloads.append(payload)
+        return reservation()["lease"]
+
+    monkeypatch.setattr(pool.SrBoardsControl, "call", call)
+    control = pool.SrBoardsControl(pool=config)
+    control.acquire()
+    control.acquire(provisioning=True)
+    assert ["provisioning" in payload for payload in payloads] == [False, True]
+
+
 def test_burn_all_continues_after_failure_and_exits_nonzero(config, tmp_path, monkeypatch):
     path = write_control(tmp_path, config)
     base = reservation()["lease"]["board"]
@@ -198,12 +212,12 @@ def test_burn_zephyr_image_is_staged_and_must_be_echoed(config, tmp_path, monkey
     assert removed == ["sr-abc", "sr-abc"]
 
 
-def test_burn_frees_reservation_only_for_the_burned_board(config, tmp_path, monkeypatch):
+def test_burn_uses_the_pinned_lease_without_releasing_the_board(config, tmp_path, monkeypatch):
     path = write_control(tmp_path, config)
     document = json.loads(path.read_text())
     document.update(status="active", reservation=reservation("board-a"))
     path.write_text(json.dumps(document))
-    released = []
+    payloads = []
 
     def call(self, index, action, payload, **kwargs):
         if action == "discover":
@@ -211,17 +225,21 @@ def test_burn_frees_reservation_only_for_the_burned_board(config, tmp_path, monk
                 {**reservation("board-a")["lease"]["board"], "state": "available"},
                 {**reservation("board-b")["lease"]["board"], "state": "available"},
             ]
+        payloads.append(payload)
         return {"ready": True, "board_id": payload["board_id"]}
 
     monkeypatch.setattr(pool.SrBoardsControl, "call", call)
-    monkeypatch.setattr(pool.SrBoardsControl, "release", lambda self, res: released.append(res["lease"]["board"]["board_id"]))
+    monkeypatch.setattr(pool.SrBoardsControl, "release", lambda *args: pytest.fail("released"))
+    monkeypatch.setattr(pool.SrBoardsControl, "acquire", lambda *args, **kwargs: pytest.fail("acquired"))
     base = ["burn", "--board-lease", str(path)]
 
     assert main(base + ["--sr-board-id", "board-b"]) == 0
-    assert released == []
+    assert "lease" not in payloads[-1]
     assert main(base + ["--sr-board-id", "board-a"]) == 0
-    assert released == ["board-a"]
-    assert json.loads(path.read_text())["status"] == "released"
+    assert payloads[-1]["lease"]["token"] == reservation("board-a")["lease"]["token"]
+    saved = json.loads(path.read_text())
+    assert saved["status"] == "active"
+    assert saved["reservation"]["lease"]["board"]["board_id"] == "board-a"
 
 
 def test_release_of_expired_lease_clears_local_reservation(config, tmp_path, monkeypatch):
@@ -236,6 +254,29 @@ def test_release_of_expired_lease_clears_local_reservation(config, tmp_path, mon
     monkeypatch.setattr(pool.SrBoardsControl, "release", release)
     main(["boards", "release", "--control-file", str(path)])
     assert not path.exists()
+
+
+def test_burn_forces_the_flash_of_an_explicit_image_on_the_pinned_board(config, tmp_path, monkeypatch):
+    path = write_control(tmp_path, config)
+    document = json.loads(path.read_text())
+    document.update(status="active", reservation=reservation("board-a"))
+    path.write_text(json.dumps(document))
+    image = tmp_path / "zephyr.bin"
+    image.write_bytes(b"image")
+    payloads = []
+
+    def call(self, index, action, payload, **kwargs):
+        if action == "discover":
+            return [{**reservation()["lease"]["board"], "state": "new"}]
+        payloads.append(payload)
+        return {"ready": True, "board_id": "board-a", "zephyr_image": "/ws/zephyr.bin"}
+
+    monkeypatch.setattr(pool.SrBoardsControl, "call", call)
+    monkeypatch.setattr(burn_sr, "_stage_zephyr_image", lambda c, i, local: burn_sr._StagedImage("ws", "/ws/zephyr.bin"))
+    monkeypatch.setattr(burn_sr, "_remove_workspace", lambda *args: None)
+
+    assert main(["burn", "--board-lease", str(path), "--zephyr-image", str(image)]) == 0
+    assert payloads[-1]["board_id"] == "board-a" and payloads[-1]["force"] is True
 
 
 def test_burn_zephyr_image_must_exist_and_needs_sr_lease(config, tmp_path):
@@ -413,10 +454,13 @@ def test_board_with_explicit_reservation_neither_acquires_nor_releases(config, t
     monkeypatch.setattr(pool.SrBoardsControl, "acquire", lambda *args, **kwargs: pytest.fail("acquired"))
     monkeypatch.setattr(pool.SrBoardsControl, "release", lambda *args: pytest.fail("released"))
     monkeypatch.setattr(pool.SrBoardsControl, "transport", lambda self, index: "runner")
+    renewals = []
+    monkeypatch.setattr(pool.SrBoardsControl, "renew_reservation", lambda self, wait=False: renewals.append(wait))
 
     with pool.SrBoardsControl(str(lease_file)) as controller:
         with controller.board() as (remote_target, lease, runner):
             assert lease["board"]["board_id"] == "board-b"
+    assert renewals == [True]
     assert pool.load_sr_lease_target(lease_file).address == "host-a"
 
 

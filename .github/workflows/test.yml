@@ -31,6 +31,7 @@ jobs:
     uses: ./.github/workflows/build-torq.yml    
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+      SRSDK_SSH_PRIVATE_KEY: ${{ secrets.SRSDK_SSH_PRIVATE_KEY }}
 
   test:
     name: Test
@@ -43,6 +44,7 @@ jobs:
       test_astra_machina_sl: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sl')) }}
       test_astra_machina_sr: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-astra-machina-sr')) }}
       test_aws_fpga: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'test-aws')) }}
+      zephyr_image: ${{ vars.SRSDK_REPOSITORY_URL != '' }}
       
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}

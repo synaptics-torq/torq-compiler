@@ -1,0 +1,12 @@
+type: docker_image
+
+dockerfile: build/components/zephyr-image/Dockerfile
+
+# the SR SDK workspace is cloned into the image (see the Dockerfile), so the SSH access is needed
+# at image build time only
+secrets:
+  srsdk_ssh_key: SRSDK_SSH_PRIVATE_KEY
+  srsdk_repository_url: SRSDK_REPOSITORY_URL
+
+sources:
+  - scripts/zephyr.gitlink

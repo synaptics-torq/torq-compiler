@@ -20,6 +20,11 @@ on:
         required: false
         default: true
         type: boolean
+      zephyr_image:
+        description: Flash the Zephyr sample built by the build workflow on the SR boards before the tests
+        required: false
+        default: false
+        type: boolean
       test_aws_fpga:
         required: false
         default: true
@@ -94,6 +99,7 @@ jobs:
     with:
       image_name: ${{ fromJSON(inputs.manifest)['docker-image-tests'].image }}
       manifest: ${{ inputs.manifest }}
+      zephyr_image: ${{ inputs.zephyr_image }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}

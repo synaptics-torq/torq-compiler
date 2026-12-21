@@ -1,0 +1,19 @@
+type: archive
+artifact: .component-build/zephyr-sample/zephyr.bin
+
+docker_image:
+  type: component
+  name: zephyr-image
+
+# the build needs the torq-compiler sources of this commit (build.sh copies them into the SR SDK);
+# the staged checkout has no git metadata, so the submodules are listed explicitly
+sources:
+  - runtime
+  - third_party/torq-hw
+  - third_party/iree
+  - CMakeLists.txt
+  - iree_runtime_plugin.cmake
+
+submodules:
+  - third_party/iree
+  - third_party/iree/third_party/flatcc

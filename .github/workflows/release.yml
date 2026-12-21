@@ -33,6 +33,7 @@ jobs:
       release: true
     secrets:
       LINUX_KERNEL_SSH_KEY: ${{ secrets.LINUX_KERNEL_SSH_KEY }}
+      SRSDK_SSH_PRIVATE_KEY: ${{ secrets.SRSDK_SSH_PRIVATE_KEY }}
 
   test:
     name: Test release
@@ -41,6 +42,7 @@ jobs:
     uses: ./.github/workflows/test-build.yml
     with:
       manifest: ${{ needs.build.outputs.x86 }}
+      zephyr_image: ${{ vars.SRSDK_REPOSITORY_URL != '' }}
     secrets:
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}

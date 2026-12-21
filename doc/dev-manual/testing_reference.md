@@ -249,8 +249,13 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 - **SR host:** the SR job runs in the test container on the Linux PC that is connected to the
   boards, using local transport. The board pool is read from ``/etc/torq/astra-sr-pool-config.json``,
   and ``ASTRA_MACHINA_SR_DOCKER_OPTIONS`` mounts it with the ``torq-cli`` assets and passes through
-  the JTAG and console devices. The job doesn't flash or boot boards, so each one must already show
-  the ``torq>`` prompt. Tests run with ``-n 4``; the board lease serializes board access.
+  the JTAG and console devices; the pool file is only read, so the mount can be read-only. The job
+  acquires one board with ``torq-lab boards acquire`` (with ``--sr-provision`` when it flashes) and keeps it pinned until "Release bench",
+  instead of leasing a board per test; each test renews the lease. When ``SRSDK_REPOSITORY_URL`` is
+  set, the job also flashes the ``zephyr.bin`` built by Forge (``zephyr-sample``) to that board with
+  ``torq-lab burn --zephyr-image``, on every run. Without it, the job flashes nothing, and the board
+  must already show the ``torq>`` prompt. Tests run with ``-n 4`` on the pinned board; the host's
+  bench lock (``lock_file``) serializes the runs on it.
 - **All jobs** pass ``--tflite-layer-test-generate-full-model-only``. They check out ``extras``
   at the commit of ``scripts/extras.gitlink`` (update it with ``scripts/pin_extras.sh``), and
   upload their results to the test dashboard.
