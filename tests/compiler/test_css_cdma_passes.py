@@ -1543,6 +1543,49 @@ module {
     assert inplace_invs[0].count("#torq_hl.buffer<") == 2, inplace_invs[0]
 
 
+@pytest.mark.ci
+def test_cpu_program_scalar_inputs_in_first_use_order(torq_compiler, tmp_path):
+    """A CPU program takes its scalar inputs in the order of their first use, not in an order that
+    depends on pointer values, which made compiles of the same input give different vmfbs."""
+    ir = """
+#map = affine_map<(d0) -> (d0)>
+module {
+  func.func @scalar_inputs(%x: tensor<8xi32>, %a: i8, %b: i16, %c: i32, %d: i64, %e: f32)
+      -> tensor<8xi32> {
+    %init = tensor.empty() : tensor<8xi32>
+    %r = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel"]}
+        ins(%x : tensor<8xi32>) outs(%init : tensor<8xi32>) {
+      ^bb0(%in: i32, %out: i32):
+        %d32 = arith.trunci %d : i64 to i32
+        %b32 = arith.extsi %b : i16 to i32
+        %e32 = arith.fptosi %e : f32 to i32
+        %a32 = arith.extsi %a : i8 to i32
+        %s0 = arith.addi %in, %d32 : i32
+        %s1 = arith.addi %s0, %b32 : i32
+        %s2 = arith.addi %s1, %e32 : i32
+        %s3 = arith.addi %s2, %a32 : i32
+        %s4 = arith.addi %s3, %c : i32
+        linalg.yield %s4 : i32
+    } -> tensor<8xi32>
+    return %r : tensor<8xi32>
+  }
+}
+"""
+    proc = run_iree_opt(
+        torq_compiler,
+        tmp_path,
+        "cpu-program-scalar-inputs",
+        ir,
+        "builtin.module(torq-assign-operations-to-cpu-programs)",
+    )
+    calls = re.findall(r"torq_hl\.call_program [^\n]*", proc.stdout)
+    assert len(calls) == 1, proc.stdout
+    # The scalar inputs are the rank-0 tensors among the call's operand types
+    operand_types = calls[0].split(" : (", 1)[1]
+    scalar_types = re.findall(r"tensor<([a-z]+\d+)\b", operand_types)
+    assert scalar_types == ["i64", "i16", "f32", "i8", "i32"], calls[0]
+
+
 _SORT_IN_PLACE_IR = """
 func.func @main(%arg_in: memref<8xi32>, %arg_out: memref<8xi32>) {{
   %in = memref.alloca() : memref<8xi32>

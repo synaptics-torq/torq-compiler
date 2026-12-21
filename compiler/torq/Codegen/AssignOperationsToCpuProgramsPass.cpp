@@ -574,8 +574,10 @@ static void convertScalarInOutsToTensors(SmallVector<OutliningGroup> &groups) {
             op->walk([&](Operation *nestedOp) { outlinedOps.insert(nestedOp); });
         }
 
-        DenseSet<Value> scalarInputs;
-        DenseSet<Value> scalarOutputs;
+        // SetVector, not DenseSet: the program's arguments are created in the order of these sets,
+        // which must not depend on pointer values for the compiled output to be reproducible
+        SetVector<Value> scalarInputs;
+        SetVector<Value> scalarOutputs;
 
         for (auto toOutlineOp : group.toOutline) {
 
@@ -629,7 +631,9 @@ static void convertScalarInOutsToTensors(SmallVector<OutliningGroup> &groups) {
             });
         }
 
-        for (auto scalarInput : scalarInputs) {
+        // In reverse, since each input goes to the front of the group: the program then takes the
+        // scalar inputs in the order of their first use
+        for (auto scalarInput : llvm::reverse(scalarInputs)) {
 
             OpBuilder rewriter(scalarInput.getContext());
             rewriter.setInsertionPointAfterValue(scalarInput);
