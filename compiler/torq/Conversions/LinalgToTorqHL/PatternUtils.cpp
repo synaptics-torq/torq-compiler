@@ -19,6 +19,7 @@
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
@@ -4041,6 +4042,10 @@ static bool tracesToEpilogueSourceWorker(
         return false;
     if (isa<arith::ConstantOp, linalg::FillOp, tensor::EmptyOp>(defOp))
         return true;
+    // The tile-fit probe's stand-in for a cut loop's tensor.empty init.
+    if (auto loc = dyn_cast<NameLoc>(defOp->getLoc()))
+        if (isa<bufferization::AllocTensorOp>(defOp) && loc.getName() == TORQ_PROBE_LOOP_INIT)
+            return true;
     if (auto insert = dyn_cast<tensor::InsertSliceOp>(defOp))
         // The result is the destination buffer with a region of the source
         // inserted: a constant pipeline only when both sides are.  A runtime

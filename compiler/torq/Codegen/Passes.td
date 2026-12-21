@@ -738,6 +738,7 @@ def ReplaceForLoopsWithMidIteration :
       "mlir::syna::torq::createReplaceForLoopsWithMidIterationPass()";
 
   let dependentDialects = [
+        "bufferization::BufferizationDialect",
         "linalg::LinalgDialect",
     ];
 

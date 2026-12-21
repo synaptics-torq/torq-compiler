@@ -75,16 +75,13 @@ def test_large_integer_downsample_is_tiled(case_config, chip_config, torq_compil
     np.testing.assert_array_equal(torq_results.data[0], data[:, :, ::2, ::case_config["scale_w"]])
 
 
-# The tile-fit probe is stricter than the real pipeline, so it can answer "no
-# tile fits" for a block the real pipeline places fine. Reaching that answer
-# needs an LRAM much smaller than any real chip: 8KB is 1/64 of an SL2610.
+# An LRAM much smaller than any real chip: 8KB is 1/64 of an SL2610.
 # `hw_id` is a number, not a name (SL2610 is 0).
 TIGHT_LRAM_HW = "0:8:2:coral_v1:nss_v1"
 
-# These compile at 8KB only if fitTileToMemory keeps the minimum tile instead of
-# reporting a failure the caller reads as "this op cannot be tiled"
-# (synaptics-torq/torq-compiler-dev#2305). The pooling cases show that the
-# symptom is not specific to convolution.
+# fitTileToMemory once reported "no tile fits" as a failure that the caller read
+# as "this op cannot be tiled" (synaptics-torq/torq-compiler-dev#2305). The
+# pooling cases show that the symptom is not specific to convolution.
 NO_FIT_MODELS = [
     "linalg_ops/conv1d-ncw-fcw-multichannel-kw3-bias-bf16",
     "linalg_ops/conv1d-ncw-fcw-multichannel-kw3-f32out-bf16",
@@ -98,14 +95,12 @@ NO_FIT_MODELS = [
 
 @pytest.mark.ci
 @pytest.mark.parametrize("model_name", NO_FIT_MODELS)
-def test_no_probe_tile_fits_uses_minimum_tile(model_name, torq_compiler, tmp_path):
-    """When no tile fits the memory probe, tile-and-fuse must use the minimum
-    tile and let the real pipeline decide, not leave the op untiled.
+def test_tight_lram_tile_compiles(model_name, torq_compiler, tmp_path):
+    """A tile that fits the memory probe must also fit the real pipeline.
 
-    An untiled op is never smaller than the minimum tile, so leaving it untiled
-    only moves the failure to the real allocation. Before the fix these seven
-    models fail at 8KB LRAM with "operation can't be tiled: no more domains to
-    tile" followed by "cannot allocate ...".
+    The probe once took a runtime weight for a compile-time constant and dropped
+    its NPU layout transform, so at 8KB it accepted tiles the real pipeline
+    could not place.
     """
     model = MODELS_DIR / f"{model_name}.mlir"
     vmfb = tmp_path / f"{model.stem}.vmfb"
@@ -126,11 +121,61 @@ def test_no_probe_tile_fits_uses_minimum_tile(model_name, torq_compiler, tmp_pat
     assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
     assert vmfb.stat().st_size > 0, "compile produced an empty binary"
 
+
+# Smaller than the minimum tile of every model below, in the probe and in the real pipeline.
+NO_FIT_HW = "0:6:2:coral_v1:nss_v1"
+
+# At 6KB the mixed-phase maxpool compiles for over ten minutes.
+MIN_TILE_MODELS = [m for m in NO_FIT_MODELS if "mixed-phase" not in m]
+
+
+@pytest.mark.parametrize("model_name", MIN_TILE_MODELS)
+def test_no_probe_tile_fits_uses_minimum_tile(model_name, torq_compiler, tmp_path):
+    """When no tile fits the memory probe, tile-and-fuse must use the minimum
+    tile and let the real pipeline decide, not leave the op untiled.
+
+    An untiled op is never smaller than the minimum tile, so leaving it untiled
+    only moves the failure. The probe is exact for these models, so the real
+    pipeline must then fail on the minimum tile with its own allocation error.
+    """
+    model = MODELS_DIR / f"{model_name}.mlir"
+
+    cmd = [
+        str(torq_compiler.file_path),
+        str(model),
+        "-o",
+        str(tmp_path / f"{model.stem}.vmfb"),
+        f"--torq-hw={NO_FIT_HW}",
+        "--torq-target-host-triple=native",
+        "--torq-disable-host",
+        "--torq-disable-css",
+        "--mlir-disable-threading",
+        "--mlir-elide-elementsattrs-if-larger=16",
+        "--mlir-print-ir-after=torq-tile-and-fuse",
+    ]
+    print("Compiling with:", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+
     # The point of the test is this path, so fail loudly if a later change stops
-    # reaching it -- the compile would still pass and the test would be empty.
+    # reaching it.
     assert "no tile fits the memory probe" in proc.stderr, (
         f"the no-fit path was never taken, so this test proves nothing:\n{proc.stderr}"
     )
+    assert "can't be tiled" not in proc.stderr, proc.stderr
+
+    # The probe prints its own runs as @fit_tile_to_memory_*; keep the dispatch.
+    dumps = [
+        dump
+        for dump in proc.stderr.split("// -----// IR Dump After")
+        if re.search(r"func\.func @\w*_dispatch_", dump)
+    ]
+    assert dumps, "no dump of the dispatch after torq-tile-and-fuse"
+    assert "scf.for" in dumps[-1], f"the op was left untiled:\n{dumps[-1]}"
+
+    assert proc.returncode != 0, (
+        "the minimum tile now fits, so this test proves nothing: lower the LRAM in NO_FIT_HW"
+    )
+    assert "error: failed to allocate LRAM addresses" in proc.stderr, proc.stderr
 
 
 # Even the minimum tile of this maxpool needs more than 4KB of LRAM.
@@ -461,3 +506,112 @@ def test_producer_fused_in_m_tiled_matmul(torq_compiler, tmp_path):
     nests = outer_loop_nests(torq_compiler, tmp_path, PRODUCER_M_TILED_MODEL, [])
     assert any(nest["matmul"] for nest in nests), f"the matmul is no longer tiled: {nests}"
     assert producer_fused(nests), f"the producer is not fused although nothing is recomputed: {nests}"
+
+
+# The probe cut the FFN-up loop to one tile whose write-back into an empty tensor looked like
+# a concat, so it kept the whole 3200x162 intermediate in LRAM and the conv fell to 7x1 tiles.
+FFN_MODEL = MODELS_DIR / "tosa_ops" / "conv1x1-ffn-lram-filling-intermediate-i8.mlir"
+
+
+# 162 and 170 tokens straddle the SL2610 KeepConcat budget (lram-size 523008, 518,400 B vs 544,000 B).
+def ffn_up_tile_count(torq_compiler, tmp_path, tokens):
+    """Compile the FFN with `tokens` tokens and return the tile count of the FFN-up loop nest."""
+    model = tmp_path / f"ffn-{tokens}.mlir"
+    model.write_text(FFN_MODEL.read_text().replace("162", str(tokens)))
+    cmd = [
+        str(torq_compiler.file_path),
+        str(model),
+        "-o",
+        str(tmp_path / f"ffn-{tokens}.vmfb"),
+        "--torq-hw=SL2610",
+        "--torq-target-host-triple=native",
+        "--torq-disable-host",
+        "--torq-disable-css",
+        "--mlir-disable-threading",
+        "--mlir-elide-elementsattrs-if-larger=16",
+        "--mlir-print-ir-after=torq-tile-and-fuse",
+    ]
+    print("Compiling with:", " ".join(cmd))
+
+    # The FFN-up loops are the ones that carry the 3200-channel intermediate. Stop the
+    # compile at that dump: with too many tiles, the rest of it takes very long.
+    up_type = f"tensor<1x3200x{tokens}x1xi8>"
+    dump = None
+    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as proc:
+        lines = None
+        for line in proc.stderr:
+            if line.startswith("// -----// IR Dump After TileAndFuse"):
+                lines = []
+            elif lines is not None:
+                lines.append(line)
+                if line.rstrip() == "}":
+                    text = "".join(lines)
+                    if re.search(r"func\.func @\w*_dispatch_", text) and up_type in text:
+                        dump = text
+                        break
+                    lines = None
+        proc.kill()
+    assert dump, "no dump of the FFN dispatch after torq-tile-and-fuse"
+
+    tiles = 1
+    loops = 0
+    for extent, step in re.findall(
+        rf"scf\.for %\S+ = %\S+ to %c(\d+)(?:_\d+)? step %c(\d+)(?:_\d+)? .*-> \({re.escape(up_type)}\)",
+        dump,
+    ):
+        tiles *= -(-int(extent) // int(step))
+        loops += 1
+    assert loops, f"no FFN-up loop matched in:\n{dump}"
+    return tiles
+
+
+@pytest.mark.ci
+def test_probe_tile_write_back_is_not_a_concat(torq_compiler, tmp_path):
+    """More tokens never need fewer tiles: 162 tokens must not tile finer than 170."""
+    assert ffn_up_tile_count(torq_compiler, tmp_path, 162) <= ffn_up_tile_count(
+        torq_compiler, tmp_path, 170
+    )
+
+
+# KeepConcatInLram must still keep these in LRAM: the probe fix stops only the cut loop's
+# write-back from looking like a concat. Values are the LRAM-destination inserts expected.
+KEEP_CONCAT_MODELS = {
+    "keep-concat-three-inserts-i8": 3,
+    "keep-concat-duplicate-operand-i8": 3,
+    # the conv's padded input: one partial insert below the pad row
+    "keep-concat-partial-pad-insert-i8": 1,
+}
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("model_name", sorted(KEEP_CONCAT_MODELS))
+def test_keep_concat_in_lram(model_name, torq_compiler, tmp_path):
+    model = MODELS_DIR / "tosa_ops" / f"{model_name}.mlir"
+    cmd = [
+        str(torq_compiler.file_path),
+        str(model),
+        "-o",
+        str(tmp_path / f"{model_name}.vmfb"),
+        "--torq-hw=SL2610",
+        "--torq-target-host-triple=native",
+        "--torq-disable-host",
+        "--torq-disable-css",
+        "--mlir-disable-threading",
+        "--mlir-elide-elementsattrs-if-larger=16",
+        "--mlir-print-ir-after=torq-fold-convert",
+    ]
+    print("Compiling with:", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, f"compile failed:\n{proc.stderr}"
+
+    # The probe prints its own runs too; keep the dispatch's last FoldConvert.
+    dumps = [
+        dump
+        for dump in proc.stderr.split("// -----// IR Dump After")
+        if re.search(r"func\.func @\w*_dispatch_", dump)
+    ]
+    assert dumps, "no dump of the dispatch after torq-fold-convert"
+    lram_inserts = re.findall(
+        r"= tensor\.insert_slice .* into tensor<[^>]*mem_space = lram>>$", dumps[-1], re.M
+    )
+    assert len(lram_inserts) == KEEP_CONCAT_MODELS[model_name], dumps[-1]

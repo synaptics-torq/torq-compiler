@@ -86,7 +86,10 @@ def test_conv_fallback_preserves_spatial_minimum(torq_compiler, tmp_path, hw):
     channels, height, width = steps
     assert 0 < channels < 16
     assert (height, width) == (1, 1)
-    assert f"tensor<1x{channels}x1x1xbf16>" in ir
+    # The weight is a function argument, so the probe charges its NPU layout transform; when F
+    # doesn't divide the 16 channels, they end in a remainder tile of dynamic size.
+    tile = channels if 16 % channels == 0 else "?"
+    assert f"tensor<1x{tile}x1x1xbf16>" in ir
 
 
 @pytest.mark.ci

@@ -9,7 +9,9 @@
 #include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "torq/Conversions/LinalgToTorqHL/PatternUtils.h"
 
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -61,8 +63,26 @@ struct ReduceForOp : public OpRewritePattern<scf::ForOp> {
             rewriter, forOp.getLoc(), rewriter.getIndexAttr(midPoint + *step)
         );
 
-        forOp.setLowerBound(newLb);
-        forOp.setUpperBound(newUb);
+        // The real loop writes this tile into the tiles before it, not into an empty tensor, so
+        // the one-trip loop's write-back must not look like a concat (KeepConcatInLram).
+        SmallVector<Value> newInits;
+        for (Value init : forOp.getInitArgs()) {
+            if (auto emptyOp = init.getDefiningOp<tensor::EmptyOp>()) {
+                rewriter.setInsertionPoint(forOp);
+                Location loc =
+                    NameLoc::get(rewriter.getStringAttr(TORQ_PROBE_LOOP_INIT), emptyOp.getLoc());
+                init = bufferization::AllocTensorOp::create(
+                    rewriter, loc, emptyOp.getType(), emptyOp.getDynamicSizes()
+                );
+            }
+            newInits.push_back(init);
+        }
+
+        rewriter.modifyOpInPlace(forOp, [&] {
+            forOp.getInitArgsMutable().assign(newInits);
+            forOp.setLowerBound(newLb);
+            forOp.setUpperBound(newUb);
+        });
 
         return success();
     }

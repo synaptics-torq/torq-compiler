@@ -9,6 +9,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
@@ -296,6 +297,15 @@ FailureOr<Value> createCompileTimeConstOp(Operation *maybeConstOp, RewriterBase 
                 auto bArg = dyn_cast<BlockArgument>(definingValue);
                 if (!bArg)
                     continue;
+
+                // A function argument is an input, like a dispatch load: the tile-fit probe
+                // passes the dispatch's loaded tensors this way. It marks the ones computed
+                // from constants only (kProbeComputedArgAttr), which stay constant.
+                if (bArg.getOwner()->isEntryBlock()) {
+                    auto funcOp = dyn_cast<FunctionOpInterface>(bArg.getOwner()->getParentOp());
+                    if (funcOp && !funcOp.getArgAttr(bArg.getArgNumber(), kProbeComputedArgAttr))
+                        return failure();
+                }
 
                 defOp = getDefiningOpForBlockArg(bArg);
                 if (!defOp)

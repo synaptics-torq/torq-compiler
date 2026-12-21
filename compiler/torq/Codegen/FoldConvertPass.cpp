@@ -1100,6 +1100,11 @@ class KeepConcatInLram : public OpRewritePattern<tensor::InsertSliceOp> {
             }
         }
 
+        // a dynamic shape cannot be sized against LRAM
+        if (!destType.hasStaticShape()) {
+            return failure();
+        }
+
         // keep track of the types the chain of insert slice ops
         SmallVector<tensor::InsertSliceOp> insertOps;
 

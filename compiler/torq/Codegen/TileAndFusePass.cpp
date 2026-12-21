@@ -43,6 +43,8 @@
 #include "torq/Utils/TorqHw.h"
 #include "torq/Utils/TorqUtils.h"
 
+#include "iree/compiler/Dialect/HAL/IR/HALOps.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/Utils.h"
@@ -864,6 +866,39 @@ static ProbeInputKind classifyProbeInput(Value input, Operation *consumerOp) {
     return ProbeInputKind::Passthrough;
 }
 
+// Whether `root` is computed from a dispatch load or a tensor function arg that is not marked
+// kProbeComputedArgAttr, also through the values that region bodies use from above.
+static bool dependsOnRuntimeInput(Value root) {
+    SmallVector<Value> worklist{root};
+    DenseSet<Value> seen;
+    while (!worklist.empty()) {
+        Value v = worklist.pop_back_val();
+        if (!seen.insert(v).second)
+            continue;
+        if (auto arg = dyn_cast<BlockArgument>(v)) {
+            Operation *parent = arg.getOwner()->getParentOp();
+            if (auto funcOp = dyn_cast<FunctionOpInterface>(parent)) {
+                if (isa<TensorType>(arg.getType()) &&
+                    !funcOp.getArgAttr(arg.getArgNumber(), kProbeComputedArgAttr))
+                    return true;
+                continue;
+            }
+            llvm::append_range(worklist, parent->getOperands());
+            continue;
+        }
+        Operation *def = v.getDefiningOp();
+        if (isa<IREE::TensorExt::DispatchTensorLoadOp, IREE::HAL::InterfaceBindingSubspanOp>(def))
+            return true;
+        llvm::append_range(worklist, def->getOperands());
+        def->walk([&](Operation *nested) {
+            for (Value operand : nested->getOperands())
+                if (!def->isAncestor(operand.getParentRegion()->getParentOp()))
+                    worklist.push_back(operand);
+        });
+    }
+    return false;
+}
+
 // Construct a module with a single function, that includes tilingInterfaceOp
 // and producerOps, and any other producers needed to keep pattern-fuse-groups
 // intact. In addition, other ops that are not TilingInterface, that drive the
@@ -945,14 +980,21 @@ ModuleOp extractOpsForMemoryCheck(
 
     IRMapping extractionMap;
 
+    auto markComputed = [&](unsigned idx, Value input) {
+        if (!dependsOnRuntimeInput(input))
+            funcOp.setArgAttr(idx, kProbeComputedArgAttr, builder.getUnitAttr());
+    };
     auto args = funcOp.getFunctionBody().getArguments();
     unsigned argIdx = tilingInfo.tilingOrder.size();
     for (Value input : payloadTensors) {
         funcOp.setArgAttr(argIdx, kLramPayloadArgAttr, builder.getUnitAttr());
+        markComputed(argIdx, input);
         extractionMap.map(input, args[argIdx++]);
     }
-    for (Value input : passthroughInputs)
+    for (Value input : passthroughInputs) {
+        markComputed(argIdx, input);
         extractionMap.map(input, args[argIdx++]);
+    }
     assert(argIdx == args.size() && "payload and passthrough args must match function signature");
 
     // We have to clone `ops` in the order they appear in their parent block.
@@ -1039,6 +1081,8 @@ static LogicalResult replaceWithArg(func::FuncOp funcOp, Value result, ProbeInpu
         return failure();
     if (kind == ProbeInputKind::Payload)
         funcOp.setArgAttr(argIdx, kLramPayloadArgAttr, UnitAttr::get(funcOp.getContext()));
+    if (!dependsOnRuntimeInput(result))
+        funcOp.setArgAttr(argIdx, kProbeComputedArgAttr, UnitAttr::get(funcOp.getContext()));
     result.replaceAllUsesWith(funcOp.getArgument(argIdx));
     return success();
 }

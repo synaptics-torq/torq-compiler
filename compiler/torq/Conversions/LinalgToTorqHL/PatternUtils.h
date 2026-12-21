@@ -24,6 +24,9 @@ extern const std::string TORQ_FUSE_GROUP;
 // Set on the scf.for loops ReductionTilingPass creates. Each loop writes each
 // slot of its partial-result buffer once.
 inline constexpr llvm::StringLiteral TORQ_REDUCTION_TILING_LOOP = "torq-reduction-tiling-loop";
+// Location name of the uninitialized alloc_tensor that ReplaceForLoopsWithMidIteration gives a
+// loop in place of its tensor.empty init. Unlike the probe's payload allocs, it holds no data.
+inline constexpr llvm::StringLiteral TORQ_PROBE_LOOP_INIT = "torq.probe_loop_init";
 // Marks a generic rewritten from a batch-invariant-weight batch_matmul
 // (replaceBatchMatmulWithBroadcastGeneric): still a matmul to the tiling heuristics.
 extern const std::string TORQ_BROADCAST_MATMUL;
