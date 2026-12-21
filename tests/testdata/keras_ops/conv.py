@@ -79,10 +79,14 @@ _ALU_MODE_DILATED_CONVS = [
     ((4, 4, 16), 12, (3, 3), (1, 1), "same", (2, 2)),
 ]
 
-# int8 "same" convs whose kernel, with its dilation, is wider than 7: the 3x3 one runs on the
-# CSS
+# int8 convs whose kernel, with its dilation, is wider than 7: they run on the slices as one
+# dilation-1 conv per phase of the dilation. The 2x2 kernel with dilation 7 has an uneven "same"
+# pad (3 and 4), so its phases get different pads.
 _WIDE_DILATED_CONVS = [
     ((20, 20, 8), 8, (3, 3), (1, 1), "same", (4, 4)),
+    ((20, 20, 8), 8, (3, 3), (1, 1), "valid", (4, 4)),
+    ((24, 24, 16), 16, (3, 3), (1, 1), "same", (2, 4)),
+    ((16, 16, 8), 8, (2, 2), (1, 1), "same", (7, 7)),
 ]
 
 # int8 one-row convs whose kernel, with its dilation, is wider than 7: they run on the slices as a
@@ -138,11 +142,11 @@ for _c in _ALU_MODE_CONVS:
     _key = _name(*_c)
     _add(_key, conv2d(*_c))
     CONFIG[_key] = {"quantize": ("int8",)}
-for *_c, _dil in _ALU_MODE_DILATED_CONVS + _WIDE_DILATED_CONVS:
+for *_c, _dil in _ALU_MODE_DILATED_CONVS:
     _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
     _add(_key, conv2d(*_c, dilation_rate=_dil))
     CONFIG[_key] = {"quantize": ("int8",)}
-for *_c, _dil in _ROW_DILATED_CONVS:
+for *_c, _dil in _WIDE_DILATED_CONVS + _ROW_DILATED_CONVS:
     _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
     _add(_key, conv2d(*_c, dilation_rate=_dil))
     CONFIG[_key] = {"quantize": ("int8",),

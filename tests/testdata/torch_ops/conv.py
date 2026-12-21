@@ -652,6 +652,18 @@ CASES = {
         bias_range=(-0.25, 0.25),
         dilations=[1, 4], group=8, kernel_shape=[1, 3], pads=[0, 4, 0, 4], strides=[1, 1],
     ),
+    # "same" 3x3 convs with dilation 4 (a 9x9 dilated kernel): one dilation-1 conv per phase of
+    # the dilation, each with its own padding.
+    "conv2d_bf16_8x8x3x3_d4_pad4_8x20x20": partial(
+        _make_conv, [1, 8, 20, 20], [8, 8, 3, 3], [1, 8, 20, 20], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25),
+        dilations=[4, 4], group=1, kernel_shape=[3, 3], pads=[4, 4, 4, 4], strides=[1, 1],
+    ),
+    "depthwise_conv2d_bf16_8x3x3_d4_pad4_8x20x20": partial(
+        _make_conv, [1, 8, 20, 20], [8, 1, 3, 3], [1, 8, 20, 20], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25),
+        dilations=[4, 4], group=8, kernel_shape=[3, 3], pads=[4, 4, 4, 4], strides=[1, 1],
+    ),
     "depthwise_conv2d_bf16_8x3x3_s2_into_s2_segment_output_8x8x40": partial(
         _make_conv_relu_conv,
         convolved_shape=[1, 8, 4, 20],
@@ -798,6 +810,12 @@ CONFIG = {
     "conv2d_bf16_chain_k5s2_k3s2_k3s2_32x240x320": {"comparison": {"allowed_wrong": 0.002}},
     # Must run on the slices.
     "depthwise_conv2d_bf16_24x1x9_24x1x100": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
+    },
+    "conv2d_bf16_8x8x3x3_d4_pad4_8x20x20": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
+    },
+    "depthwise_conv2d_bf16_8x3x3_d4_pad4_8x20x20": {
         "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
     },
     # bf16 output of an f32 model: compared with the abs gate, at about one bf16 ULP of the

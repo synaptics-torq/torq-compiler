@@ -58,7 +58,7 @@ _ONE_ROW_STRIDE1X2_CSS = [
 # dilation-1 conv over the input cut into rows of d columns, unless its channels are whole blocks
 # of 32 (int8): the 1D depthwise kernel takes those, and the undilated one-row convs. That kernel
 # runs a partial last block too (8 channels, 32 + 8), and SL2610 slices its channels in whole
-# blocks. The "valid" 3x3 conv is split into convs that fit; the "same" one runs on the CSS.
+# blocks. A 2-D conv runs as one dilation-1 conv per phase of the dilation.
 _WIDE = [
     ((1, 100, 8), (1, 3), "same", (1, 3)),
     ((1, 100, 8), (1, 3), "same", (1, 4)),
@@ -72,6 +72,7 @@ _WIDE = [
     ((100, 1, 8), (3, 1), "same", (4, 1)),
     ((20, 20, 8), (3, 3), "same", (4, 4)),
     ((20, 20, 8), (3, 3), "valid", (4, 4)),
+    ((24, 24, 16), (3, 3), "same", (2, 4)),
 ]
 
 
@@ -103,8 +104,8 @@ for _shape, _kernel, _padding, _dil in _WIDE:
         _shape, _kernel, (1, 1), _padding, dilation_rate=_dil
     )
 
-# The stride-2 global cases, the in-limit one-row stride (1, 2) cases and the one-row and
-# one-column wide convs (the 7-tap one included) must run on the slices.
+# The stride-2 global cases, the in-limit one-row stride (1, 2) cases and the wide convs (the
+# 7-tap one included) must run on the slices.
 _NSS_ONLY = {"compiler_options": ["--torq-disable-host", "--torq-disable-css"]}
 CONFIG = {
     **{_name(shape, kernel, padding, strides=(2, 2)): _NSS_ONLY
@@ -112,5 +113,5 @@ CONFIG = {
     **{_name(shape, kernel, padding, strides=(1, 2)): _NSS_ONLY
        for shape, kernel, padding in _ONE_ROW_STRIDE1X2_NSS},
     **{_wide_name(shape, kernel, padding, dil): _NSS_ONLY
-       for shape, kernel, padding, dil in _WIDE if 1 in shape[:2]},
+       for shape, kernel, padding, dil in _WIDE},
 }

@@ -38,7 +38,10 @@
 //    into residue classes; for each offset o in {0, stride, ...,
 //    dilation*rstride - stride} a stride-rstride, dilation-1 conv over the
 //    o-aligned, dilation-thinned input slice is inserted into the output at
-//    position o/stride (step rdilation).
+//    position o/stride (step rdilation). The elementwise epilogue of the
+//    conv (bias, zero-point correction, rescale) runs on each sub-conv before
+//    the merge. On a padded image (a static tensor.pad, stride 1, 2-D) each
+//    sub-conv reads the pad's source with its own padding.
 //
 // 2. rewriteNoPadStride (no_pad_stride): fires when a conv has a stride the
 //    hardware cannot take (>= 3, or == 2 with a kernel above the stride-2
@@ -82,6 +85,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -336,7 +340,9 @@ static bool fitsAfterWeightDilation(const ConvInfo &info, int64_t maxKernelDim) 
 /// to 2.5x the real MACs and weight stream) and keeps the epilogue fused
 /// into the conv; the residue form runs one sub-conv per residue class over
 /// dilation-thinned inputs (no zero taps) and merges them with
-/// insert_slice, which strands the epilogue behind the merge.
+/// insert_slice. It runs the elementwise epilogue on each sub-conv
+/// (getElementwiseEpilogue); before that, the epilogue stayed behind the
+/// merge, as in the measurements below.
 ///
 /// Measured A/B on both sim chips (C 2..64, spatial 16..80000, bf16, f32
 /// and int8 outputs):
@@ -419,6 +425,174 @@ bool imageHasBackwardPadding(Value image) {
 
 namespace {
 
+// True if `map`, of an operand of an op over [N, C, spatial...], reads no spatial dim.
+static bool readsNoSpatialDim(AffineMap map) {
+    for (unsigned d = 2; d < map.getNumDims(); ++d)
+        if (map.isFunctionOfDim(d))
+            return false;
+    return true;
+}
+
+// The op that defines `value` if it broadcasts a tensor over the spatial dims, e.g. a bias: a
+// linalg.broadcast, or a linalg.generic that yields its only input, read on the batch and channel
+// dims only.
+static Operation *getSpatialBroadcast(Value value) {
+    if (auto broadcast = value.getDefiningOp<linalg::BroadcastOp>()) {
+        int64_t rank = broadcast.getInit().getType().getRank();
+        for (int64_t d = 2; d < rank; ++d)
+            if (!llvm::is_contained(broadcast.getDimensions(), d))
+                return nullptr;
+        return broadcast;
+    }
+    auto generic = value.getDefiningOp<linalg::GenericOp>();
+    if (!generic || generic.getNumDpsInputs() != 1 || generic.getNumDpsInits() != 1 ||
+        generic.getNumParallelLoops() != generic.getNumLoops() ||
+        !readsNoSpatialDim(generic.getMatchingIndexingMap(generic.getDpsInputOperand(0))) ||
+        !generic.getMatchingIndexingMap(generic.getDpsInitOperand(0)).isIdentity())
+        return nullptr;
+    auto yield = cast<linalg::YieldOp>(generic.getBody()->getTerminator());
+    if (yield.getNumOperands() != 1 || yield.getOperand(0) != generic.getBody()->getArgument(0))
+        return nullptr;
+    return generic;
+}
+
+// True if the epilogue step that reads `input` with `map` can take it for a sub-conv: an input
+// on the batch and channel dims only, or a spatial broadcast, rebuilt with the sub-conv shape.
+static bool isSpatialFreeInput(Value input, AffineMap map) {
+    return readsNoSpatialDim(map) || (map.isIdentity() && getSpatialBroadcast(input));
+}
+
+// Clones `op`, which writes a tensor of the shape of its only init, with `shape`.
+static Value cloneWithShape(
+    PatternRewriter &rewriter, Location loc, Operation *op, ArrayRef<int64_t> shape,
+    IRMapping &mapping
+) {
+    Value init = cast<DestinationStyleOpInterface>(op).getDpsInits()[0];
+    Type elementType = getElementTypeOrSelf(init.getType());
+    mapping.map(init, tensor::EmptyOp::create(rewriter, loc, shape, elementType));
+    Operation *clone = rewriter.clone(*op, mapping);
+    clone->getResult(0).setType(RankedTensorType::get(shape, elementType));
+    return clone->getResult(0);
+}
+
+// True if `generic` is an elementwise step that `use`, a conv result or the result of the step
+// before, can take through a residue split: all parallel, identity maps on `use` and on its init
+// (which its payload doesn't read), and its other inputs spatial-free (isSpatialFreeInput).
+static bool isEpilogueStep(linalg::GenericOp generic, OpOperand &use) {
+    int64_t rank = cast<RankedTensorType>(use.get().getType()).getRank();
+    if (generic.getNumDpsInits() != 1 || generic->getNumResults() != 1 ||
+        !generic.isDpsInput(&use) || generic.getNumLoops() != rank ||
+        generic.getNumParallelLoops() != rank)
+        return false;
+    OpOperand *init = generic.getDpsInitOperand(0);
+    if (generic.payloadUsesValueFromOperand(init) ||
+        !generic.getMatchingIndexingMap(&use).isIdentity() ||
+        !generic.getMatchingIndexingMap(init).isIdentity())
+        return false;
+    for (OpOperand *input : generic.getDpsInputOperands())
+        if (input != &use &&
+            !isSpatialFreeInput(input->get(), generic.getMatchingIndexingMap(input)))
+            return false;
+    return true;
+}
+
+// The elementwise epilogue of the conv result `value` (zero-point correction, bias, rescale,
+// clamp): the chain of single-use isEpilogueStep generics after it. A residue split runs it on
+// each sub-conv, before the merge, where the conversion fuses it into the sub-conv.
+static SmallVector<linalg::GenericOp> getElementwiseEpilogue(Value value) {
+    SmallVector<linalg::GenericOp> chain;
+    while (value.hasOneUse()) {
+        OpOperand &use = *value.use_begin();
+        auto generic = dyn_cast<linalg::GenericOp>(use.getOwner());
+        if (!generic || !isEpilogueStep(generic, use))
+            break;
+        chain.push_back(generic);
+        value = generic->getResult(0);
+    }
+    return chain;
+}
+
+// Runs the epilogue `chain` of `convResult` on `subResult`, the result of a sub-conv.
+static Value cloneEpilogue(
+    PatternRewriter &rewriter, Location loc, ArrayRef<linalg::GenericOp> chain, Value convResult,
+    Value subResult
+) {
+    ArrayRef<int64_t> shape = cast<RankedTensorType>(subResult.getType()).getShape();
+    for (linalg::GenericOp generic : chain) {
+        IRMapping mapping;
+        mapping.map(convResult, subResult);
+        for (Value input : generic.getDpsInputs())
+            if (Operation *broadcast = input != convResult ? getSpatialBroadcast(input) : nullptr)
+                mapping.map(input, cloneWithShape(rewriter, loc, broadcast, shape, mapping));
+        convResult = generic->getResult(0);
+        subResult = cloneWithShape(rewriter, loc, generic, shape, mapping);
+    }
+    return subResult;
+}
+
+// The image of a residue split over a padded image: a tensor.pad with static widths and a
+// constant value, for a stride-1 2-D conv on an image with no unit spatial dim (the one-row and
+// one-column convs take the rows rewrite or the 1-D depthwise lowering). The sub-convs then read
+// its source (slicePaddedImage), each with its own padding, which the conversion folds as for any
+// padded conv.
+static tensor::PadOp getSplittablePad(const ConvInfo &info) {
+    auto pad = info.input.getDefiningOp<tensor::PadOp>();
+    if (!pad || info.sdim != 2 ||
+        llvm::is_contained(pad.getSourceType().getShape().drop_front(2), 1) ||
+        !pad.getConstantPaddingValue() || !pad.getLow().empty() || !pad.getHigh().empty() ||
+        llvm::any_of(info.strides, [](int64_t s) { return s != 1; }))
+        return nullptr;
+    return pad;
+}
+
+// True if rewriteDilatedConv splits `info`, a conv over a padded image (getSplittablePad).
+template <typename ConvOpT>
+static bool splitsPaddedImage(const ConvInfo &info, int64_t maxKernelDim) {
+    return getSplittablePad(info) &&
+           llvm::any_of(info.dilations, [](int64_t d) { return d != 1; }) &&
+           !useNativeDilatedConv<ConvOpT>(info, maxKernelDim);
+}
+
+// The strided slice (`off`, `size`, `stride`) of the result of `pad`, built from its source: the
+// elements the slice reads of the source, padded with the pad value where it reads the border.
+static Value slicePaddedImage(
+    PatternRewriter &rewriter, Location loc, tensor::PadOp pad, ArrayRef<int64_t> off,
+    ArrayRef<int64_t> size, ArrayRef<int64_t> stride
+) {
+    ArrayRef<int64_t> srcShape = pad.getSourceType().getShape();
+    int64_t rank = off.size();
+    SmallVector<int64_t> srcOff(rank), srcSize(rank), low(rank), high(rank);
+    for (int64_t d = 0; d < rank; ++d) {
+        // The slice reads off + j * stride (j < size); the source is at [begin, end).
+        int64_t begin = pad.getStaticLow()[d], end = begin + srcShape[d];
+        auto countBelow = [&](int64_t pos) {
+            return std::clamp<int64_t>((pos - off[d] + stride[d] - 1) / stride[d], 0, size[d]);
+        };
+        low[d] = countBelow(begin);
+        srcSize[d] = countBelow(end) - low[d];
+        high[d] = size[d] - low[d] - srcSize[d];
+        srcOff[d] = off[d] + low[d] * stride[d] - begin;
+    }
+    Value padValue = pad.getConstantPaddingValue();
+    if (llvm::any_of(srcSize, [](int64_t n) { return n <= 0; })) {
+        // The slice reads the border only.
+        Value empty = tensor::EmptyOp::create(rewriter, loc, size, padValue.getType());
+        return linalg::FillOp::create(rewriter, loc, padValue, empty).getResult(0);
+    }
+    Value slice = tensor::ExtractSliceOp::create(
+        rewriter, loc, pad.getSource(), toIndexList(rewriter, srcOff),
+        toIndexList(rewriter, srcSize), toIndexList(rewriter, stride)
+    );
+    if (llvm::all_of(low, [](int64_t n) { return n == 0; }) &&
+        llvm::all_of(high, [](int64_t n) { return n == 0; }))
+        return slice;
+    auto type = RankedTensorType::get(size, padValue.getType());
+    return tensor::PadOp::create(
+        rewriter, loc, type, slice, toIndexList(rewriter, low), toIndexList(rewriter, high),
+        padValue
+    );
+}
+
 //===----------------------------------------------------------------------===//
 // 1. Dilated conv decomposition (dilate_conv in scripts/mlir.py)
 //===----------------------------------------------------------------------===////
@@ -444,7 +618,18 @@ static LogicalResult rewriteDilatedConv(
         count[d] = (info.dilations[d] * rstride[d] - 1) / info.strides[d] + 1;
     }
 
+    tensor::PadOp pad = getSplittablePad(info);
+    // The epilogue runs on each sub-conv, so the merge takes place after it.
+    Value convResult = op->getResult(0);
+    SmallVector<linalg::GenericOp> epilogue = getElementwiseEpilogue(convResult);
     Value current = info.init;
+    if (!epilogue.empty()) {
+        rewriter.setInsertionPoint(epilogue.back());
+        auto resultType = cast<RankedTensorType>(epilogue.back()->getResult(0).getType());
+        current = tensor::EmptyOp::create(
+            rewriter, info.loc, resultType.getShape(), resultType.getElementType()
+        );
+    }
     forEachCombo(S, count, [&](ArrayRef<int64_t> idx) {
         SmallVector<int64_t> inOff(S), inSize(S), inStride(S);
         SmallVector<int64_t> outOff(S), outSize(S), outStride(S);
@@ -492,10 +677,11 @@ static LogicalResult rewriteDilatedConv(
             aSize[2 + d] = inSize[d];
             aStr[2 + d] = inStride[d];
         }
-        Value extracted = tensor::ExtractSliceOp::create(
-            rewriter, info.loc, info.input, toIndexList(rewriter, aOff),
-            toIndexList(rewriter, aSize), toIndexList(rewriter, aStr)
-        );
+        Value extracted = pad ? slicePaddedImage(rewriter, info.loc, pad, aOff, aSize, aStr)
+                              : tensor::ExtractSliceOp::create(
+                                    rewriter, info.loc, info.input, toIndexList(rewriter, aOff),
+                                    toIndexList(rewriter, aSize), toIndexList(rewriter, aStr)
+                                );
 
         SmallVector<int64_t> subInitShape = {info.batch, info.outC};
         for (int64_t d = 0; d < S; ++d)
@@ -505,6 +691,8 @@ static LogicalResult rewriteDilatedConv(
         SmallVector<int64_t> ones(S, 1);
         Value subConv =
             buildNamedConv<ConvOpT>(rewriter, info, extracted, info.filter, subInit, rstride, ones);
+        if (!epilogue.empty())
+            subConv = cloneEpilogue(rewriter, info.loc, epilogue, convResult, subConv);
 
         SmallVector<int64_t> oOff(2 + S, 0), oSize(2 + S, 1), oStr(2 + S, 1);
         oSize[0] = info.batch;
@@ -521,7 +709,14 @@ static LogicalResult rewriteDilatedConv(
         return false;
     });
 
-    rewriter.replaceOp(op, current);
+    if (epilogue.empty()) {
+        rewriter.replaceOp(op, current);
+        return success();
+    }
+    rewriter.replaceOp(epilogue.back(), current);
+    for (linalg::GenericOp generic : llvm::reverse(ArrayRef(epilogue).drop_back()))
+        rewriter.eraseOp(generic);
+    rewriter.eraseOp(op);
     return success();
 }
 
@@ -791,8 +986,11 @@ class DecomposeConvForHardwarePattern : public OpRewritePattern<ConvOpT> {
         // slices may end in the pad, the pad zeros are simply read as data.
         // That is what makes e.g. a stride-3 kernel-3 padded conv1d
         // decomposable into three stride-1 kernel-1 sub-convs.
+        // A dilated conv over a tensor.pad is split too, when the native path doesn't take it:
+        // its sub-convs read the pad's source with their own padding (splitsPaddedImage).
         if (imageHasBackwardPadding(info.input) &&
-            !paddedImageDecompositionSafe<ConvOpT>(info, maxKernelDim))
+            !paddedImageDecompositionSafe<ConvOpT>(info, maxKernelDim) &&
+            !splitsPaddedImage<ConvOpT>(info, maxKernelDim))
             return rewriter.notifyMatchFailure(op, "image has backward padding (EK path)");
         // A large-stride (s > 2) undilated conv1d is not decomposed here: the
         // stride split accumulates its sub-convs through elementwise adds,
