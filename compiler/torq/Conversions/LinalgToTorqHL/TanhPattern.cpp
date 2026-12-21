@@ -194,7 +194,8 @@ class TanhOpPattern : public OpRewritePattern<linalg::GenericOp> {
         );
 
         auto rawTanh = makeSelect(srcOp, rewriter, isNegative, tanhNegative, tanhPositive);
-        auto tanhOut = makeBitcast(srcOp, rewriter, tType, rawTanh);
+        auto resultType = cast<RankedTensorType>(srcOp->getResultTypes()[0]);
+        auto tanhOut = makeBitcast(srcOp, rewriter, resultType, rawTanh);
 
         rewriter.replaceOp(srcOp, tanhOut);
         return success();

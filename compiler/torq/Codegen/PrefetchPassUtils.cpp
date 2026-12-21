@@ -11,6 +11,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/Support/Threading.h"
 
 #include <set>
 
@@ -105,6 +106,15 @@ static size_t countDmaTransfers(FunctionOpInterface funcOp) {
     return count;
 }
 
+/// A diagnostic handler that swallows the diagnostics of the calling thread. The handler is on
+/// the context, which the functions compiling in parallel share, so it must leave their
+/// diagnostics alone: swallowing one would hide why that function failed to compile.
+static auto swallowThisThread() {
+    return [ownerThreadId = llvm::get_threadid()](Diagnostic &) {
+        return success(llvm::get_threadid() == ownerThreadId);
+    };
+}
+
 /// Ground truth for a candidate order: run the allocation tail of the NSS pipeline,
 /// the same builder the real pipeline uses, on a clone, and time what comes out,
 /// swaps included. A failed allocation is not an error here, so its diagnostics are
@@ -115,9 +125,7 @@ AllocOutcome measureRealAllocation(FunctionOpInterface funcOp, int64_t poolSize)
     auto clone = cast<FunctionOpInterface>(clonedOp);
     const size_t transfersBefore = countDmaTransfers(clone);
     {
-        ScopedDiagnosticHandler swallow(funcOp.getContext(), [](Diagnostic &) {
-            return success();
-        });
+        ScopedDiagnosticHandler swallow(funcOp.getContext(), swallowThisThread());
         PassManager pm(funcOp.getContext(), clone->getName().getStringRef());
         pm.enableVerifier(false);
         addNssLramAllocationPasses(pm, /*isRealPipeline=*/true, poolSize);
@@ -153,9 +161,7 @@ constantLoadsOrder(FunctionOpInterface funcOp, AllocOutcome *outcome, int64_t po
     }
     SmallVector<Operation *> order;
     {
-        ScopedDiagnosticHandler swallow(funcOp.getContext(), [](Diagnostic &) {
-            return success();
-        });
+        ScopedDiagnosticHandler swallow(funcOp.getContext(), swallowThisThread());
         PassManager pm(funcOp.getContext(), clone->getName().getStringRef());
         pm.enableVerifier(false);
         pm.addPass(createAddDeallocationPass());

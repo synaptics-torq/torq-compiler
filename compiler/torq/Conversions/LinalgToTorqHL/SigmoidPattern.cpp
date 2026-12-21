@@ -220,7 +220,8 @@ class SigmoidOpPattern : public OpRewritePattern<linalg::GenericOp> {
         );
 
         auto rawSigmoid = makeSelect(srcOp, rewriter, isNegative, sigmoidNegative, sigmoidPositive);
-        auto sigmoid = makeBitcast(srcOp, rewriter, tType, rawSigmoid);
+        auto resultType = cast<RankedTensorType>(srcOp->getResultTypes()[0]);
+        auto sigmoid = makeBitcast(srcOp, rewriter, resultType, rawSigmoid);
 
         rewriter.replaceOp(srcOp, sigmoid);
         return success();

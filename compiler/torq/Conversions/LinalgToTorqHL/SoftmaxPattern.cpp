@@ -37,7 +37,8 @@ class SoftmaxOpPattern : public OpRewritePattern<linalg::SoftmaxOp> {
         auto loc = op.getLoc();
         auto ctx = rewriter.getContext();
         auto input = op.getInput();
-        auto bf16TType = dyn_cast<RankedTensorType>(input.getType());
+        // The result type, not the input's: the tile-fit probe can give the input an LRAM encoding
+        auto bf16TType = cast<RankedTensorType>(op.getType(0));
         auto bf16 = bf16TType.getElementType();
         auto shape = bf16TType.getShape();
         auto rank = bf16TType.getRank();
@@ -92,7 +93,7 @@ class SoftmaxOpPattern : public OpRewritePattern<linalg::SoftmaxOp> {
         auto identityMap = rewriter.getMultiDimIdentityMap(rank);
         auto biasedX = linalg::GenericOp::create(
             rewriter, loc, TypeRange{bf16TType}, ValueRange{broadcastMax, input},
-            ValueRange{emptyLike(input)},
+            ValueRange{tensor::EmptyOp::create(rewriter, loc, bf16TType, ValueRange{})},
             SmallVector<AffineMap>{identityMap, identityMap, identityMap},
             SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
             [&](OpBuilder &b, Location l, ValueRange args) {

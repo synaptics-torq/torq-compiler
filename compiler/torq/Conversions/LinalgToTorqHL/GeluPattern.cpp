@@ -153,7 +153,8 @@ class GeluOpPattern : public OpRewritePattern<linalg::GenericOp> {
         }
 
         auto input = srcOp.getInputs()[0];
-        auto bf16TType = cast<RankedTensorType>(input.getType());
+        // The result type, not the input's: the tile-fit probe can give the input an LRAM encoding
+        auto bf16TType = cast<RankedTensorType>(srcOp->getResultTypes()[0]);
         auto i16TType = RankedTensorType::get(bf16TType.getShape(), rewriter.getIntegerType(16));
         auto rank = bf16TType.getRank();
 
@@ -378,7 +379,13 @@ class GeluOpPattern : public OpRewritePattern<linalg::GenericOp> {
         );
         auto negativeZero = fillScalar(fpConst(-0.0f));
         auto negWithTailClamp = select(isFarNegative, negativeZero, neg);
-        auto gelu = select(isLarge, input, select(isSmall, geluPositive, negWithTailClamp));
+        // Not makeSelect, which would give the result the type of `input`
+        auto gelu =
+            torq_hl::SelectOp::create(
+                rewriter, srcOp.getLoc(), bf16TType, createInitTensor(srcOp, rewriter, bf16TType),
+                isLarge, input, select(isSmall, geluPositive, negWithTailClamp)
+            )
+                .getOutput();
 
         rewriter.replaceOp(srcOp, gelu);
         return success();

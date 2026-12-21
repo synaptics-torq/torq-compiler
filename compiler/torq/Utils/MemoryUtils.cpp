@@ -481,4 +481,14 @@ getRootAccesses(Operation *op, std::optional<torq_hl::MemorySpace> memorySpace) 
     return rootAccesses;
 }
 
+int64_t getSliceProgramCodeSize(Operation *op) {
+    // FIXME: here we should defer computing the size until we compile the Program
+    // The size should be enough to store a CFG/SYN task and the required NDLs
+
+    // torq_hl.derive_quant_params expands to ~10 slice_tasks in one body (one of which
+    // carries the 256-entry reciprocal mantissa LUT), so it needs a larger code section
+    // than the default single-task budget.
+    return isa<torq_hl::DeriveQuantParamsOp>(op) ? 0xA00 * 4 : 0xA00 * 2;
+}
+
 } // namespace mlir::syna

@@ -78,12 +78,27 @@ static SmallVector<Value> convertChain(Value value, function_ref<bool(Value)> ac
     }
 }
 
+// The LRAM bytes of the slice program of `op` with each operand replaced by its earliest candidate:
+// its code section and each distinct LRAM operand.
+static int64_t sliceProgramLramBytes(Operation *op, ArrayRef<SmallVector<Value>> inputCandidates) {
+    int64_t bytes = getSliceProgramCodeSize(op);
+    llvm::SmallDenseSet<Value> counted;
+    for (auto &candidates : inputCandidates) {
+        auto type = cast<ShapedType>(candidates.back().getType());
+        if (counted.insert(candidates.back()).second &&
+            getEncodingMemorySpace(type) == torq_hl::MemorySpace::Lram)
+            bytes += getEncodedTotalSizeBytes(type);
+    }
+    return bytes;
+}
+
 // Simplify any chain of kernel(convert(T1, convert(T2, ... convert(T3, x : T4)))) to kernel(x : T4)
 // if T4 is compatible with the kernel input requirements (this includes cross operand constraints)
 class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::KernelInterface> {
 
   public:
-    using OpInterfaceRewritePattern<torq_hl::KernelInterface>::OpInterfaceRewritePattern;
+    FoldConvertChainWithKernel(MLIRContext *ctx, int64_t lramSize)
+        : OpInterfaceRewritePattern(ctx), lramSize_(lramSize) {}
 
     LogicalResult
     matchAndRewrite(torq_hl::KernelInterface op, PatternRewriter &rewriter) const override {
@@ -161,9 +176,23 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
             inputCandidates[eq.second] = {bestRhs};
         }
 
-        // replace all the inputs with the earliest candidates
-        bool changed = false;
+        if (llvm::all_of(op->getOpOperands(), [&](OpOperand &opOperand) {
+                return inputCandidates[opOperand.getOperandNumber()].back() == opOperand.get();
+            })) {
+            return failure();
+        }
 
+        // An earlier candidate can take more LRAM than the operand it replaces, e.g. a transpose
+        // output with padded rows instead of the dense copy of it. The slice program needs all
+        // its operands and its code in LRAM at once, so keep the converts if it would not fit.
+        // This compares against the whole LRAM, not the tile budget of lramSizeFor that the other
+        // guards use: it only refuses programs that could never be placed, so it does not change
+        // programs that compile today.
+        if (sliceProgramLramBytes(op, inputCandidates) > lramSize_) {
+            return rewriter.notifyMatchFailure(op, "the program would not fit in LRAM");
+        }
+
+        // replace all the inputs with the earliest candidates
         for (auto &opOperand : op->getOpOperands()) {
 
             auto candidate = inputCandidates[opOperand.getOperandNumber()].back();
@@ -176,16 +205,14 @@ class FoldConvertChainWithKernel : public OpInterfaceRewritePattern<torq_hl::Ker
                                  << candidate.getType() << "\n"
                 );
                 rewriter.modifyOpInPlace(op, [&] { opOperand.set(candidate); });
-                changed = true;
             }
-        }
-
-        if (!changed) {
-            return failure();
         }
 
         return success();
     }
+
+  private:
+    int64_t lramSize_;
 };
 
 // A convert whose input is a tensor.empty copies undefined data (e.g. the
@@ -1100,11 +1127,6 @@ class KeepConcatInLram : public OpRewritePattern<tensor::InsertSliceOp> {
             }
         }
 
-        // a dynamic shape cannot be sized against LRAM
-        if (!destType.hasStaticShape()) {
-            return failure();
-        }
-
         // keep track of the types the chain of insert slice ops
         SmallVector<tensor::InsertSliceOp> insertOps;
 
@@ -1724,7 +1746,7 @@ void FoldConvertPass::runOnOperation() {
     MLIRContext *ctx = getOperation().getContext();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<FoldConvertChainWithKernel>(ctx);
+    patterns.add<FoldConvertChainWithKernel>(ctx, this->lramSize);
     patterns.add<FoldConvertOfEmpty>(ctx);
     patterns.add<FoldRoundTripConversion>(ctx);
     patterns.add<SwapAliasingOpAndConvert>(ctx);

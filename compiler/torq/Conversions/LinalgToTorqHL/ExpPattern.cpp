@@ -298,7 +298,8 @@ class ExpOpPattern : public OpRewritePattern<linalg::GenericOp> {
         );
 
         auto rawExp = makeSelect(srcOp, rewriter, isNegative, expNegative, expPositive);
-        auto exp = makeBitcast(srcOp, rewriter, tType, rawExp);
+        auto resultType = cast<RankedTensorType>(srcOp->getResultTypes()[0]);
+        auto exp = makeBitcast(srcOp, rewriter, resultType, rawExp);
         rewriter.replaceOp(srcOp, exp);
         return success();
     }

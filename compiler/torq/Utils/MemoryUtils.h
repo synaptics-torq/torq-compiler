@@ -100,4 +100,7 @@ bool isContiguousRowMajor(MemRefType memRefType);
 /// Copy address attributes from an operation to another
 void copyAddressAttributes(Operation *srcOp, Operation *dstOp);
 
+// The size of the LRAM code section of the slice program that runs `op`
+int64_t getSliceProgramCodeSize(Operation *op);
+
 } // namespace mlir::syna
