@@ -344,3 +344,132 @@ func.func @grouped_conv_d4(%x: tensor<1x8x110x1xi8>, %w: tensor<8x1x1x3x1xi8>, %
   } -> tensor<1x8x102xi8>
   return %q : tensor<1x8x102xi8>
 }
+
+// -----
+
+#id4 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// A "same" 3x3 conv with dilations [4, 1] (9x3 after dilation) on a 6x5 image runs as one
+// dilation-1 conv per phase of the dilation: phase p takes the output rows p + 4 * i, which read
+// the rows p + 4 * j of the padded image. Each phase reads its rows of the pad's source, padded
+// again with the rows and columns it reads of the border, and gets the tail; its i8 result goes
+// into the output with a stride of 4 rows.
+// CHECK-LABEL: func.func @dilated_conv_phases
+// CHECK:         %[[S0:.+]] = tensor.extract_slice %arg0[0, 0, 0, 0] [1, 2, 2, 5] [1, 1, 4, 1] : tensor<1x2x6x5xi8> to tensor<1x2x2x5xi8>
+// CHECK:         %[[P0:.+]] = tensor.pad %[[S0]] low[0, 0, 1, 1] high[0, 0, 1, 1]
+// CHECK:           tensor.yield %c-1_i8 : i8
+// CHECK:         %[[C0:.+]] = linalg.conv_2d_nchw_fchw_q {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%[[P0]], %arg1, %c-1_i32, %c0_i32 : tensor<1x2x4x7xi8>, tensor<3x2x3x3xi8>, i32, i32) {{.*}} -> tensor<1x3x2x5xi32>
+// CHECK:         %[[B0:.+]] = linalg.broadcast ins(%arg2 : tensor<3xi32>) outs(%{{.+}} : tensor<1x3x2x5xi32>) dimensions = [0, 2, 3]
+// CHECK:         %[[A0:.+]] = linalg.generic {{.*}} ins(%[[C0]], %[[B0]] : tensor<1x3x2x5xi32>, tensor<1x3x2x5xi32>)
+// CHECK:         %[[DQ0:.+]] = linalg.generic {{.*}} ins(%[[A0]] : tensor<1x3x2x5xi32>)
+// CHECK:         %[[Q0:.+]] = linalg.generic {{.*}} ins(%[[DQ0]] : tensor<1x3x2x5xbf16>) outs(%{{.+}} : tensor<1x3x2x5xi8>)
+// CHECK:         %[[R0:.+]] = tensor.insert_slice %[[Q0]] into %{{.+}}[0, 0, 0, 0] [1, 3, 2, 5] [1, 1, 4, 1] : tensor<1x3x2x5xi8> into tensor<1x3x6x5xi8>
+// CHECK:         tensor.extract_slice %arg0[0, 0, 1, 0] [1, 2, 2, 5] [1, 1, 4, 1]
+// CHECK:         %[[R1:.+]] = tensor.insert_slice %{{.+}} into %[[R0]][0, 0, 1, 0] [1, 3, 2, 5] [1, 1, 4, 1]
+// CHECK:         %[[S2:.+]] = tensor.extract_slice %arg0[0, 0, 2, 0] [1, 2, 1, 5] [1, 1, 4, 1]
+// CHECK:         tensor.pad %[[S2]] low[0, 0, 1, 1] high[0, 0, 1, 1]
+// CHECK:         %[[R2:.+]] = tensor.insert_slice %{{.+}} into %[[R1]][0, 0, 2, 0] [1, 3, 1, 5] [1, 1, 4, 1]
+// CHECK:         tensor.extract_slice %arg0[0, 0, 3, 0] [1, 2, 1, 5] [1, 1, 4, 1]
+// CHECK:         %[[R3:.+]] = tensor.insert_slice %{{.+}} into %[[R2]][0, 0, 3, 0] [1, 3, 1, 5] [1, 1, 4, 1]
+// CHECK:         return %[[R3]]
+func.func @dilated_conv_phases(%x: tensor<1x2x6x5xi8>, %w: tensor<3x2x3x3xi8>, %bias: tensor<3xi32>) -> tensor<1x3x6x5xi8> {
+  %c0_i32 = arith.constant 0 : i32
+  %c-1_i8 = arith.constant -1 : i8
+  %izp = arith.constant -1 : i32
+  %scale = arith.constant 1.000000e-03 : bf16
+  %oscale = arith.constant 2.000000e-02 : bf16
+  %ozp = arith.constant 3.000000e+00 : bf16
+  %min = arith.constant -1.280000e+02 : bf16
+  %max = arith.constant 1.270000e+02 : bf16
+  %padded = tensor.pad %x low[0, 0, 4, 1] high[0, 0, 4, 1] {
+  ^bb0(%i0: index, %i1: index, %i2: index, %i3: index):
+    tensor.yield %c-1_i8 : i8
+  } : tensor<1x2x6x5xi8> to tensor<1x2x14x7xi8>
+  %acc_empty = tensor.empty() : tensor<1x3x6x5xi32>
+  %acc_init = linalg.fill ins(%c0_i32 : i32) outs(%acc_empty : tensor<1x3x6x5xi32>) -> tensor<1x3x6x5xi32>
+  %acc = linalg.conv_2d_nchw_fchw_q {dilations = dense<[4, 1]> : vector<2xi64>, strides = dense<1> : vector<2xi64>} ins(%padded, %w, %izp, %c0_i32 : tensor<1x2x14x7xi8>, tensor<3x2x3x3xi8>, i32, i32) outs(%acc_init : tensor<1x3x6x5xi32>) -> tensor<1x3x6x5xi32>
+  %bias_b = linalg.broadcast ins(%bias : tensor<3xi32>) outs(%acc_empty : tensor<1x3x6x5xi32>) dimensions = [0, 2, 3]
+  %with_bias = linalg.generic {indexing_maps = [#id4, #id4, #id4], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%acc, %bias_b : tensor<1x3x6x5xi32>, tensor<1x3x6x5xi32>) outs(%acc_empty : tensor<1x3x6x5xi32>) {
+  ^bb0(%in: i32, %b: i32, %out: i32):
+    %sum = arith.addi %in, %b : i32
+    linalg.yield %sum : i32
+  } -> tensor<1x3x6x5xi32>
+  %dq_empty = tensor.empty() : tensor<1x3x6x5xbf16>
+  %dq = linalg.generic {indexing_maps = [#id4, #id4], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%with_bias : tensor<1x3x6x5xi32>) outs(%dq_empty : tensor<1x3x6x5xbf16>) {
+  ^bb0(%in: i32, %out: bf16):
+    %f = arith.sitofp %in : i32 to bf16
+    %m = arith.mulf %f, %scale : bf16
+    linalg.yield %m : bf16
+  } -> tensor<1x3x6x5xbf16>
+  %q_empty = tensor.empty() : tensor<1x3x6x5xi8>
+  %q = linalg.generic {indexing_maps = [#id4, #id4], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%dq : tensor<1x3x6x5xbf16>) outs(%q_empty : tensor<1x3x6x5xi8>) {
+  ^bb0(%in: bf16, %out: i8):
+    %d = arith.divf %in, %oscale : bf16
+    %r = math.roundeven %d : bf16
+    %a = arith.addf %r, %ozp : bf16
+    %lo = arith.maximumf %a, %min : bf16
+    %hi = arith.minimumf %lo, %max : bf16
+    %i = arith.fptosi %hi : bf16 to i8
+    linalg.yield %i : i8
+  } -> tensor<1x3x6x5xi8>
+  return %q : tensor<1x3x6x5xi8>
+}
+
+// -----
+
+#id4 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+
+// A depthwise conv of the torch frontend (a grouped conv, see @grouped_conv_d4) with dilations
+// [1, 4] and no padding: 3 rows of 12 inputs give one row of 4 outputs, one per phase. Each phase
+// reads a slice of stride 4 of the image, split into groups again, and gets its bias in its init.
+// CHECK-LABEL: func.func @grouped_conv_phases
+// CHECK:         %[[S0:.+]] = tensor.extract_slice %arg0[0, 0, 0, 0] [1, 8, 3, 3] [1, 1, 1, 4] : tensor<1x8x3x12xi8> to tensor<1x8x3x3xi8>
+// CHECK:         %[[X0:.+]] = tensor.expand_shape %[[S0]] {{\[\[}}0], [1, 2], [3], [4]] output_shape [1, 8, 1, 3, 3]
+// CHECK:         %[[B0:.+]] = linalg.broadcast ins(%arg2 : tensor<8xi32>) outs(%{{.+}} : tensor<1x8x1x1xi32>) dimensions = [0, 2, 3]
+// CHECK:         %[[I0:.+]] = tensor.expand_shape %[[B0]] {{\[\[}}0], [1, 2], [3], [4]] output_shape [1, 8, 1, 1, 1]
+// CHECK:         %[[C0:.+]] = linalg.conv_2d_ngchw_gfchw_q {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%[[X0]], %arg1, %c3_i32, %c0_i32 : tensor<1x8x1x3x3xi8>, tensor<8x1x1x3x3xi8>, i32, i32) outs(%[[I0]] : tensor<1x8x1x1x1xi32>)
+// CHECK:         %[[CH0:.+]] = tensor.collapse_shape %[[C0]] {{\[\[}}0], [1, 2], [3], [4]] : tensor<1x8x1x1x1xi32> into tensor<1x8x1x1xi32>
+// CHECK:         %[[DQ0:.+]] = linalg.generic {{.*}} ins(%[[CH0]] : tensor<1x8x1x1xi32>)
+// CHECK:         %[[Q0:.+]] = linalg.generic {{.*}} ins(%[[DQ0]] : tensor<1x8x1x1xbf16>) outs(%{{.+}} : tensor<1x8x1x1xi8>)
+// CHECK:         %[[R0:.+]] = tensor.insert_slice %[[Q0]] into %{{.+}}[0, 0, 0, 0] [1, 8, 1, 1] [1, 1, 1, 4] : tensor<1x8x1x1xi8> into tensor<1x8x1x4xi8>
+// CHECK:         tensor.extract_slice %arg0[0, 0, 0, 1] [1, 8, 3, 3] [1, 1, 1, 4]
+// CHECK:         %[[R1:.+]] = tensor.insert_slice %{{.+}} into %[[R0]][0, 0, 0, 1] [1, 8, 1, 1] [1, 1, 1, 4]
+// CHECK:         tensor.extract_slice %arg0[0, 0, 0, 2] [1, 8, 3, 3] [1, 1, 1, 4]
+// CHECK:         %[[R2:.+]] = tensor.insert_slice %{{.+}} into %[[R1]][0, 0, 0, 2] [1, 8, 1, 1] [1, 1, 1, 4]
+// CHECK:         tensor.extract_slice %arg0[0, 0, 0, 3] [1, 8, 3, 3] [1, 1, 1, 4]
+// CHECK:         %[[R3:.+]] = tensor.insert_slice %{{.+}} into %[[R2]][0, 0, 0, 3] [1, 8, 1, 1] [1, 1, 1, 4]
+// CHECK:         return %[[R3]]
+func.func @grouped_conv_phases(%x: tensor<1x8x3x12xi8>, %w: tensor<8x1x1x3x3xi8>, %bias: tensor<8xi32>) -> tensor<1x8x1x4xi8> {
+  %c0_i32 = arith.constant 0 : i32
+  %izp = arith.constant 3 : i32
+  %scale = arith.constant 1.000000e-03 : bf16
+  %oscale = arith.constant 2.000000e-02 : bf16
+  %ozp = arith.constant 3.000000e+00 : bf16
+  %min = arith.constant -1.280000e+02 : bf16
+  %max = arith.constant 1.270000e+02 : bf16
+  %x5 = tensor.expand_shape %x [[0], [1, 2], [3], [4]] output_shape [1, 8, 1, 3, 12] : tensor<1x8x3x12xi8> into tensor<1x8x1x3x12xi8>
+  %bias_empty = tensor.empty() : tensor<1x8x1x4xi32>
+  %bias_b = linalg.broadcast ins(%bias : tensor<8xi32>) outs(%bias_empty : tensor<1x8x1x4xi32>) dimensions = [0, 2, 3]
+  %init = tensor.expand_shape %bias_b [[0], [1, 2], [3], [4]] output_shape [1, 8, 1, 1, 4] : tensor<1x8x1x4xi32> into tensor<1x8x1x1x4xi32>
+  %acc = linalg.conv_2d_ngchw_gfchw_q {dilations = dense<[1, 4]> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%x5, %w, %izp, %c0_i32 : tensor<1x8x1x3x12xi8>, tensor<8x1x1x3x3xi8>, i32, i32) outs(%init : tensor<1x8x1x1x4xi32>) -> tensor<1x8x1x1x4xi32>
+  %collapsed = tensor.collapse_shape %acc [[0], [1, 2], [3], [4]] : tensor<1x8x1x1x4xi32> into tensor<1x8x1x4xi32>
+  %dq_empty = tensor.empty() : tensor<1x8x1x4xbf16>
+  %dq = linalg.generic {indexing_maps = [#id4, #id4], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%collapsed : tensor<1x8x1x4xi32>) outs(%dq_empty : tensor<1x8x1x4xbf16>) {
+  ^bb0(%in: i32, %out: bf16):
+    %f = arith.sitofp %in : i32 to bf16
+    %m = arith.mulf %f, %scale : bf16
+    linalg.yield %m : bf16
+  } -> tensor<1x8x1x4xbf16>
+  %q_empty = tensor.empty() : tensor<1x8x1x4xi8>
+  %q = linalg.generic {indexing_maps = [#id4, #id4], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%dq : tensor<1x8x1x4xbf16>) outs(%q_empty : tensor<1x8x1x4xi8>) {
+  ^bb0(%in: bf16, %out: i8):
+    %d = arith.divf %in, %oscale : bf16
+    %r = math.roundeven %d : bf16
+    %a = arith.addf %r, %ozp : bf16
+    %lo = arith.maximumf %a, %min : bf16
+    %hi = arith.minimumf %lo, %max : bf16
+    %i = arith.fptosi %hi : bf16 to i8
+    linalg.yield %i : i8
+  } -> tensor<1x8x1x4xi8>
+  return %q : tensor<1x8x1x4xi8>
+}

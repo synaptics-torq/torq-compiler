@@ -189,6 +189,26 @@ def _make_qdq_depthwise_conv_row(channels=8, length=100, kernel=3, dilation=4):
     return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, 1, length]))
 
 
+def _make_qdq_dilated_conv2d(channels=8, size=20, kernel=3, dilation=4, depthwise=False,
+                             same=True):
+    """An int8 QDQ conv2d, or depthwise conv2d, with a dilation in both spatial dims, on int8
+    data."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=19)
+    x = g.input("x", I8, [1, channels, size, size])
+    weight_shape = [channels, 1 if depthwise else channels, kernel, kernel]
+    weights = _dequantized(g, rng.integers(-127, 128, weight_shape, dtype=np.int8), 0.01)
+    bias = _dequantized(g, rng.integers(-2000, 2000, [channels], dtype=np.int32),
+                        g.const([0.01 * 0.0078125], F32))
+    pad = (kernel - 1) * dilation // 2 if same else 0
+    y = g.op("Conv", g.dequantize(x, 0.0078125, 3), weights, bias, dilations=[dilation, dilation],
+             group=channels if depthwise else 1, kernel_shape=[kernel, kernel], pads=[pad] * 4,
+             strides=[1, 1])
+    out = size + 2 * pad - (kernel - 1) * dilation
+    return g.export(g.quantize(y, 0.03 if depthwise else 0.06, -2, dtype=I8,
+                               shape=[1, channels, out, out]))
+
+
 def make_convtranspose1d_s2_crop_bf16():
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=22)
@@ -675,6 +695,16 @@ CASES = {
         _make_conv, [1, 8, 20, 20], [8, 1, 3, 3], [1, 8, 20, 20], weight_range=(-0.5, 0.5),
         bias_range=(-0.25, 0.25),
         dilations=[4, 4], group=8, kernel_shape=[3, 3], pads=[4, 4, 4, 4], strides=[1, 1],
+    ),
+    # The same convs in int8 QDQ form, "same" and "valid": the quantized convs of the torch
+    # frontend, split the same way.
+    "conv2d_qdq_8x8x3x3_d4_pad4_8x20x20_i8": _make_qdq_dilated_conv2d,
+    "conv2d_qdq_8x8x3x3_d4_valid_8x20x20_i8": partial(_make_qdq_dilated_conv2d, same=False),
+    "depthwise_conv2d_qdq_8x3x3_d4_pad4_8x20x20_i8": partial(
+        _make_qdq_dilated_conv2d, depthwise=True,
+    ),
+    "depthwise_conv2d_qdq_8x3x3_d4_valid_8x20x20_i8": partial(
+        _make_qdq_dilated_conv2d, depthwise=True, same=False,
     ),
     "depthwise_conv2d_bf16_8x3x3_s2_into_s2_segment_output_8x8x40": partial(
         _make_conv_relu_conv,

@@ -12,6 +12,9 @@
 namespace mlir::linalg {
 class Conv1DNcwFcwOp;
 }
+namespace mlir::tensor {
+class PadOp;
+}
 
 namespace mlir::syna::torq {
 
@@ -31,6 +34,16 @@ bool isConv1dMatmulCandidate(linalg::Conv1DNcwFcwOp op);
 // under zero or more extract_slice ops. DecomposeConvsForHardwarePass splits such a conv only when
 // all its sub-kernels are 1.
 bool imageHasBackwardPadding(Value image);
+
+// The strided slice (`off`, `size`, `stride`, on every dim) of the result of `pad`, a pad with
+// static widths and a constant value, built from its source: the elements the slice reads of the
+// source, padded with the pad value where it reads the border, or a fill of the pad value when it
+// reads the border only. The convs of a dilated conv split by phase read their image this way:
+// the conv lowering folds the pad of each, while it cannot fold a strided slice of a pad.
+Value slicePaddedImage(
+    PatternRewriter &rewriter, Location loc, tensor::PadOp pad, ArrayRef<int64_t> off,
+    ArrayRef<int64_t> size, ArrayRef<int64_t> stride
+);
 
 // Registers the conv1d->conv2d promotion patterns for strides in
 // [minStride, maxStride]; see the pattern for what the range means.
@@ -135,9 +148,9 @@ void populateAbsorbDecomposedWzpCorrectionPatterns(MLIRContext *ctx, RewritePatt
 // and rescale below them, so that they are lowered together.
 void populateSinkSliceBelowConvTailPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
-// Split a quantized conv whose kernel is taller than the HW limit after dilation (a transposed
-// conv with a large stride, a dilated conv) into convs that QConv2DConvert lowers, each followed by
-// a copy of the requantization tail.
+// Split a quantized conv whose kernel is larger than the HW limit after dilation (a transposed
+// conv with a large stride, a dilated conv) into convs that QConv2DConvert or
+// QDepthwiseConv2DConvert lower, each followed by a copy of the requantization tail.
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns);
 
 // Split a float transposed conv1d (a stride-1 conv over its input upsampled with zeros) into one

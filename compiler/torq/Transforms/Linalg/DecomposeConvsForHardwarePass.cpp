@@ -41,7 +41,9 @@
 //    position o/stride (step rdilation). The elementwise epilogue of the
 //    conv (bias, zero-point correction, rescale) runs on each sub-conv before
 //    the merge. On a padded image (a static tensor.pad, stride 1, 2-D) each
-//    sub-conv reads the pad's source with its own padding.
+//    sub-conv reads the pad's source with its own padding (slicePaddedImage).
+//    The quantized convs of the torch frontend are split the same way, later
+//    (DilatedConvToPhases, SplitQuantizedConvPatterns.cpp).
 //
 // 2. rewriteNoPadStride (no_pad_stride): fires when a conv has a stride the
 //    hardware cannot take (>= 3, or == 2 with a kernel above the stride-2
@@ -553,9 +555,9 @@ static bool splitsPaddedImage(const ConvInfo &info, int64_t maxKernelDim) {
            !useNativeDilatedConv<ConvOpT>(info, maxKernelDim);
 }
 
-// The strided slice (`off`, `size`, `stride`) of the result of `pad`, built from its source: the
-// elements the slice reads of the source, padded with the pad value where it reads the border.
-static Value slicePaddedImage(
+} // namespace
+
+Value slicePaddedImage(
     PatternRewriter &rewriter, Location loc, tensor::PadOp pad, ArrayRef<int64_t> off,
     ArrayRef<int64_t> size, ArrayRef<int64_t> stride
 ) {
@@ -592,6 +594,8 @@ static Value slicePaddedImage(
         padValue
     );
 }
+
+namespace {
 
 //===----------------------------------------------------------------------===//
 // 1. Dilated conv decomposition (dilate_conv in scripts/mlir.py)

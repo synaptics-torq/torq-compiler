@@ -31,6 +31,13 @@
 //   DecomposeConvsForHardwarePass, the float and TFLite convs and depthwise convs
 //   (linalg.conv_2d_nchw_fchw, linalg.depthwise_conv_2d_nchw_chw), whose tail ends at the
 //   truncation of a float accumulator or at the rescale of an integer one.
+// - DilatedConvToPhases: a stride-1 quantized conv on a 2-D image (no unit spatial dim) whose
+//   dilated kernel is too large for the HW runs as one dilation-1 conv per phase of the dilation,
+//   as DecomposeConvsForHardwarePass does for the float and TFLite convs (rewriteDilatedConv):
+//   the outputs p + i * d of phase p read the inputs p + (i + j) * d, a slice of stride d of the
+//   image. Each phase conv reads its slice of the pad's source, padded with what it reads of the
+//   border, and gets the tail again; its i8 results go into the output with an insert_slice of
+//   stride d.
 
 #include "Patterns.h"
 
@@ -853,15 +860,15 @@ std::pair<Operation *, tensor::ExpandShapeOp> getInitBroadcast(Value init) {
     return {broadcast, broadcast ? expand : tensor::ExpandShapeOp()};
 }
 
-// True if DilatedConvToRows can build the init `init` of a conv again: a fill or a per-channel
+// True if buildInitAs can build the init `init` of a conv again: a fill or a per-channel
 // broadcast.
-bool isRowsInit(Value init) {
+bool isRebuildableInit(Value init) {
     return init.getDefiningOp<linalg::FillOp>() || getInitBroadcast(init).first;
 }
 
-// The init `init` of the conv, which isRowsInit accepts, built again as `type`: with the spatial
-// dims of the rows conv.
-Value buildRowsInit(PatternRewriter &rewriter, Location loc, Value init, RankedTensorType type) {
+// The init `init` of the conv, which isRebuildableInit accepts, built again as `type`: with the
+// spatial dims of the rows conv, or of a phase conv.
+Value buildInitAs(PatternRewriter &rewriter, Location loc, Value init, RankedTensorType type) {
     if (auto fill = init.getDefiningOp<linalg::FillOp>()) {
         Value empty =
             tensor::EmptyOp::create(rewriter, loc, type.getShape(), type.getElementType());
@@ -930,7 +937,7 @@ template <typename ConvOp> struct DilatedConvToRows : OpRewritePattern<ConvOp> {
                 return rewriter.notifyMatchFailure(convOp, "input zero point not constant");
             padAttr = rewriter.getIntegerAttr(inputElementType, *inputZp);
         }
-        if (!isRowsInit(convOp.getOutputs()[0]))
+        if (!isRebuildableInit(convOp.getOutputs()[0]))
             return rewriter.notifyMatchFailure(convOp, "unexpected init");
 
         // The conv lowering fuses the tail only when it follows the conv, so it is built again
@@ -951,7 +958,7 @@ template <typename ConvOp> struct DilatedConvToRows : OpRewritePattern<ConvOp> {
         SmallVector<int64_t> shape(resultType.getShape());
         shape[shape.size() - 2] = outRows;
         shape[shape.size() - 1] = d;
-        Value init = buildRowsInit(rewriter, loc, convOp.getOutputs()[0], resultType.clone(shape));
+        Value init = buildInitAs(rewriter, loc, convOp.getOutputs()[0], resultType.clone(shape));
 
         SmallVector<Value> inputs(convOp.getInputs());
         inputs[0] = rows;
@@ -971,13 +978,161 @@ template <typename ConvOp> struct DilatedConvToRows : OpRewritePattern<ConvOp> {
     }
 };
 
+//===----------------------------------------------------------------------===//
+// DilatedConvToPhases
+//===----------------------------------------------------------------------===//
+
+// The dilations of `convOp` if it is a stride-1 conv on an image with no unit spatial dim whose
+// kernel fits the HW but, dilated, does not. QConv2DConvert and QDepthwiseConv2DConvert take the
+// dilated kernels that fit, and DilatedConvToRows the convs with a unit spatial dim. A grouped
+// conv is split only when it is depthwise (one channel and one filter per group), the only one
+// that QDepthwiseConv2DConvert lowers.
+template <typename ConvOp> std::optional<SmallVector<int64_t>> getPhaseDilations(ConvOp convOp) {
+    auto imageType = cast<RankedTensorType>(convOp.getInputs()[0].getType());
+    auto filterType = cast<RankedTensorType>(convOp.getInputs()[1].getType());
+    if (!imageType.hasStaticShape() || !filterType.hasStaticShape())
+        return std::nullopt;
+    if constexpr (std::is_same_v<ConvOp, linalg::Conv2DNgchwGfchwQOp>) {
+        if (filterType.getDimSize(1) != 1 || filterType.getDimSize(2) != 1)
+            return std::nullopt;
+    }
+    ArrayRef<int64_t> image = imageType.getShape().take_back(2);
+    ArrayRef<int64_t> kernel = filterType.getShape().take_back(2);
+    SmallVector<int64_t> strides = getI64Values(convOp.getStrides());
+    SmallVector<int64_t> dilations = getI64Values(convOp.getDilations());
+    const int64_t limits[] = {HwInfo::nss_max_kernel_height, HwInfo::nss_max_kernel_width};
+    bool dilatedFits = true;
+    for (int64_t axis : {0, 1}) {
+        if (strides[axis] != 1 || image[axis] == 1 || kernel[axis] > limits[axis])
+            return std::nullopt;
+        dilatedFits &= (kernel[axis] - 1) * dilations[axis] + 1 <= limits[axis];
+    }
+    if (dilatedFits)
+        return std::nullopt;
+    return dilations;
+}
+
+// The slice of `image`, the input [N, channels..., H, W] of a conv, with `offsets`, `sizes` and
+// `strides` on its two spatial dims and its other dims whole. A pad with static widths and a
+// constant value, possibly behind a group split (see keepsSpatialDims), is sliced from its source
+// (slicePaddedImage), so that the conv lowering folds the pad of the slice.
+Value sliceSpatialDims(
+    PatternRewriter &rewriter, Location loc, Value image, ArrayRef<int64_t> offsets,
+    ArrayRef<int64_t> sizes, ArrayRef<int64_t> strides
+) {
+    auto type = cast<RankedTensorType>(image.getType());
+    int64_t rank = type.getRank();
+    SmallVector<int64_t> allOffsets(rank, 0), allSizes(type.getShape()), allStrides(rank, 1);
+    llvm::copy(offsets, allOffsets.end() - 2);
+    llvm::copy(sizes, allSizes.end() - 2);
+    llvm::copy(strides, allStrides.end() - 2);
+    auto groupSplit = image.getDefiningOp<tensor::ExpandShapeOp>();
+    if (groupSplit && keepsSpatialDims(groupSplit)) {
+        Value source =
+            sliceSpatialDims(rewriter, loc, groupSplit.getSrc(), offsets, sizes, strides);
+        return tensor::ExpandShapeOp::create(
+            rewriter, loc, type.clone(allSizes), source, groupSplit.getReassociationIndices()
+        );
+    }
+    auto pad = image.getDefiningOp<tensor::PadOp>();
+    if (pad && pad.getLow().empty() && pad.getHigh().empty() && pad.getConstantPaddingValue())
+        return slicePaddedImage(rewriter, loc, pad, allOffsets, allSizes, allStrides);
+    MLIRContext *ctx = rewriter.getContext();
+    return tensor::ExtractSliceOp::create(
+        rewriter, loc, image, getAsIndexOpFoldResult(ctx, allOffsets),
+        getAsIndexOpFoldResult(ctx, allSizes), getAsIndexOpFoldResult(ctx, allStrides)
+    );
+}
+
+// The result of the tail `tail` of `convOp` for the phase of its dilation `dilations` whose
+// outputs start at `offsets`, `sizes` of them on each spatial dim: a dilation-1 conv over the
+// slice of the image that they read, into the init built again for them, followed by the tail.
+template <typename ConvOp>
+Value buildDilationPhase(
+    PatternRewriter &rewriter, ConvOp convOp, ArrayRef<Operation *> tail,
+    ArrayRef<int64_t> dilations, ArrayRef<int64_t> offsets, ArrayRef<int64_t> sizes
+) {
+    Location loc = convOp.getLoc();
+    ArrayRef<int64_t> kernel =
+        cast<RankedTensorType>(convOp.getInputs()[1].getType()).getShape().take_back(2);
+    SmallVector<int64_t> imageSizes = {sizes[0] + kernel[0] - 1, sizes[1] + kernel[1] - 1};
+    SmallVector<Value> inputs(convOp.getInputs());
+    inputs[0] = sliceSpatialDims(rewriter, loc, inputs[0], offsets, imageSizes, dilations);
+    auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
+    SmallVector<int64_t> shape(resultType.getShape());
+    llvm::copy(sizes, shape.end() - 2);
+    Value init = buildInitAs(rewriter, loc, convOp.getOutputs()[0], resultType.clone(shape));
+    auto ones = rewriter.getI64TensorAttr({1, 1});
+    Value conv = ConvOp::create(rewriter, loc, init.getType(), inputs, ValueRange{init}, ones, ones)
+                     ->getResult(0);
+    return cloneTail(rewriter, tail, convOp.getResult(0), conv);
+}
+
+// A stride-1 quantized conv on a 2-D image whose dilated kernel is too large for the HW runs as
+// one dilation-1 conv per phase of the dilation (see the file comment), each followed by the tail,
+// which the conv lowering fuses. The phases write their i8 results into the output.
+template <typename ConvOp> struct DilatedConvToPhases : OpRewritePattern<ConvOp> {
+    using OpRewritePattern<ConvOp>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(ConvOp convOp, PatternRewriter &rewriter) const override {
+        std::optional<SmallVector<int64_t>> dilations = getPhaseDilations(convOp);
+        if (!dilations)
+            return rewriter.notifyMatchFailure(convOp, "not a dilated conv to split by phase");
+        if (!isRebuildableInit(convOp.getOutputs()[0]))
+            return rewriter.notifyMatchFailure(convOp, "unexpected init");
+        SmallVector<Operation *> tail =
+            getQConvTail(convOp.getResult(0), RowsConvTraits<ConvOp>::channelDims);
+        if (tail.empty())
+            return rewriter.notifyMatchFailure(convOp, "no requantization tail");
+        Operation *lastOp = tail.back();
+        auto finalType = cast<RankedTensorType>(lastOp->getResult(0).getType());
+        ArrayRef<int64_t> outShape = finalType.getShape().take_back(2);
+        if (outShape !=
+            cast<RankedTensorType>(convOp.getResult(0).getType()).getShape().take_back(2))
+            return rewriter.notifyMatchFailure(convOp, "the tail reshapes the spatial dims");
+
+        // The operands of the tail can be defined after the conv.
+        rewriter.setInsertionPoint(lastOp);
+        Location loc = convOp.getLoc();
+        Value result = tensor::EmptyOp::create(
+            rewriter, loc, finalType.getShape(), finalType.getElementType()
+        );
+        int64_t rank = finalType.getRank();
+        MLIRContext *ctx = rewriter.getContext();
+        for (int64_t p = 0; p < std::min((*dilations)[0], outShape[0]); ++p) {
+            for (int64_t q = 0; q < std::min((*dilations)[1], outShape[1]); ++q) {
+                SmallVector<int64_t> offsets(rank, 0), sizes(finalType.getShape()),
+                    strides(rank, 1);
+                offsets[rank - 2] = p;
+                offsets[rank - 1] = q;
+                sizes[rank - 2] = llvm::divideCeil(outShape[0] - p, (*dilations)[0]);
+                sizes[rank - 1] = llvm::divideCeil(outShape[1] - q, (*dilations)[1]);
+                llvm::copy(*dilations, strides.end() - 2);
+                Value phase = buildDilationPhase(
+                    rewriter, convOp, tail, *dilations, ArrayRef(offsets).take_back(2),
+                    ArrayRef(sizes).take_back(2)
+                );
+                result = tensor::InsertSliceOp::create(
+                    rewriter, loc, phase, result, getAsIndexOpFoldResult(ctx, offsets),
+                    getAsIndexOpFoldResult(ctx, sizes), getAsIndexOpFoldResult(ctx, strides)
+                );
+            }
+        }
+        rewriter.replaceOp(lastOp, result);
+        eraseConvAndTail(rewriter, convOp, tail);
+        return success();
+    }
+};
+
 } // namespace
 
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns) {
     patterns.add<
         SplitTransposedConvIntoPhases<linalg::Conv2DNchwFchwQOp>,
         DilatedConvToRows<linalg::Conv2DNchwFchwQOp>,
-        DilatedConvToRows<linalg::Conv2DNgchwGfchwQOp>>(ctx);
+        DilatedConvToRows<linalg::Conv2DNgchwGfchwQOp>,
+        DilatedConvToPhases<linalg::Conv2DNchwFchwQOp>,
+        DilatedConvToPhases<linalg::Conv2DNgchwGfchwQOp>>(ctx);
 }
 
 void populateDilatedConvToRowsPatterns(
