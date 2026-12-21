@@ -412,6 +412,25 @@ def test_session(request, session_id):
     return redirect('test_session_summary', session_id=session_id)
 
 
+def workflow_run(request, run_id):
+    """
+    The test session of a CI workflow run, found from the run ID alone, so that CI can link it
+    before any job has uploaded results (the pull request comment of the Test workflow). Each
+    attempt of a run uploads to a session of its own (its workflow_url ends with /attempts/<n>):
+    redirects to the session if there is one, lists them if the run was re-run, and says that no
+    job has uploaded results yet if there is none.
+    """
+
+    sessions = TestSession.objects.filter(
+        workflow_url__contains=f'/actions/runs/{run_id}/attempts/').order_by('-id')
+    if len(sessions) == 1:
+        return redirect('test_session_summary', session_id=sessions[0].id)
+
+    attempts = [(session.workflow_url.rsplit('/', 1)[-1], session) for session in sessions]
+    return render(request, 'perf/workflow_run.html', {'run_id': run_id, 'attempts': attempts},
+                  status=200 if attempts else 404)
+
+
 def download_trace(request, test_run_id):
     """Download a perfetto trace file (.pb) for a specific test run."""
 

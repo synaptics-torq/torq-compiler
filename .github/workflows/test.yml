@@ -25,6 +25,61 @@ defaults:
 
 jobs:
 
+  # Adds the run to a comment of the pull request, with a link to its results on the test dashboard,
+  # when the run starts: the dashboard's workflow-runs page finds the session of the run once a job
+  # has uploaded results. Two runs of a PR don't overlap (see concurrency above), so their updates
+  # of the comment don't either.
+  dashboard_link:
+    name: Dashboard link
+    if: ${{ github.event_name == 'pull_request' && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Add the run to the PR comment
+        continue-on-error: true # a missing link mustn't fail the checks of the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DASHBOARD_URL: ${{ contains(github.event.pull_request.labels.*.name || '', 'test-stage-dashboard') && vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_STAGE || vars.DASHBOARD_URL_TORQ_COMPILER_DEV_DASHBOARD_PROD }}
+          PR_NUMBER: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TRIGGER: ${{ github.event.action }}${{ github.event.label.name && format(' `{0}`', github.event.label.name) || '' }}
+        run: |
+          MARKER='<!-- test-results-dashboard -->'
+          COMMENTS="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          IDS=$(gh api --paginate "$COMMENTS" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id")
+          COMMENT_ID=${IDS%%$'\n'*}
+
+          # the rows of the earlier runs, without this run's own: a re-run of all jobs adds it again
+          OLD_ROWS=''
+          if [[ -n "$COMMENT_ID" ]]; then
+            OLD_ROWS=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" --jq .body |
+                       grep '^| `' | grep -vF "/workflow-runs/$GITHUB_RUN_ID/" || true)
+          fi
+
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          ROW="| \`${HEAD_SHA:0:8}\` | [$GITHUB_RUN_ID]($RUN_URL) | $TRIGGER | [Results]($DASHBOARD_URL/workflow-runs/$GITHUB_RUN_ID/) |"
+          BODY="$RUNNER_TEMP/dashboard-comment.md"
+          {
+            echo "$MARKER"
+            echo '### Test results dashboard'
+            echo
+            echo 'The results of each CI run of this PR, the latest first. A link works once a job of'
+            echo 'the run has uploaded its results.'
+            echo
+            echo '| Commit | Run | Trigger | Dashboard |'
+            echo '|---|---|---|---|'
+            printf '%s\n%s\n' "$ROW" "$OLD_ROWS" | awk 'NF && n++ < 30' # awk reads all: no SIGPIPE
+          } > "$BODY"
+
+          if [[ -n "$COMMENT_ID" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -F "body=@$BODY" > /dev/null
+          else
+            gh api --method POST "$COMMENTS" -F "body=@$BODY" > /dev/null
+          fi
+
   build:
     name: Build
     if: ${{ ( vars.CODEBUILD_PROJECT_CODEBASE != '' || vars.SELF_HOSTED_RUNNER_LABEL != '' ) && github.event_name != 'workflow_call' }}

@@ -259,6 +259,11 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 - **All jobs** pass ``--tflite-layer-test-generate-full-model-only``. They check out ``extras``
   at the commit of ``scripts/extras.gitlink`` (update it with ``scripts/pin_extras.sh``), and
   upload their results to the test dashboard.
+- **Dashboard link:** on a pull request, the "Dashboard link" job of ``test.yml`` adds each run
+  to a comment of ``github-actions`` when the run starts: its commit, its trigger (a push or a
+  label) and a link to the dashboard page ``/workflow-runs/<run ID>/``. That page opens the
+  session of the run once a job has uploaded results. After a re-run it lists the session of each
+  attempt: a re-run of the failed jobs only has their results. The comment keeps the last 30 runs.
 
 ### Time limits
 
@@ -283,7 +288,7 @@ Sources: ``.github/workflows/test.yml`` (pull requests and merge queue), ``relea
 | ``run-release-only`` | Run the ``release_only`` tests in the C model, FPGA and board jobs |
 | ``run-slow-model-sim`` | Run the cases of ``tests/sim-compile-only.txt`` in the C model jobs, which otherwise only compile them, also in the merge queue and on ``main`` (``--run-slow-model-sim``) |
 | ``generate-test-status-report`` | Run the known failures too (``--try-xfails``), attach a status report per job, don't fail on test failures |
-| ``test-stage-dashboard`` | Upload the results to the staging dashboard instead of production |
+| ``test-stage-dashboard`` | Upload the results to the staging dashboard instead of production, and link it in the PR comment |
 | ``verify-ir`` | Verify the IR after each compiler pass (``--torq-verify-ir``), as on ``main`` |
 
 Adding a label starts a new run; removing one doesn't. Re-running a workflow run reuses the

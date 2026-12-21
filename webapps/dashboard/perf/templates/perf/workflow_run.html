@@ -1,0 +1,59 @@
+{% extends "perf/base.html" %}
+
+{% load custom_tags %}
+
+{% block title %}Workflow run {{ run_id }}{% endblock %}
+
+{% block content %}
+<h1 class="h3 mb-3">Workflow run {{ run_id }}</h1>
+
+{% if attempts %}
+<p class="text-body-secondary">
+    Each attempt of the run has a session of its own, the latest first. A re-run of the failed jobs
+    only has the results of the jobs it re-ran.
+</p>
+<section class="card">
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-hover table-sm align-middle mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th scope="col" class="text-center">Attempt</th>
+                        <th scope="col" class="text-center">Session</th>
+                        <th scope="col">Timestamp</th>
+                        <th scope="col" class="text-center">Total</th>
+                        <th scope="col" class="text-center">Passed</th>
+                        <th scope="col" class="text-center">Failed</th>
+                        <th scope="col" class="text-center">Error</th>
+                        <th scope="col">Workflow</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for attempt, session in attempts %}
+                    <tr>
+                        <td class="text-center">{{ attempt }}</td>
+                        <td class="text-center text-nowrap">
+                            <a class="link-primary fw-semibold" href="{% url 'test_session_summary' session.id %}">#{{ session.id }}</a>
+                            {% if not session.completed %}
+                                <span class="spinner-border spinner-border-sm ms-1" role="status" aria-hidden="true"></span>
+                            {% endif %}
+                        </td>
+                        <td class="text-nowrap">{{ session.timestamp|date:"M d, H:i" }}</td>
+                        <td class="text-center">{{ session.num_total }}</td>
+                        <td class="text-center">{% outcome_badge "pass" session.num_passed %}</td>
+                        <td class="text-center">{% outcome_badge "fail" session.num_failed %}</td>
+                        <td class="text-center">{% outcome_badge "error" session.num_error %}</td>
+                        <td><a class="link-secondary" href="{{ session.workflow_url }}" target="_blank" rel="noopener noreferrer">GitHub</a></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% else %}
+<div class="alert alert-info">
+    No results yet: each job of the run uploads its results when its tests end.
+</div>
+{% endif %}
+{% endblock %}

@@ -21,6 +21,7 @@ urlpatterns = [
     path('test-sessions/<int:session_id>/summary', views.test_session_summary, name='test_session_summary'),
     path('test-sessions/<int:session_id>/metric_details', views.test_session_metric_details, name='test_session_metric_details'),    
     path('test-sessions/<int:session_id>/results', views.test_session_results, name='test_session_results'),    
+    path('workflow-runs/<int:run_id>/', views.workflow_run, name='workflow_run'),
     path('test-runs/<int:test_run_id>/', views.test_run, name='test_run'),
     path('download-trace/<int:test_run_id>/', views.download_trace, name='download_trace'),
     path('compare-traces/<int:test_run_id>/<int:baseline_test_run_id>/', views.compare_traces, name='compare_traces'),
