@@ -410,10 +410,45 @@ static Value preConversion(
     return newInput;
 }
 
+// The expand_shape that follows the collapse_shape of a fusion plan, if any: together they
+// reshape the conv result, e.g. [N,C,W,1] -> [N,C,1,W] when the conv is a W-live conv run H-live.
+static std::optional<Operation *> getExpandAfterCollapse(const FusionPlan &plan) {
+    if (!plan.includedCollapseShape || !plan.includedExpandShape ||
+        !(*plan.includedCollapseShape)->isBeforeInBlock(*plan.includedExpandShape))
+        return std::nullopt;
+    return plan.includedExpandShape;
+}
+
+// Applies the collapse_shape of a fusion plan to the torq op result, then the expand_shape that
+// follows it, so the result has the type of the group's terminal.
+static Value
+applyFusedReshapes(Value torqOut, const FusionPlan &plan, Location loc, PatternRewriter &rewriter) {
+    auto withShape = [&](Operation *op) {
+        return RankedTensorType::get(
+            cast<RankedTensorType>(op->getResult(0).getType()).getShape(),
+            cast<RankedTensorType>(torqOut.getType()).getElementType()
+        );
+    };
+    if (plan.includedCollapseShape) {
+        auto collapseOp = cast<tensor::CollapseShapeOp>(*plan.includedCollapseShape);
+        torqOut = tensor::CollapseShapeOp::create(
+            rewriter, loc, withShape(collapseOp), torqOut, collapseOp.getReassociationIndices()
+        );
+    }
+    if (auto expand = getExpandAfterCollapse(plan)) {
+        auto expandOp = cast<tensor::ExpandShapeOp>(**expand);
+        torqOut = tensor::ExpandShapeOp::create(
+            rewriter, loc, withShape(expandOp), torqOut, expandOp.getReassociationIndices()
+        );
+    }
+    return torqOut;
+}
+
 static Value createOutput(
     Value output, Permutation dataPerm, PatternRewriter &rewriter, bool isNchw, bool isDW1DStride1,
-    std::optional<Operation *> collapseShapeOp
+    const FusionPlan &plan
 ) {
+    std::optional<Operation *> collapseShapeOp = plan.includedCollapseShape;
     // Create init tensor in the same normalized layout expected by the Torq op.
     if (!isNchw && isDW1DStride1) {
         dataPerm = Permutation::none();
@@ -425,7 +460,7 @@ static Value createOutput(
         dataPerm = Permutation::nhwc2nchw().reverse();
     }
     auto outTy = mlir::cast<RankedTensorType>(output.getType());
-    if (collapseShapeOp && outTy.getRank() == 3) {
+    if (collapseShapeOp && (outTy.getRank() == 3 || getExpandAfterCollapse(plan))) {
         auto collapseShape = cast<tensor::CollapseShapeOp>(collapseShapeOp.value());
         auto collapseSrcTy = cast<RankedTensorType>(collapseShape.getSrc().getType());
         outTy = RankedTensorType::get(collapseSrcTy.getShape(), outTy.getElementType());
@@ -955,9 +990,8 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
         // Generate torq_hl op with input/output in the expected format
         input = preConversion(input, _dataPerm, loc, rewriter, isNchw, isDW1DStride1);
         bool nhwcInput = (!isNchw && _dataPerm == Permutation::none()) || isDW1DStride1;
-        auto newConvOutput = createOutput(
-            output, _dataPerm, rewriter, isNchw, isDW1DStride1, fusionPlanOr->includedCollapseShape
-        );
+        auto newConvOutput =
+            createOutput(output, _dataPerm, rewriter, isNchw, isDW1DStride1, *fusionPlanOr);
         auto torqOutType = newConvOutput.getType();
 
         {
@@ -988,21 +1022,7 @@ struct Conv2dConvert : public OpRewritePattern<LinalgConvOp> {
             }
             auto torqOut = postConversion(outV, _dataPerm, isNchw, isDW1DStride1, rewriter);
 
-            if (fusionPlanOr->includedCollapseShape) {
-                auto collapseOp =
-                    cast<tensor::CollapseShapeOp>(*fusionPlanOr->includedCollapseShape);
-                auto reassoc = collapseOp.getReassociationIndices();
-                auto collapseType = cast<RankedTensorType>(collapseOp.getType());
-                torqOut = tensor::CollapseShapeOp::create(
-                              rewriter, loc,
-                              RankedTensorType::get(
-                                  collapseType.getShape(),
-                                  cast<RankedTensorType>(torqOut.getType()).getElementType()
-                              ),
-                              torqOut, reassoc
-                )
-                              .getResult();
-            }
+            torqOut = applyFusedReshapes(torqOut, *fusionPlanOr, loc, rewriter);
             // The fusion walk steps through linalg.transpose ops, so the group's
             // terminal can be a transpose whose layout the reconstruction above
             // does not produce. Rebuild it so the replacement types match; otherwise

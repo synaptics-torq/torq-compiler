@@ -607,6 +607,13 @@ CASES = {
     "depthwise_conv1d_qdq_64x3_valid_64x8000_i8": partial(
         _make_qdq_depthwise_conv1d, channels=64, length=8000, same=False,
     ),
+    # An undilated bf16 1x9 depthwise conv whose channels are not whole blocks of 16 runs as an
+    # H-live (9x1) conv, whose output is reshaped back to the one-row layout.
+    "depthwise_conv2d_bf16_24x1x9_24x1x100": partial(
+        _make_conv, [1, 24, 1, 100], [24, 1, 1, 9], [1, 24, 1, 100], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25),
+        dilations=[1, 1], group=24, kernel_shape=[1, 9], pads=[0, 4, 0, 4], strides=[1, 1],
+    ),
     "depthwise_conv2d_bf16_8x3x3_s2_into_s2_segment_output_8x8x40": partial(
         _make_conv_relu_conv,
         convolved_shape=[1, 8, 4, 20],
@@ -751,6 +758,10 @@ CONFIG = {
     # bf16 intermediates: ~0.1% of the outputs are 1 ULP off after each of the first two convs,
     # which the next convs amplify past the default tolerance on near-cancelling outputs.
     "conv2d_bf16_chain_k5s2_k3s2_k3s2_32x240x320": {"comparison": {"allowed_wrong": 0.002}},
+    # Must run on the slices.
+    "depthwise_conv2d_bf16_24x1x9_24x1x100": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
+    },
     # bf16 output of an f32 model: compared with the abs gate, at about one bf16 ULP of the
     # output range.
     "conv2d_f32_4x4x3x3_add_4x1x1_4x6x8": {
