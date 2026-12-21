@@ -1,7 +1,8 @@
 """Compare full-model YOLO detections on bus.jpg against a TFLite CPU reference.
 
 Ultralytics LiteRT exports INT8 TFLite with FP32 I/O. The export uses COCO8 for
-smoke-test calibration, not deployment. Torq compiles the same model via TOSA.
+smoke-test calibration, not deployment. Torq takes NCHW signed pixel bytes,
+while the LiteRT reference keeps normalized FP32 input.
 
 LiteRT INT8 export disables YOLO26's end-to-end head; these tests exercise its
 standard detection head with external NMS, not NMS-free inference.
@@ -68,12 +69,16 @@ def input_size(request):
 def _preprocess_image(img_path, new_shape):
     """Letterbox-resize an image file to new_shape.
 
-    Returns (NCHW float32 [1,3,H,W] in [0,1], pad=(top_frac, left_frac), orig_shape=(H,W)).
+    Returns (NCHW float32 [0,1], NCHW int8 pixels minus 128, pad, orig_shape).
     """
     img = cv2.imread(str(img_path))
     assert img is not None, f"Could not read {img_path}"
-    nhwc, pad = letterbox(img, new_shape)
-    return np.ascontiguousarray(np.transpose(nhwc, (0, 3, 1, 2))), pad, img.shape[:2]
+    nhwc, pad = letterbox(img, new_shape, normalize=False)
+    nchw = np.ascontiguousarray(np.transpose(nhwc, (0, 3, 1, 2)))
+    fp32 = nchw.astype(np.float32) / 255.0
+    # Flipping the high bit represents UINT8 values minus 128 as signed bytes.
+    int8 = np.bitwise_xor(nchw, 0x80).view(np.int8)
+    return fp32, int8, pad, img.shape[:2]
 
 
 def _decode_boxes(raw, orig_shape, pad):
@@ -274,19 +279,21 @@ def yolo_ultra_mlir_model_file(request, versioned_file, tflite_mlir_model_file):
 
 @versioned_unhashable_object_fixture
 def yolo_ultra_bus_image(input_size, yolo_ultra_bus_file):
-    """bus.jpg letterboxed to the input size: (NCHW f32 [1,3,S,S] in [0,1],
-    pad=(top_frac, left_frac), orig_shape=(H,W)).
+    """bus.jpg letterboxed to the input size: NCHW f32, NCHW i8, pad, orig_shape.
 
-    Single source of truth for the model input and for the decode metadata the
-    test needs; nothing else may re-derive the preprocessing.
+    Both input formats and the postprocessing metadata come from one letterbox operation.
     """
     return _preprocess_image(yolo_ultra_bus_file, (input_size, input_size))
 
 
 @versioned_cached_data_fixture
 def yolo_ultra_input_data(request, mlir_io_spec, yolo_ultra_bus_image):
-    """Preprocessed bus.jpg, the model input [1, 3, size, size] f32 in [0, 1]."""
     return [yolo_ultra_bus_image[0]]
+
+
+@versioned_unhashable_object_fixture
+def torq_runtime_input_data(yolo_ultra_bus_image):
+    return [yolo_ultra_bus_image[1]]
 
 
 @pytest.fixture(params=MODELS, ids=lambda name: name.removesuffix(".pt"))
@@ -297,8 +304,9 @@ def case_config(request, input_size, runtime_hw_type):
         "tflite_model_file": "yolo_ultra_int8_tflite",
         "mlir_model_file": "yolo_ultra_mlir_model_file",
         "input_data": "yolo_ultra_input_data",
-        # Run the FP32 detection head in BF16 on the NPU.
-        "torq_compiler_options": ["--torq-convert-dtypes"],
+        # Convert the FP32 detection head to BF16; take signed pixels as input.
+        "torq_compiler_options": ["--torq-convert-dtypes",
+                                  "--torq-eliminate-input-quantize-prefix"],
         "torq_runtime_timeout": 500,
     }
 
@@ -318,7 +326,7 @@ def test_yolo_ultra_detections(request, case_config, chip_config, yolo_ultra_bus
     tflite_raw = np.asarray(fixture_data(tflite_reference_results)[0], dtype=np.float32)
     torq_raw = np.asarray(fixture_data(torq_results)[0], dtype=np.float32)
 
-    _, pad, orig_shape = fixture_data(yolo_ultra_bus_image)
+    _, _, pad, orig_shape = fixture_data(yolo_ultra_bus_image)
 
     for raw in (tflite_raw, torq_raw):
         assert 0 <= np.median(raw[0, 0, :]) <= 1, "Expected normalized LiteRT boxes"

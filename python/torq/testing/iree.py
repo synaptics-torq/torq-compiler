@@ -39,6 +39,7 @@ from torq.lab.pipeline.io import (
     create_output_args,
     create_output_paths,
     load_outputs,
+    fmt_for_array,
     parse_mlir_io_spec,
     parse_func_name,
 )
@@ -495,11 +496,11 @@ def iree_input_data(request, versioned_dir, input_data):
 
 @versioned_generated_directory_fixture
 @local_only
-def torq_input_data(request, versioned_dir, input_data, convert_io_dtypes_policy):
+def torq_input_data(request, versioned_dir, torq_runtime_input_data, convert_io_dtypes_policy):
     """
     Save input data for torq inference, converting dtypes when convert dtypes is enabled
     """
-    for i, data in enumerate(input_data):
+    for i, data in enumerate(torq_runtime_input_data):
         if convert_io_dtypes_policy.should_convert_input(i):
             data = data.astype(convert_io_dtypes_policy.convert_io_dtype(data.dtype))
 
@@ -512,13 +513,33 @@ def torq_input_data(request, versioned_dir, input_data, convert_io_dtypes_policy
 
 
 @versioned_unhashable_object_fixture
-def torq_input_data_args(torq_input_data, mlir_io_spec, convert_io_dtypes_policy):
+def torq_runtime_input_data(input_data):
+    return input_data
+
+
+@versioned_hashable_object_fixture
+def torq_raw_int8_input(torq_compiler_options):
+    return "--torq-eliminate-input-quantize-prefix" in torq_compiler_options.data
+
+
+@versioned_unhashable_object_fixture
+def torq_input_data_args(torq_input_data, mlir_io_spec, convert_io_dtypes_policy,
+                         torq_runtime_input_data, torq_raw_int8_input):
     input_args = []
+    if torq_raw_int8_input and len(torq_runtime_input_data) != len(mlir_io_spec.inputs):
+        raise ValueError("Torq input count does not match the MLIR model input count")
     for i, tensor_type in enumerate(mlir_io_spec.inputs):
         file_name = torq_input_data / f'in_rnd_{i}.bin'
         if convert_io_dtypes_policy.should_convert_input(i):
+            if torq_raw_int8_input:
+                raise ValueError("Raw INT8 input cannot be combined with I/O dtype conversion")
             fmt = convert_io_dtypes_policy.convert_io_fmt(tensor_type.fmt)
             type_spec = "x".join([str(x) for x in tensor_type.shape] + [fmt])
+        elif torq_raw_int8_input:
+            data = torq_runtime_input_data[i]
+            if list(data.shape) != tensor_type.shape or data.dtype != np.int8:
+                raise ValueError(f"Torq input {i} must be an INT8 tensor with the MLIR input shape")
+            type_spec = TensorType(tensor_type.shape, fmt_for_array(data)).to_arg()
         else:
             type_spec = tensor_type.to_arg()
         input_args.append(f'--input={type_spec}=@{file_name}')

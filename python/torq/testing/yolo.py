@@ -21,11 +21,11 @@ def fixture_data(value):
     return data
 
 
-def letterbox(img, new_shape=(320, 320)):
+def letterbox(img, new_shape=(320, 320), normalize=True):
     """Letterbox-resize a BGR image as the Ultralytics pipeline does.
 
-    Returns (NHWC float32 [1, H, W, 3] RGB in [0, 1], pad=(top_frac, left_frac)),
-    the padding being a fraction of the letterboxed image size.
+    Returns (NHWC RGB image, pad=(top_frac, left_frac)). By default the image
+    is float32 in [0, 1]; with normalize=False it is UINT8 in [0, 255].
     """
     shape = img.shape[:2]
     r = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
@@ -42,7 +42,10 @@ def letterbox(img, new_shape=(320, 320)):
                              cv2.BORDER_CONSTANT, value=(114, 114, 114))
     pad = (top / img.shape[0], left / img.shape[1])
     img = img[..., ::-1][None]  # BGR -> RGB, add batch dim
-    img = np.ascontiguousarray(img, dtype=np.float32) / 255.0
+    if normalize:
+        img = np.ascontiguousarray(img, dtype=np.float32) / 255.0
+    else:
+        img = np.ascontiguousarray(img)
     return img, pad
 
 

@@ -9,6 +9,7 @@ torq_lab.md
 torq_lab_reference.md
 model_conversion.md
 input_guide.md
+eliminating_input_quantization_preprocessing.md
 step_by_step_examples.md
 torq_runtime.md
 ops.md

@@ -59,7 +59,17 @@ static llvm::cl::opt<bool> clAnnotateTiedOperands(
     llvm::cl::init(false)
 );
 
+static llvm::cl::opt<bool> clEliminateInputQuantizePrefix(
+    "torq-eliminate-input-quantize-prefix",
+    llvm::cl::desc("Accept NCHW i8 image samples (UINT8 pixels minus 128) instead of the "
+                   "fp32->int8 input quantization prefix, preserving the layout transpose"),
+    llvm::cl::init(false)
+);
+
 void buildTosaTransformPassPipeline(OpPassManager &passManager) {
+
+    if (clEliminateInputQuantizePrefix)
+        passManager.addNestedPass<func::FuncOp>(createEliminateInputQuantizePrefixPass());
 
     // rewrite TOSA in a form the Torq kernels support, before the upstream TOSA decompositions
     passManager.addNestedPass<func::FuncOp>(createOptimizeTosaForTorqPass());

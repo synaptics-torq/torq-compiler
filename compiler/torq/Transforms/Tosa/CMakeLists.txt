@@ -17,6 +17,7 @@ iree_cc_library(
     Passes.h.inc
   SRCS
     Passes.cpp
+    EliminateInputQuantizePrefix.cpp
     TransposeConvPhaseConvPattern.cpp
     TransposeConvStride2PhaseSplitPattern.cpp
     FusePerChannelDepthwiseConvPattern.cpp
@@ -25,6 +26,7 @@ iree_cc_library(
     MLIRFunctionInterfaces
     MLIRIR
     MLIRDialectUtils
+    MLIRFuncDialect
     MLIRPass
     MLIRTensorDialect
     MLIRTosaDialect

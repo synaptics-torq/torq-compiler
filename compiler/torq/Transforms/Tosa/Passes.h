@@ -15,6 +15,8 @@ namespace mlir::syna::torq {
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createOptimizeTosaForTorqPass();
 
+std::unique_ptr<InterfacePass<FunctionOpInterface>> createEliminateInputQuantizePrefixPass();
+
 void registerTosaForTorqPasses();
 
 } // namespace mlir::syna::torq
