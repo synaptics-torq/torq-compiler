@@ -16,11 +16,110 @@
 #include "mlir/IR/PatternMatch.h"
 #include "llvm/Support/Debug.h"
 
+#include <cmath>
+
 #define DEBUG_TYPE "linalg-torq-gelu"
 
 namespace mlir::syna::torq {
 
 namespace {
+
+// The model stores the constants in bf16 (e.g. 1.41406 for sqrt(2)): accept a 1% error
+static bool isNear(double value, double expected) {
+    return std::abs(value - expected) <= 0.01 * std::abs(expected);
+}
+
+static bool isConstantNear(linalg::GenericOp op, Value value, double expected) {
+    auto constant = traceToConstFloat(op, value, SplatPolicy::Any);
+    return constant && isNear(constant->convertToDouble(), expected);
+}
+
+// The input of the body, in bf16 or extended to f32
+static bool isGeluInput(linalg::GenericOp op, Value value) {
+    if (auto extf = value.getDefiningOp<arith::ExtFOp>()) {
+        value = extf.getIn();
+    }
+    return value == op.getBody()->getArgument(0);
+}
+
+// The factors of a product, e.g. x, 0.5 and y for (x * 0.5) * y
+static void collectFactors(Value value, SmallVector<Value> &factors) {
+    if (auto mulf = value.getDefiningOp<arith::MulFOp>()) {
+        collectFactors(mulf.getLhs(), factors);
+        collectFactors(mulf.getRhs(), factors);
+        return;
+    }
+    factors.push_back(value);
+}
+
+// True if `value` is 1 + erf(x / sqrt(2)), the erf argument being x / sqrt(2) or x * (1 / sqrt(2))
+static bool isOnePlusErf(linalg::GenericOp op, Value value) {
+    auto addf = value.getDefiningOp<arith::AddFOp>();
+    if (!addf) {
+        return false;
+    }
+    Value term = addf.getLhs(), one = addf.getRhs();
+    if (!term.getDefiningOp<math::ErfOp>()) {
+        std::swap(term, one);
+    }
+    auto erf = term.getDefiningOp<math::ErfOp>();
+    if (!erf || !isConstantNear(op, one, 1.0)) {
+        return false;
+    }
+    Value z = erf.getOperand();
+    if (auto divf = z.getDefiningOp<arith::DivFOp>()) {
+        return isGeluInput(op, divf.getLhs()) && isConstantNear(op, divf.getRhs(), M_SQRT2);
+    }
+    auto mulf = z.getDefiningOp<arith::MulFOp>();
+    if (!mulf) {
+        return false;
+    }
+    Value x = mulf.getLhs(), scale = mulf.getRhs();
+    if (!isGeluInput(op, x)) {
+        std::swap(x, scale);
+    }
+    return isGeluInput(op, x) && isConstantNear(op, scale, M_SQRT1_2);
+}
+
+// The exact GELU, x * 0.5 * (1 + erf(x / sqrt(2))), with the products in any order. The body
+// computes in bf16, or in f32 between an extf of the input and a truncf of the result: the
+// forms torch-mlir lowers an ONNX Gelu with approximate = "none" to, for an f32 model with
+// --torq-convert-dtypes and for a bf16 model.
+static bool isExactGeluBody(linalg::GenericOp op) {
+    if (op.getNumDpsInputs() != 1 || op.getNumResults() != 1 ||
+        op.getNumParallelLoops() != op.getNumLoops() ||
+        !op.getBody()->getArgument(0).getType().isBF16() ||
+        !getElementTypeOrSelf(op.getResult(0).getType()).isBF16() ||
+        !llvm::all_of(op.getIndexingMapsArray(), [](AffineMap map) { return map.isIdentity(); })) {
+        return false;
+    }
+    Value result = cast<linalg::YieldOp>(op.getBody()->getTerminator()).getOperand(0);
+    if (auto truncf = result.getDefiningOp<arith::TruncFOp>()) {
+        result = truncf.getIn();
+    }
+    SmallVector<Value> factors;
+    collectFactors(result, factors);
+    if (factors.size() != 3) {
+        return false;
+    }
+    // x, 0.5 and 1 + erf(x / sqrt(2)), in any order
+    bool hasInput = false, hasHalf = false, hasErf = false;
+    for (Value factor : factors) {
+        if (!hasInput && isGeluInput(op, factor)) {
+            hasInput = true;
+        }
+        else if (!hasHalf && isConstantNear(op, factor, 0.5)) {
+            hasHalf = true;
+        }
+        else if (!hasErf && isOnePlusErf(op, factor)) {
+            hasErf = true;
+        }
+        else {
+            return false;
+        }
+    }
+    return true;
+}
 
 class GeluOpPattern : public OpRewritePattern<linalg::GenericOp> {
   public:
@@ -47,7 +146,9 @@ class GeluOpPattern : public OpRewritePattern<linalg::GenericOp> {
             .yieldChain<
                 arith::TruncFOp, arith::MulFOp, arith::MulFOp, arith::AddFOp, math::TanhOp,
                 arith::MulFOp, arith::AddFOp, arith::MulFOp, math::FPowIOp>();
-        if (!bf16Matcher.match(srcOp) && !f32Matcher.match(srcOp)) {
+        // The exact GELU takes the tables of the tanh one: the two differ by at most 4.7e-4 (at
+        // x = 2.7, where a bf16 step is 0.016)
+        if (!bf16Matcher.match(srcOp) && !f32Matcher.match(srcOp) && !isExactGeluBody(srcOp)) {
             return rewriter.notifyMatchFailure(srcOp, "not a GELU pattern");
         }
 

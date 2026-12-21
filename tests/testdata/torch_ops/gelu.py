@@ -1,8 +1,10 @@
 """Gelu operator fixtures built with torq.testing.onnx_builder."""
 
+from functools import partial
+
 import numpy as np
 
-from torq.testing.onnx_builder import BF16, OnnxGraph
+from torq.testing.onnx_builder import BF16, F32, OnnxGraph
 
 KIND = "onnx"
 
@@ -11,6 +13,16 @@ def make_gelu_gemma():
     g = OnnxGraph(opset=22)
     x = g.input("x", BF16, [1, 1024, 64])
     return g.export(g.op("Gelu", x, approximate="tanh", dtype=BF16, shape=[1, 1024, 64]))
+
+
+def make_gelu_exact(dtype):
+    """The exact GELU as one ONNX Gelu, x * 0.5 * (1 + erf(x / sqrt(2))), which torch-mlir lowers
+    to one linalg.generic: in f32 between an extf and a truncf for a bf16 model, in bf16 for an f32
+    model compiled with --torq-convert-dtypes (e.g. the LFM2-VL vision projector).
+    """
+    g = OnnxGraph(opset=20)
+    x = g.input("x", dtype, [1, 64, 1024])
+    return g.export(g.op("Gelu", x, approximate="none", dtype=dtype, shape=[1, 64, 1024]))
 
 
 def make_gelu_tanh_const_first_bf16():
@@ -65,6 +77,8 @@ def make_erf_mlp_dup_lram_load_bf16():
 
 CASES = {
     "erf_mlp_dup_lram_load_bf16": make_erf_mlp_dup_lram_load_bf16,
+    "gelu-exact-bf16": partial(make_gelu_exact, BF16),
+    "gelu-exact-f32-convert-dtypes": partial(make_gelu_exact, F32),
     "gelu-gemma": make_gelu_gemma,
     "gelu-tanh-const-first-bf16": make_gelu_tanh_const_first_bf16,
 }
@@ -80,6 +94,19 @@ CONFIG = {
             "fp_max_tol": 0.2, "fp_avg_tol": 0.03,
             "use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.001,
         },
+    },
+    # Torq computes the exact GELU with the tables of the tanh one, which differs from it by at most
+    # 4.7e-4: in the far negative tail, where both are almost 0, the relative difference is large,
+    # so gate with an absolute tolerance.
+    "gelu-exact-bf16": {
+        "reference": "onnx_fp32_reference_results", "input_range": [-8, 8],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.001},
+    },
+    "gelu-exact-f32-convert-dtypes": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css",
+                             "--torq-convert-dtypes", "--torq-convert-io-dtype"],
+        "reference": "onnx_fp32_reference_results", "input_range": [-8, 8],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.001},
     },
     # GELU can produce tiny values in the far negative tail, where the true result is already
     # effectively zero. Observed: expected -1.611188e-7, observed -0.0.
