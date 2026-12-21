@@ -25,6 +25,22 @@ def make_gelu_exact(dtype):
     return g.export(g.op("Gelu", x, approximate="none", dtype=dtype, shape=[1, 64, 1024]))
 
 
+def make_gelu_exact_decomposed_bf16():
+    """The exact GELU as separate Div, Erf, Add and Mul nodes, as torch.onnx and PP-OCR export it:
+    (x * (erf(x / sqrt(2)) + 1)) * 0.5. FuseDecomposedGeluPattern makes one op of the chain.
+    """
+    g = OnnxGraph(opset=18)
+    shape = [1, 64, 1024]
+    x = g.input("x", BF16, shape)
+
+    def op(op_type, *inputs):
+        return g.op(op_type, *inputs, dtype=BF16, shape=shape)
+
+    erf = op("Erf", op("Div", x, g.const(1.4140625, BF16)))
+    product = op("Mul", x, op("Add", erf, g.const(1.0, BF16)))
+    return g.export(op("Mul", product, g.const(0.5, BF16)))
+
+
 def make_gelu_tanh_const_first_bf16():
     """The tanh GELU as torch.onnx (opset 18) exports it, which the GELU fusion doesn't match:
     x * (0.5 * (1 + tanh(0.7978 * (x + 0.0447 * x^3)))). Three of its multiplies have the 1-element
@@ -56,6 +72,8 @@ def make_erf_mlp_dup_lram_load_bf16():
     allocations in the interval sweep or the merge can be rejected.
     Preserve the ONNX Div/Erf/Add/Mul/Mul layout and bf16-exact splat weights:
     torch.export changes the layout and does not reproduce this failure.
+    Divide by 1.5, not sqrt(2): FuseDecomposedGeluPattern makes one op of the exact GELU, which
+    loads its input once.
     """
     g = OnnxGraph(opset=22)
     x = g.input("x", BF16, [1, 96, 3, 608])
@@ -68,7 +86,7 @@ def make_erf_mlp_dup_lram_load_bf16():
                     strides=[1, 1], **kwargs)
 
     convolved = conv1x1(x, 0.0625, 0.125, 192, **hidden)
-    erf = g.op("Erf", g.op("Div", convolved, g.const(1.4140625, BF16), **hidden), **hidden)
+    erf = g.op("Erf", g.op("Div", convolved, g.const(1.5, BF16), **hidden), **hidden)
     shifted = g.op("Add", erf, g.const(1.0, BF16), **hidden)
     product = g.op("Mul", convolved, shifted, **hidden)
     gelu = g.op("Mul", product, g.const(0.5, BF16), **hidden)
@@ -78,6 +96,7 @@ def make_erf_mlp_dup_lram_load_bf16():
 CASES = {
     "erf_mlp_dup_lram_load_bf16": make_erf_mlp_dup_lram_load_bf16,
     "gelu-exact-bf16": partial(make_gelu_exact, BF16),
+    "gelu-exact-decomposed-bf16": make_gelu_exact_decomposed_bf16,
     "gelu-exact-f32-convert-dtypes": partial(make_gelu_exact, F32),
     "gelu-gemma": make_gelu_gemma,
     "gelu-tanh-const-first-bf16": make_gelu_tanh_const_first_bf16,
@@ -99,6 +118,11 @@ CONFIG = {
     # 4.7e-4: in the far negative tail, where both are almost 0, the relative difference is large,
     # so gate with an absolute tolerance.
     "gelu-exact-bf16": {
+        "reference": "onnx_fp32_reference_results", "input_range": [-8, 8],
+        "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.001},
+    },
+    "gelu-exact-decomposed-bf16": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
         "reference": "onnx_fp32_reference_results", "input_range": [-8, 8],
         "comparison": {"use_abs_tol_gate": True, "fp_abs_tol_frac": 0.001},
     },

@@ -1760,6 +1760,85 @@ def test_decomposed_tanh_gelu_is_not_fused(torq_compiler, tmp_path, model_args):
     assert count_ops(after, "linalg.generic") > 1 and count_ops(after, "math.tanh") == 1, \
         f"the chain was fused:\n{after}"
 
+
+# --- Decomposed exact GELU ----------------------------------------------------
+#
+# FuseDecomposedGeluPattern also replaces the exact GELU exported as separate
+# Div (or Mul), Erf, Add and Mul nodes with the single GELU generic that
+# GeluOpPattern lowers.
+
+
+def decomposed_exact_gelu(form, divisor=1.4142135, erf_is_output=False):
+    """0.5 * x * (1 + erf(x / sqrt(2))) in bf16, one node per step, with the product in the order
+    of `form`:
+    - "torch": (x * (erf(x / sqrt(2)) + 1)) * 0.5, as torch.onnx and PP-OCR export it
+    - "half_first": (0.5 * x) * (1 + erf((1 / sqrt(2)) * x)), constants first
+    - "half_last": x * ((erf(x / sqrt(2)) + 1) * 0.5)
+    With erf_is_output, the erf result is a second output of the model."""
+    if form == "half_first":
+        erf_input = helper.make_node("Mul", ["inv_divisor", "x"], ["erf_in"])
+        divisor_init = float_initializer("inv_divisor", 1 / divisor, TensorProto.BFLOAT16)
+        one_plus_erf = ["one", "erf_out"]
+    else:
+        erf_input = helper.make_node("Div", ["x", "divisor"], ["erf_in"])
+        divisor_init = float_initializer("divisor", divisor, TensorProto.BFLOAT16)
+        one_plus_erf = ["erf_out", "one"]
+    product = {
+        "torch": [helper.make_node("Mul", ["x", "one_plus_erf"], ["x_times"]),
+                  helper.make_node("Mul", ["x_times", "half"], ["y"])],
+        "half_first": [helper.make_node("Mul", ["half", "x"], ["half_x"]),
+                       helper.make_node("Mul", ["half_x", "one_plus_erf"], ["y"])],
+        "half_last": [helper.make_node("Mul", ["one_plus_erf", "half"], ["half_cdf"]),
+                      helper.make_node("Mul", ["x", "half_cdf"], ["y"])],
+    }[form]
+    nodes = [
+        erf_input,
+        helper.make_node("Erf", ["erf_in"], ["erf_out"]),
+        helper.make_node("Add", one_plus_erf, ["one_plus_erf"]),
+        *product,
+    ]
+    shape = [1, 196, 24]
+    graph = helper.make_graph(
+        nodes, "decomposed_exact_gelu",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, shape)],
+        [helper.make_tensor_value_info(name, TensorProto.BFLOAT16, shape)
+         for name in ["y"] + (["erf_out"] if erf_is_output else [])],
+        [divisor_init, float_initializer("one", 1.0, TensorProto.BFLOAT16),
+         float_initializer("half", 0.5, TensorProto.BFLOAT16)])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("form", ["torch", "half_first", "half_last"])
+def test_decomposed_exact_gelu_fuses_to_one_generic(torq_compiler, tmp_path, form):
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, decomposed_exact_gelu(form), pass_arg,
+                      f"--mlir-print-ir-before={pass_arg}")
+    [before] = ir_dumps(text, "Before")
+    [after] = ir_dumps(text, "After")
+    # Control: the importer gives one generic per step
+    assert count_ops(before, "linalg.generic") >= 5, f"control: no decomposed GELU:\n{before}"
+    assert count_ops(after, "linalg.generic") == 1, f"the GELU chain was not fused:\n{after}"
+    assert count_ops(after, "math.erf") == 1, after
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("model_args", [
+    # erf(x / 2) is not the exact GELU
+    dict(divisor=2.0),
+    # The erf step would stay alive for its other user and be computed twice
+    dict(erf_is_output=True),
+], ids=["other_constant", "step_with_other_user"])
+def test_decomposed_exact_gelu_is_not_fused(torq_compiler, tmp_path, model_args):
+    pass_arg = "torq-optimize-linalg-for-torq"
+    text = dump_after(torq_compiler, tmp_path, decomposed_exact_gelu("torch", **model_args),
+                      pass_arg, f"--mlir-print-ir-before={pass_arg}")
+    [before] = ir_dumps(text, "Before")
+    [after] = ir_dumps(text, "After")
+    assert count_ops(before, "linalg.generic") >= 5, f"control: no decomposed chain:\n{before}"
+    # Not fused, the erf is expanded into several generics
+    assert count_ops(after, "linalg.generic") > 1, f"the chain was fused:\n{after}"
+
 @pytest.mark.ci
 @pytest.mark.parametrize("shape", [[1, 2], [1, 8, 1, 207], [1, 8, 207, 207], [8, 300, 300], [8, 400, 400]])
 @pytest.mark.parametrize("convert_dtypes", [False, True])
