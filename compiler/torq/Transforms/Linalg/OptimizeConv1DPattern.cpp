@@ -376,6 +376,21 @@ struct DilatedConv1DToConv2DPattern : public OpRewritePattern<linalg::Conv1DNcwF
     }
 };
 
+// `pad`, whose pad value is a constant, applied after the transpose `perm` of its source
+// (`transposedSource`): the same pad, its low and high pads permuted.
+static Value padAfterTranspose(
+    PatternRewriter &rewriter, Location loc, tensor::PadOp pad, Value transposedSource,
+    ArrayRef<int64_t> perm
+) {
+    Value padValue = pad.getConstantPaddingValue();
+    assert(padValue && "pad value is not a constant");
+    SmallVector<OpFoldResult> low = applyPermutation(pad.getMixedLowPad(), perm);
+    SmallVector<OpFoldResult> high = applyPermutation(pad.getMixedHighPad(), perm);
+    return tensor::PadOp::create(
+        rewriter, loc, /*resultType=*/Type(), transposedSource, low, high, padValue, pad.getNofold()
+    );
+}
+
 /// Re-encodes a W-live 1D depthwise conv (unit image H extent and unit kH) into
 /// the H-live orientation ([N,C,1,W] -> [N,C,W,1], weight [C,1,KW] -> [C,KW,1])
 /// when its channels are not whole blocks of the dedicated 1D depthwise
@@ -384,6 +399,9 @@ struct DilatedConv1DToConv2DPattern : public OpRewritePattern<linalg::Conv1DNcwF
 /// one, while the tall-kernel EK path taken by the H-live conv has no blocks.
 /// The swap is exact: a 1D depthwise conv is unchanged under a spatial axis
 /// swap (strides and dilations swap with it).
+/// A pad of the image moves after the transpose: the transposes become reshapes, and a pad
+/// left before them would not join the conv's fuse group and would run on its own, through
+/// XRAM.
 struct DepthwiseConv2DWLiveToHLivePattern
     : public OpRewritePattern<linalg::DepthwiseConv2DNchwChwOp> {
     using OpRewritePattern<linalg::DepthwiseConv2DNchwChwOp>::OpRewritePattern;
@@ -441,15 +459,19 @@ struct DepthwiseConv2DWLiveToHLivePattern
             return linalg::TransposeOp::create(rewriter, loc, value, init, perm).getResult()[0];
         };
 
+        auto pad = convOp.getInputs()[0].getDefiningOp<tensor::PadOp>();
+        Value image = pad && pad.getConstantPaddingValue()
+                          ? padAfterTranspose(
+                                rewriter, loc, pad, transpose(pad.getSource(), dataPerm), dataPerm
+                            )
+                          : transpose(convOp.getInputs()[0], dataPerm);
+
         SmallVector<int64_t> strides2d = {strides[1], strides[0]};
         SmallVector<int64_t> dilations2d = {dilations[1], dilations[0]};
         auto attrType = RankedTensorType::get({2}, rewriter.getIntegerType(64));
         auto conv2d = linalg::DepthwiseConv2DNchwChwOp::create(
             rewriter, loc, permuteType(outputType, dataPerm),
-            ValueRange{
-                transpose(convOp.getInputs()[0], dataPerm),
-                transpose(convOp.getInputs()[1], weightPerm)
-            },
+            ValueRange{image, transpose(convOp.getInputs()[1], weightPerm)},
             ValueRange{transpose(convOp.getOutputs()[0], dataPerm)},
             DenseIntElementsAttr::get(attrType, strides2d),
             DenseIntElementsAttr::get(attrType, dilations2d)
