@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Math/Transforms/Passes.h"
 #include "mlir/Dialect/Tensor/Transforms/Transforms.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
@@ -192,6 +193,86 @@ SmallVector<Operation *> preparePowRoots(ArrayRef<PowRoot> roots) {
     return ops;
 }
 
+// The value of `v` at the loop indices `idx`, at the width of its type, if `v` is an integer
+// constant or is computed in `body` from linalg.index, integer constants, casts and add/sub/mul.
+std::optional<APInt> evalIndexExpr(Value v, Block *body, ArrayRef<int64_t> idx) {
+    APInt cst;
+    if (matchPattern(v, m_ConstantInt(&cst)))
+        return cst;
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != body)
+        return std::nullopt;
+    unsigned width = v.getType().isIndex() ? IndexType::kInternalStorageBitWidth
+                                           : v.getType().getIntOrFloatBitWidth();
+    if (auto index = dyn_cast<linalg::IndexOp>(def))
+        return APInt(width, idx[index.getDim()]);
+    if (isa<arith::IndexCastOp, arith::ExtSIOp, arith::TruncIOp>(def)) {
+        std::optional<APInt> a = evalIndexExpr(def->getOperand(0), body, idx);
+        return a ? std::optional<APInt>(a->sextOrTrunc(width)) : std::nullopt;
+    }
+    // torch-mlir casts the index of an i32 Range with index_castui
+    if (isa<arith::IndexCastUIOp, arith::ExtUIOp>(def)) {
+        std::optional<APInt> a = evalIndexExpr(def->getOperand(0), body, idx);
+        return a ? std::optional<APInt>(a->zextOrTrunc(width)) : std::nullopt;
+    }
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def))
+        return std::nullopt;
+    std::optional<APInt> a = evalIndexExpr(def->getOperand(0), body, idx);
+    std::optional<APInt> b = evalIndexExpr(def->getOperand(1), body, idx);
+    if (!a || !b)
+        return std::nullopt;
+    if (isa<arith::AddIOp>(def))
+        return *a + *b;
+    if (isa<arith::SubIOp>(def))
+        return *a - *b;
+    return *a * *b;
+}
+
+// A generic with no inputs whose body computes each element from its indices and integer constants
+// only, e.g. the iota of an ONNX Range over a chunk length that --torq-batch-sizes made static:
+// fold it into a constant, as the slices have no index kernel (it would run on CSS or host).
+struct FoldIndexOnlyGeneric : public OpRewritePattern<linalg::GenericOp> {
+    using OpRewritePattern::OpRewritePattern;
+
+    // The constant is stored in XRAM: at most 64K i32 elements.
+    static constexpr int64_t kMaxBytes = 256 * 1024;
+
+    LogicalResult matchAndRewrite(linalg::GenericOp op, PatternRewriter &rewriter) const override {
+        if (op.getNumDpsInputs() != 0 || op.getNumResults() != 1 || op.getNumReductionLoops())
+            return failure();
+        auto type = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+        if (!type || !type.hasStaticShape() || !type.getElementType().isIntOrIndex() ||
+            !op.getMatchingIndexingMap(op.getDpsInitOperand(0)).isIdentity())
+            return failure();
+        unsigned elementBits = type.getElementType().isIndex() ? IndexType::kInternalStorageBitWidth
+                                                               : type.getElementTypeBitWidth();
+        if (type.getNumElements() * llvm::divideCeil(elementBits, 8) > kMaxBytes)
+            return failure();
+        Block *body = op.getBody();
+        if (!body->getArgument(0).use_empty() || body->getOps<linalg::IndexOp>().empty())
+            return failure();
+        int64_t rank = type.getRank();
+        SmallVector<int64_t> shape(type.getShape());
+        SmallVector<int64_t> idx(rank, 0);
+        SmallVector<APInt> values;
+        values.reserve(type.getNumElements());
+        Value yielded = cast<linalg::YieldOp>(body->getTerminator()).getOperand(0);
+        for (int64_t n = 0; n < type.getNumElements(); ++n) {
+            std::optional<APInt> v = evalIndexExpr(yielded, body, idx);
+            if (!v)
+                return failure();
+            values.push_back(*v);
+            for (int64_t d = rank - 1; d >= 0; --d) {
+                if (++idx[d] < shape[d])
+                    break;
+                idx[d] = 0;
+            }
+        }
+        rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, DenseElementsAttr::get(type, values));
+        return success();
+    }
+};
+
 class OptimizeLinalgForTorqPass
     : public impl::OptimizeLinalgForTorqBase<OptimizeLinalgForTorqPass> {
   public:
@@ -297,6 +378,7 @@ class OptimizeLinalgForTorqPass
             populateSinkSliceBelowConvTailPatterns(ctx, patterns);
             populatePushQuantizeThroughConcatPatterns(ctx, patterns);
             populateFuseMinIntoExpPatterns(ctx, patterns);
+            patterns.add<FoldIndexOnlyGeneric>(ctx);
 
             // Configure disabled/enabled patterns based on pass options.
             return FrozenRewritePatternSet(std::move(patterns), disabledPatterns, enabledPatterns);
