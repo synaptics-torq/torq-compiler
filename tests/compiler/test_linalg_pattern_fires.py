@@ -999,6 +999,43 @@ def test_fold_scalar_matmul_disable_patterns_label(torq_compiler, tmp_path):
         f"the pass-scoped label must leave both named matmuls intact (got {r3} rank-3, {r2} rank-2):\n{off}"
 
 
+# --- Block-quantized INT4 weight with signed scales --------------------------
+#
+# A blocked DequantizeLinear (INT4 codes, a scale per 32 rows) feeding a decode
+# matmul lowers to a mixed-quant matmul. Block scales may be negative: llama.cpp
+# Q4_0 sets d = max / -8, so about half of the blocks of a converted GGUF weight
+# have a negative scale. The mixed-quant matmul only multiplies by the scale, so
+# a check on its value must not reject a negative one: the matmul would take the
+# dequantize-then-matmul path (finer tiles, several times the NSS tasks).
+
+
+def block_dequant_model(scales):
+    """MatMul(h [1,1,64], DequantizeLinear(INT4 W [64,64], axis 0, block 32)) -> [1,1,64]."""
+    rng = np.random.default_rng(0)
+    k, n = 64, 64
+    scale = rng.uniform(1e-3, 2e-3, (k // 32, n)).astype(np.float32)
+    if scales == "signed":
+        scale *= rng.choice(np.array([-1.0, 1.0], np.float32), scale.shape)
+    inits = [numpy_helper.from_array(rng.integers(-8, 8, (k, n)).astype(ml_dtypes.int4), "W"),
+             numpy_helper.from_array(scale, "scale"),
+             numpy_helper.from_array(np.zeros((k // 32, n), ml_dtypes.int4), "zp")]
+    nodes = [helper.make_node("DequantizeLinear", ["W", "scale", "zp"], ["deq"], axis=0, block_size=32),
+             helper.make_node("MatMul", ["h", "deq"], ["y"], name="m")]
+    graph = helper.make_graph(nodes, f"block_dequant_{scales}",
+                              [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 1, k])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, n])], inits)
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("scales", ["positive", "signed"])
+def test_block_dequant_matmul_lowers_to_mixed_quant(torq_compiler, tmp_path, scales):
+    dump = dump_after(torq_compiler, tmp_path, block_dequant_model(scales),
+                      "torq-linalg-to-torqhl-conversion", *CONVERT_DTYPES)
+    assert "torq_hl.mixed_quant_matmul" in dump, (
+        f"the {scales}-scale block-quantized matmul did not become a mixed-quant matmul:\n{dump}")
+
+
 # --- Per-tensor dequantized constant weight --------------------------------
 #
 # BatchMatmulOpPattern rewrites a batch matmul input lifted from a per-tensor
