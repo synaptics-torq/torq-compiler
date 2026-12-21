@@ -378,12 +378,12 @@ struct DilatedConv1DToConv2DPattern : public OpRewritePattern<linalg::Conv1DNcwF
 
 /// Re-encodes a W-live 1D depthwise conv (unit image H extent and unit kH) into
 /// the H-live orientation ([N,C,1,W] -> [N,C,W,1], weight [C,1,KW] -> [C,KW,1])
-/// when the dedicated 1D depthwise lowering cannot handle its channels. That
-/// lowering packs the weight channels into fixed blocks of 16 (bf16) or 32
-/// (other) and requires the channel count to be a multiple of the block size,
-/// while the tall-kernel EK path taken by the H-live conv has no such
-/// requirement. The swap is exact: a 1D depthwise conv is unchanged under a
-/// spatial axis swap (strides and dilations swap with it).
+/// when its channels are not whole blocks of the dedicated 1D depthwise
+/// lowering. That lowering packs the weight channels into fixed blocks of 16
+/// (bf16) or 32 (other) and runs a partial last block at the cost of a whole
+/// one, while the tall-kernel EK path taken by the H-live conv has no blocks.
+/// The swap is exact: a 1D depthwise conv is unchanged under a spatial axis
+/// swap (strides and dilations swap with it).
 struct DepthwiseConv2DWLiveToHLivePattern
     : public OpRewritePattern<linalg::DepthwiseConv2DNchwChwOp> {
     using OpRewritePattern<linalg::DepthwiseConv2DNchwChwOp>::OpRewritePattern;
@@ -412,9 +412,8 @@ struct DepthwiseConv2DWLiveToHLivePattern
         // chunks this pattern sees.
         if (strides[0] != 1 || strides[1] != 1 || dilations[0] != 1 || dilations[1] != 1)
             return rewriter.notifyMatchFailure(convOp, "stride/dilation not 1");
-        // The dedicated 1D lowering is selected for bf16 images and fails
-        // when the channels do not fit its fixed packing blocks; that is the
-        // exact case this rewrite rescues.
+        // Only bf16 convs whose channels are not whole blocks of the 1D
+        // lowering.
         if (!imageType.getElementType().isBF16())
             return rewriter.notifyMatchFailure(convOp, "image not bf16");
         const int64_t ch = imageType.getShape()[1];
@@ -656,8 +655,8 @@ void populateOptimizeConv1DPatterns(MLIRContext *context, RewritePatternSet &pat
     // the added spatial extent set to 1, so they flow through the established
     // conv2d path. By the time this pass runs,
     // DecomposeConvsForHardwarePass has already rewritten out-of-limits convs
-    // to in-limits ones. Wide W-live 1D depthwise convs whose channels do not
-    // fit the dedicated 1D lowering's fixed packing blocks are re-encoded into
+    // to in-limits ones. Wide W-live bf16 1D depthwise convs whose channels
+    // are not whole blocks of the dedicated 1D lowering are re-encoded into
     // the H-live orientation by DepthwiseConv2DWLiveToHLivePattern.
     populateConv1dPromotionPatterns(context, patterns, /*minStride=*/1, /*maxStride=*/2);
     patterns.insert<DilatedConv1DToConv2DPattern>(context);

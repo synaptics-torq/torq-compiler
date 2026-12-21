@@ -48,7 +48,8 @@ std::optional<int64_t> getConvSlicingDim(Operation *op, int64_t sliceCount);
 constexpr int64_t kGrouping = 4;
 
 // Channel slicing granularity for `op` across `sliceCount` slices: matches the
-// Conv2D ALU mode (4 for 64x4, 8 for 32x8, 16 for 16x16), or kGrouping for other ops.
+// Conv2D ALU mode (4 for 64x4, 8 for 32x8, 16 for 16x16), the channel block of the 1D depthwise
+// lowering (getDepthwise1DChannelBlock), or kGrouping for other ops.
 int64_t getConvChannelGrouping(Operation *op, int64_t sliceCount);
 
 // Output channels of a conv that one hardware tile computes on one slice.

@@ -65,6 +65,9 @@ bool isNchwFchwConv(Operation *op) {
 }
 
 int64_t getConvChannelGrouping(Operation *op, int64_t sliceCount) {
+    // The 1D depthwise lowering computes whole blocks of channels: slice them in whole blocks.
+    if (int64_t block = op ? getDepthwise1DChannelBlock(op) : 0)
+        return block;
     if (!isa_and_present<
             linalg::Conv2DNchwFchwOp, linalg::Conv2DNchwFchwQOp, linalg::Conv2DNhwcHwcfOp>(op))
         return kGrouping;

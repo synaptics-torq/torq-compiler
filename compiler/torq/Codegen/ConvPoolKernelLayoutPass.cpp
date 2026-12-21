@@ -389,26 +389,16 @@ getRowPhaseSplit(int64_t sh, int64_t kh, int64_t top, int64_t inH, int64_t outH)
     return split;
 }
 
-// Pack depthwise 1D weights from [Ch, Kh, Kw] to [(Ch/32), Kh, Kw, 32]
-// Used for depthwise 1D stride=1 special case
+// Pack depthwise 1D weights from [Ch, 1, Kh, Kw] to [ceil(Ch/32), 1, Kh, Kw, 32]
+// Used for depthwise 1D stride=1 special case. The channels of the last block
+// past Ch are zero: the lowering computes them too and discards them.
 static mlir::Value weights_ChHW_to_ChHW32(
     PatternRewriter &rewriter, Location loc, Value weights, int inner_ch, Type elementType
 ) {
     auto wtRankedTy = dyn_cast<RankedTensorType>(weights.getType());
-    SmallVector<int64_t> shape(wtRankedTy.getShape());
+    const int ch = wtRankedTy.getShape()[0];
 
-    const int ch = shape[0];
-    const int kh = shape[2];
-    const int kw = shape[3];
-
-    assert(ch % inner_ch == 0 && "Channel dimension must be divisible by inner_ch");
-
-    const int ch_outer = ch / inner_ch;
-
-    // Create destination tensor shape: [(Ch/32), Kh, Kw, 32]
-    SmallVector<int64_t> destShape = {ch_outer, kh, kw, inner_ch};
-
-    // Use PackOp to transform [Ch, Kh, Kw] -> [(Ch/32), Kh, Kw, 32]
+    // Use PackOp to transform [Ch, ...] -> [ceil(Ch/32), ..., 32]
     // innerDimsPos=[0] means we're packing the first dimension (Ch)
     // innerTiles=[inner_ch] means we're splitting Ch into tiles of size inner_ch
     llvm::SmallVector<int64_t> innerDimsPos(1, 0);
@@ -418,7 +408,11 @@ static mlir::Value weights_ChHW_to_ChHW32(
         rewriter, loc, weights, innerTiles, innerDimsPos, {}
     );
 
-    auto res = linalg::PackOp::create(rewriter, loc, weights, empty, innerDimsPos, innerTiles);
+    std::optional<Value> padding;
+    if (ch % inner_ch != 0)
+        padding = arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(elementType));
+    auto res =
+        linalg::PackOp::create(rewriter, loc, weights, empty, innerDimsPos, innerTiles, padding);
 
     return createCompileTimeConstOp(res, rewriter).value_or(res.getResult());
 }

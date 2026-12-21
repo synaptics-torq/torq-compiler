@@ -697,12 +697,13 @@ template <typename ConvOp> std::optional<RowsGeometry> getRowsGeometry(ConvOp co
     return std::nullopt;
 }
 
-// True if the dedicated 1-D depthwise lowering of Conv2dConvert (Conv2DPattern.cpp,
-// needsDW1DStride1 and dw1dChannelsFit) takes `convOp`, a W-live depthwise conv with a
-// stride-1 kernel wider than the HW limit once dilated: a bf16 or int8 conv whose channels are
-// whole blocks of 16 (bf16) or 32 (int8). It runs it faster than the rows conv once the input is
-// too large for LRAM (on SR200 and SL2610, 64 channels x 8000: 0.5-0.8 M cycles against 0.8-1.4 M,
-// compile-time estimates).
+// True if `convOp`, a W-live depthwise conv with a stride-1 kernel wider than the HW limit once
+// dilated, is left to the dedicated 1-D depthwise lowering of Conv2dConvert (Conv2DPattern.cpp,
+// needsDW1DStride1): a bf16 or int8 conv whose channels are whole blocks of 16 (bf16) or 32
+// (int8). That lowering runs it faster than the rows conv once the input is too large for LRAM
+// (on SR200 and SL2610, 64 channels x 8000: 0.5-0.8 M cycles against 0.8-1.4 M, compile-time
+// estimates). It runs a partial last block at the cost of a whole one: the rows conv is faster
+// for 8 to 56 int8 channels on SR200, but on SL2610 only for 8.
 bool takesDepthwise1DPath(linalg::DepthwiseConv2DNchwChwOp convOp) {
     auto imageType = cast<RankedTensorType>(convOp.getInputs()[0].getType());
     Type weightType = getElementTypeOrSelf(convOp.getInputs()[1].getType());

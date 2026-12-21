@@ -118,14 +118,17 @@ static Operation *lowerDw1dStride1ToHw(
 
     Slice slice("DepthwiseConv1dStride1");
 
-    // Calculate activation block parameters
+    // Split the channels into [CVectors, CItems]. A partial block (chCount < outChVectSize, the
+    // channels peeled off the end) still reads whole vectors of input and scale-bias: the items
+    // past its channels are read but unused (reading past the data is legal), its packed weights
+    // are zero there, and append() discards the results past the chCount output channels.
+    const int chVectors = div_ceil(chCount, outChVectSize);
+    const int outChItems = std::min(chCount, outChVectSize);
     const int32_t actBlockSize = slice.act.width(input.elementType(), weight.elementType(), true);
-    const int32_t actBlockCount = div_ceil(outChVectSize, actBlockSize);
-
-    // Reshape tensors to split channels into [CVectors, CItems]
-    input.forceReshapeDim(In::CVectors, {-1, outChVectSize});
-    output.reshapeDim(Out::CVectors, {-1, outChVectSize});
-    biasScale.reshapeDim(0, {-1, actBlockCount, actBlockSize, sbWidth});
+    const int32_t actBlockCount = div_ceil(outChItems, actBlockSize);
+    input.forceReshapeDim(In::CVectors, {chVectors, outChVectSize});
+    output.reshapeDim(Out::CVectors, {chVectors, outChItems});
+    biasScale.forceReshapeDim(0, {chVectors, actBlockCount, actBlockSize, sbWidth});
 
     int chOuterCount = weight.dim(Weight::CVectors);
 

@@ -241,6 +241,12 @@ Operation *getFuseGroupOutputOp(Operation *op, IntegerAttr fuseGroupAttr);
 // (space-to-depth). Weights should not be passed through this helper.
 Value peelPadAndReshapeSource(Value value);
 
+// The channels that the 1D depthwise stride-1 lowering computes together if it takes `op` (a
+// depthwise conv on a one-row image whose kernel, dilated, is wider than the 2D limit): 16 for
+// bf16 weights, 32 for int8. 0 for another op. It also takes a partial last block, but at the cost
+// of a whole block, so channel tiles should be whole blocks.
+int64_t getDepthwise1DChannelBlock(Operation *op);
+
 // True if `lrtbPad` {left,right,top,bottom} is representable by conv HW.
 // Stride 1 requires left/right equal to the kernel border. Stride > 2 and 2D
 // k>1 stride 2 are always legal (the stride-2 lowering cannot run the VALID

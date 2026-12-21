@@ -56,9 +56,9 @@ _ONE_ROW_STRIDE1X2_CSS = [
 # Depthwise convs whose kernel, with its dilation, is wider than 7, and a 7-tap control: (input
 # H, W, C), kernel, padding, dilation. A one-row (or one-column) dilated conv runs as a
 # dilation-1 conv over the input cut into rows of d columns, unless its channels are whole blocks
-# of 32 (int8): the 1D depthwise kernel takes those, when its channel tiles are whole blocks too
-# (32 channels on SR200, not on the two slices of SL2610). The "valid" 3x3 conv is split into
-# convs that fit; the others run on the CSS.
+# of 32 (int8): the 1D depthwise kernel takes those, and the undilated one-row convs. That kernel
+# runs a partial last block too (8 channels, 32 + 8), and SL2610 slices its channels in whole
+# blocks. The "valid" 3x3 conv is split into convs that fit; the "same" one runs on the CSS.
 _WIDE = [
     ((1, 100, 8), (1, 3), "same", (1, 3)),
     ((1, 100, 8), (1, 3), "same", (1, 4)),
@@ -68,10 +68,16 @@ _WIDE = [
     ((1, 16000, 8), (1, 3), "same", (1, 9)),
     ((1, 100, 8), (1, 9), "same", (1, 1)),
     ((1, 100, 32), (1, 9), "same", (1, 1)),
+    ((1, 100, 40), (1, 9), "same", (1, 1)),
     ((100, 1, 8), (3, 1), "same", (4, 1)),
     ((20, 20, 8), (3, 3), "same", (4, 4)),
     ((20, 20, 8), (3, 3), "valid", (4, 4)),
 ]
+
+
+def _wide_name(shape, kernel, padding, dilation):
+    after = f"_d{dilation[0]}x{dilation[1]}" if dilation != (1, 1) else ""
+    return _name(shape, kernel, padding, after)
 
 
 CASES = {
@@ -93,23 +99,18 @@ for _shape, _kernel, _padding in _LAYERS:
     CASES[_key] = sequential(_shape, layers.DepthwiseConv2D(kernel_size=_kernel, padding=_padding),
                              layers.ReLU())
 for _shape, _kernel, _padding, _dil in _WIDE:
-    _after = f"_d{_dil[0]}x{_dil[1]}" if _dil != (1, 1) else ""
-    CASES[_name(_shape, _kernel, _padding, _after)] = depthwise(
+    CASES[_wide_name(_shape, _kernel, _padding, _dil)] = depthwise(
         _shape, _kernel, (1, 1), _padding, dilation_rate=_dil
     )
 
-# The stride-2 global cases, the in-limit one-row stride (1, 2) cases, the 7-tap dilated conv and
-# the one-row and one-column dilated convs but the 32-channel one must run on the slices.
+# The stride-2 global cases, the in-limit one-row stride (1, 2) cases and the one-row and
+# one-column wide convs (the 7-tap one included) must run on the slices.
 _NSS_ONLY = {"compiler_options": ["--torq-disable-host", "--torq-disable-css"]}
 CONFIG = {
     **{_name(shape, kernel, padding, strides=(2, 2)): _NSS_ONLY
        for shape, kernel, padding in _GLOBAL_STRIDE2},
     **{_name(shape, kernel, padding, strides=(1, 2)): _NSS_ONLY
        for shape, kernel, padding in _ONE_ROW_STRIDE1X2_NSS},
-    _name((1, 100, 8), (1, 3), "same", "_d1x3"): _NSS_ONLY,
-    _name((1, 100, 8), (1, 3), "same", "_d1x4"): _NSS_ONLY,
-    _name((1, 100, 8), (1, 3), "valid", "_d1x4"): _NSS_ONLY,
-    _name((1, 8000, 64), (1, 3), "same", "_d1x9"): _NSS_ONLY,
-    _name((1, 16000, 8), (1, 3), "same", "_d1x9"): _NSS_ONLY,
-    _name((100, 1, 8), (3, 1), "same", "_d4x1"): _NSS_ONLY,
+    **{_wide_name(shape, kernel, padding, dil): _NSS_ONLY
+       for shape, kernel, padding, dil in _WIDE if 1 in shape[:2]},
 }

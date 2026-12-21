@@ -2861,6 +2861,36 @@ static std::optional<int64_t> getSlicedDomain(
     return dim;
 }
 
+// The 1D depthwise lowering computes whole blocks of channels (getDepthwise1DChannelBlock), and a
+// partial block costs as much as a whole one: tile the channels of a conv that it takes, `tiOp`
+// or a producer fused into its tiles, in whole blocks.
+static void applyDepthwise1DChannelTiles(
+    TilingInfo &tilingInfo, TilingInterface tiOp, ArrayRef<int64_t> iterDomainSizes,
+    const SetVector<Operation *> &producerOps
+) {
+    SmallVector<Operation *> convs(producerOps.begin(), producerOps.end());
+    convs.push_back(tiOp);
+    for (Operation *conv : convs) {
+        int64_t block = getDepthwise1DChannelBlock(conv);
+        if (!block)
+            continue;
+        // The channel dim of the [N, C, H, W] or [N, H, W, C] conv output
+        int64_t channelDim = isa<linalg::DepthwiseConv2DNhwcHwcOp>(conv) ? 3 : 1;
+        SmallVector<std::optional<int64_t>> domains = getConvOutputDomains(tiOp, conv, producerOps);
+        if (domains.size() != 4 || !domains[channelDim])
+            continue;
+        int64_t domain = *domains[channelDim];
+        int64_t domainSize = iterDomainSizes[domain];
+        tilingInfo.minSize[domain] =
+            std::max(tilingInfo.minSize[domain], std::min(block, domainSize));
+        auto wholeBlocks = [=](int64_t size) {
+            return size > block && size < domainSize ? size - size % block : size;
+        };
+        tilingInfo.adjustSize[domain] =
+            composeSizeAdjustments(wholeBlocks, tilingInfo.adjustSize[domain]);
+    }
+}
+
 // Make the tile on the slicing domain a multiple of the chunk. This runs on the
 // consumer only, not in getTilingInfo, so the producer fusion checks do not
 // change.
@@ -3844,6 +3874,7 @@ void TileAndFusePass::resetTilingInfoAndProducerOps(
     updatePatternProducers(tiOp, producerOps);
     tilingInfo = getTilingInfo(tiOp, this->sliceCount);
     applyMatmulTilingHeuristics(tilingInfo, tiOp, iterDomainConstSizes, producerOps);
+    applyDepthwise1DChannelTiles(tilingInfo, tiOp, iterDomainConstSizes, producerOps);
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
 }
 
@@ -4363,6 +4394,7 @@ void TileAndFusePass::refitWithoutUnfusedProducers(
         producersReachableWithout(tiOp.getOperation(), producerOps, *unfused, requiredProducers);
     tilingInfo = getTilingInfo(tiOp, this->sliceCount);
     applyMatmulTilingHeuristics(tilingInfo, tiOp, iterDomainConstSizes, producerOps);
+    applyDepthwise1DChannelTiles(tilingInfo, tiOp, iterDomainConstSizes, producerOps);
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
@@ -4458,6 +4490,7 @@ std::optional<NestCost> TileAndFusePass::measureWithout(
 ) {
     TilingInfo tilingInfo = getTilingInfo(tiOp, this->sliceCount);
     applyMatmulTilingHeuristics(tilingInfo, tiOp, iterDomainConstSizes, kept);
+    applyDepthwise1DChannelTiles(tilingInfo, tiOp, iterDomainConstSizes, kept);
     applySliceAlignedTiles(tilingInfo, tiOp, iterDomainConstSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
@@ -4503,6 +4536,7 @@ std::optional<NestCost> TileAndFusePass::measureAlone(
     }
     TilingInfo tilingInfo = getTilingInfo(tiOp, this->sliceCount);
     applyMatmulTilingHeuristics(tilingInfo, tiOp, *constSizes, groupOps);
+    applyDepthwise1DChannelTiles(tilingInfo, tiOp, *constSizes, groupOps);
     applySliceAlignedTiles(tilingInfo, tiOp, *constSizes, this->sliceCount);
     tileBudgetPercent_ =
         getsMatmulTileBudget(tiOp) ? clMatmulTileBudgetPercent.getValue() : defaultBudgetPercent_;
@@ -4932,6 +4966,7 @@ void TileAndFusePass::tileAndFuse(
     // The matmul heuristics need to know which producers the tile will fuse,
     // hence after the probe rather than in getTilingInfo.
     applyMatmulTilingHeuristics(tilingInfo, tiOp, *iterDomainConstSizes, producerOps);
+    applyDepthwise1DChannelTiles(tilingInfo, tiOp, *iterDomainConstSizes, producerOps);
     applySliceAlignedTiles(tilingInfo, tiOp, *iterDomainConstSizes, this->sliceCount);
 
     // With the stream schedule, a tile loop in a function whose constants do not fit in
