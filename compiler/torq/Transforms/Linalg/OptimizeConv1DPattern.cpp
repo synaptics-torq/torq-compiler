@@ -391,12 +391,13 @@ static Value padAfterTranspose(
     );
 }
 
-/// Re-encodes a W-live 1D depthwise conv (unit image H extent and unit kH) into
-/// the H-live orientation ([N,C,1,W] -> [N,C,W,1], weight [C,1,KW] -> [C,KW,1])
-/// when its channels are not whole blocks of the dedicated 1D depthwise
-/// lowering. That lowering packs the weight channels into fixed blocks of 16
-/// (bf16) or 32 (other) and runs a partial last block at the cost of a whole
-/// one, while the tall-kernel EK path taken by the H-live conv has no blocks.
+/// Re-encodes a bf16 W-live 1D depthwise conv (unit image H extent and unit kH)
+/// into the H-live orientation ([N,C,1,W] -> [N,C,W,1], weight [C,1,KW] ->
+/// [C,KW,1]). The tall-kernel EK path taken by the H-live conv is faster than
+/// the dedicated 1D depthwise lowering at any channel count: that lowering
+/// packs the weight channels into fixed blocks of 16 and runs a partial last
+/// block at the cost of a whole one, and on whole blocks it needs more slice
+/// cycles too.
 /// The swap is exact: a 1D depthwise conv is unchanged under a spatial axis
 /// swap (strides and dilations swap with it).
 /// A pad of the image moves after the transpose: the transposes become reshapes, and a pad
@@ -430,14 +431,8 @@ struct DepthwiseConv2DWLiveToHLivePattern
         // chunks this pattern sees.
         if (strides[0] != 1 || strides[1] != 1 || dilations[0] != 1 || dilations[1] != 1)
             return rewriter.notifyMatchFailure(convOp, "stride/dilation not 1");
-        // Only bf16 convs whose channels are not whole blocks of the 1D
-        // lowering.
         if (!imageType.getElementType().isBF16())
             return rewriter.notifyMatchFailure(convOp, "image not bf16");
-        const int64_t ch = imageType.getShape()[1];
-        const int64_t inner = weightType.getElementType().isBF16() ? 16 : 32;
-        if (ch % inner == 0)
-            return rewriter.notifyMatchFailure(convOp, "channels fit 1D packing");
 
         SmallVector<int64_t> dataPerm = {0, 1, 3, 2};
         SmallVector<int64_t> weightPerm = {0, 2, 1};
@@ -677,9 +672,8 @@ void populateOptimizeConv1DPatterns(MLIRContext *context, RewritePatternSet &pat
     // the added spatial extent set to 1, so they flow through the established
     // conv2d path. By the time this pass runs,
     // DecomposeConvsForHardwarePass has already rewritten out-of-limits convs
-    // to in-limits ones. Wide W-live bf16 1D depthwise convs whose channels
-    // are not whole blocks of the dedicated 1D lowering are re-encoded into
-    // the H-live orientation by DepthwiseConv2DWLiveToHLivePattern.
+    // to in-limits ones. Wide W-live bf16 1D depthwise convs are re-encoded
+    // into the H-live orientation by DepthwiseConv2DWLiveToHLivePattern.
     populateConv1dPromotionPatterns(context, patterns, /*minStride=*/1, /*maxStride=*/2);
     patterns.insert<DilatedConv1DToConv2DPattern>(context);
     patterns.insert<DepthwiseConv2DWLiveToHLivePattern>(context);

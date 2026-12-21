@@ -1,8 +1,8 @@
 // RUN: iree-opt %s --split-input-file --mlir-print-local-scope --pass-pipeline="builtin.module(func.func(torq-optimize-linalg-for-torq))" | FileCheck %s
 
-// A bf16 1x9 depthwise conv on one row of 24 channels (not whole blocks of 16) runs H-live, as a
-// 9x1 conv on [1, 24, 100, 1]. Its padded image is reshaped first, then padded along H, so the
-// pad still feeds the conv; the low and high pads keep their sides.
+// A bf16 1x9 depthwise conv on one row of 24 channels runs H-live, as a 9x1 conv on
+// [1, 24, 100, 1]. Its padded image is reshaped first, then padded along H, so the pad still
+// feeds the conv; the low and high pads keep their sides.
 // CHECK-LABEL: func.func @h_live_padded_image
 // CHECK:         %[[COL:.+]] = tensor.collapse_shape %arg0 {{\[\[}}0, 1], [2, 3]] : tensor<1x24x1x100xbf16> into tensor<24x100xbf16>
 // CHECK:         %[[EXP:.+]] = tensor.expand_shape %[[COL]] {{\[\[}}0, 1], [2, 3]] output_shape [1, 24, 100, 1]
@@ -25,12 +25,13 @@ func.func @h_live_padded_image(%x: tensor<1x24x1x100xbf16>, %w: tensor<24x1x9xbf
 
 // -----
 
-// With 32 channels (two whole blocks of 16), the 1-D depthwise lowering takes the conv: it stays
-// W-live, its pad unchanged.
-// CHECK-LABEL: func.func @w_live_whole_blocks
-// CHECK:         %[[PAD:.+]] = tensor.pad %arg0 low[0, 0, 0, 4] high[0, 0, 0, 4]
-// CHECK:         linalg.depthwise_conv_2d_nchw_chw {{.*}} ins(%[[PAD]], %arg1 : tensor<1x32x1x108xbf16>, tensor<32x1x9xbf16>)
-func.func @w_live_whole_blocks(%x: tensor<1x32x1x100xbf16>, %w: tensor<32x1x9xbf16>) -> tensor<1x32x1x100xf32> {
+// With 32 channels (two whole blocks of 16), the conv runs H-live too.
+// CHECK-LABEL: func.func @h_live_whole_blocks
+// CHECK:         %[[COL:.+]] = tensor.collapse_shape %arg0 {{\[\[}}0, 1], [2, 3]] : tensor<1x32x1x100xbf16> into tensor<32x100xbf16>
+// CHECK:         %[[EXP:.+]] = tensor.expand_shape %[[COL]] {{\[\[}}0, 1], [2, 3]] output_shape [1, 32, 100, 1]
+// CHECK:         %[[PAD:.+]] = tensor.pad %[[EXP]] low[0, 0, 4, 0] high[0, 0, 4, 0]
+// CHECK:         linalg.depthwise_conv_2d_nchw_chw {{.*}} ins(%[[PAD]], %{{.+}} : tensor<1x32x108x1xbf16>, tensor<32x9x1xbf16>) outs(%{{.+}} : tensor<1x32x100x1xf32>)
+func.func @h_live_whole_blocks(%x: tensor<1x32x1x100xbf16>, %w: tensor<32x1x9xbf16>) -> tensor<1x32x1x100xf32> {
   %zero_bf16 = arith.constant 0.000000e+00 : bf16
   %zero = arith.constant 0.000000e+00 : f32
   %padded = tensor.pad %x low[0, 0, 0, 4] high[0, 0, 0, 4] {

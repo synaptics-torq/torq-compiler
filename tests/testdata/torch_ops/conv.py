@@ -629,6 +629,18 @@ CASES = {
         bias_range=(-0.25, 0.25),
         dilations=[1, 1], group=24, kernel_shape=[1, 9], pads=[0, 4, 0, 4], strides=[1, 1],
     ),
+    # Whole blocks of 16 channels run H-live too. On SR200 the 128x1000 output (250 KB) takes
+    # most of the LRAM, so it is tiled.
+    "depthwise_conv2d_bf16_32x1x9_32x1x100": partial(
+        _make_conv, [1, 32, 1, 100], [32, 1, 1, 9], [1, 32, 1, 100], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25),
+        dilations=[1, 1], group=32, kernel_shape=[1, 9], pads=[0, 4, 0, 4], strides=[1, 1],
+    ),
+    "depthwise_conv2d_bf16_128x1x31_128x1x1000": partial(
+        _make_conv, [1, 128, 1, 1000], [128, 1, 1, 31], [1, 128, 1, 1000],
+        weight_range=(-0.5, 0.5), bias_range=(-0.25, 0.25),
+        dilations=[1, 1], group=128, kernel_shape=[1, 31], pads=[0, 15, 0, 15], strides=[1, 1],
+    ),
     # Depthwise convs whose dilated kernel ((3 - 1) * d + 1 taps) is wider than the NPU takes:
     # they run as a dilation-1 conv over the input cut into rows of d columns. A conv1d is lifted
     # to 2-D with the length on H; the 1xK conv2d has it on W. The 64x8000 ones are tiled.
@@ -704,8 +716,8 @@ CASES = {
         weight_range=(-0.4453125, 0.4453125), bias_range=(-0.4375, 0.44140625),
         dilations=[1, 16], group=64, kernel_shape=[1, 5], pads=[0, 0, 0, 0], strides=[1, 1],
     ),
-    # The next two cases have an output width above 1: the 1D depthwise kernel must compute each
-    # output column.
+    # The next two cases have an output width above 1: each output column must be computed. The
+    # 1D depthwise kernel runs the dilated one; the undilated one runs H-live.
     "dw1d_k31_s1_valid_w16": partial(
         _make_conv, [1, 64, 1, 46], [64, 1, 1, 31], [1, 64, 1, 16],
         weight_range=(-0.4453125, 0.4453125), bias_range=(-0.4375, 0.44140625),
@@ -810,6 +822,12 @@ CONFIG = {
     "conv2d_bf16_chain_k5s2_k3s2_k3s2_32x240x320": {"comparison": {"allowed_wrong": 0.002}},
     # Must run on the slices.
     "depthwise_conv2d_bf16_24x1x9_24x1x100": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
+    },
+    "depthwise_conv2d_bf16_32x1x9_32x1x100": {
+        "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
+    },
+    "depthwise_conv2d_bf16_128x1x31_128x1x1000": {
         "compiler_options": ["--torq-disable-host", "--torq-disable-css"],
     },
     "conv2d_bf16_8x8x3x3_d4_pad4_8x20x20": {
