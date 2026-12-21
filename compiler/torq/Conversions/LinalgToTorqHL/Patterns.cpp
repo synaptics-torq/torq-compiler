@@ -1091,39 +1091,69 @@ static bool isScfAccumulator(Value value) {
     return isa<scf::ForOp>(blockArg.getOwner()->getParentOp());
 }
 
-// Whether `arg`, a carried tensor of `forOp`, is read and written one disjoint slot per
-// iteration, as a tile-and-fuse loop over parallel dims does: its only uses are slices read at
-// the offsets of the one insert_slice the loop yields, and that slot is offset by the loop index
-// along a dim whose size is the loop step. Each slot then still holds the loop init when it is
-// read. Returns the dim the slots are offset along, or nullopt.
-static std::optional<unsigned> getDisjointSlotDim(scf::ForOp forOp, BlockArgument arg) {
+// The dim along which the index of `forOp` offsets the slot `insert` writes, with the loop step
+// as the slot size, or nullopt.
+static std::optional<unsigned> getSlotDim(scf::ForOp forOp, tensor::InsertSliceOp insert) {
     auto step = getConstantIntValue(forOp.getStep());
     if (!step || *step <= 0)
-        return std::nullopt;
-    auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
-    Value yielded = yield.getOperand(arg.getArgNumber() - forOp.getNumInductionVars());
-    auto insert = yielded.getDefiningOp<tensor::InsertSliceOp>();
-    if (!insert || insert.getDest() != arg)
         return std::nullopt;
     std::optional<unsigned> slotDim;
     for (auto [dim, offset, size] :
          llvm::enumerate(insert.getMixedOffsets(), insert.getMixedSizes())) {
-        auto sizeValue = getConstantIntValue(size);
-        if (dyn_cast<Value>(offset) == forOp.getInductionVar() && sizeValue == *step)
+        if (dyn_cast<Value>(offset) == forOp.getInductionVar() &&
+            getConstantIntValue(size) == *step)
             slotDim = dim;
     }
-    if (!slotDim || !llvm::all_of(insert.getMixedStrides(), isOneInteger))
-        return std::nullopt;
-    for (OpOperand &use : arg.getUses()) {
-        if (use.getOwner() == insert.getOperation())
-            continue;
-        auto extract = dyn_cast<tensor::ExtractSliceOp>(use.getOwner());
-        if (!extract || extract.getMixedOffsets() != insert.getMixedOffsets() ||
-            extract.getMixedSizes() != insert.getMixedSizes() ||
-            extract.getMixedStrides() != insert.getMixedStrides())
-            return std::nullopt;
-    }
     return slotDim;
+}
+
+// The insert_slice through which `forOp` reads and writes `arg`, one of its carried tensors, one
+// disjoint slot per iteration, as a tile-and-fuse loop over parallel dims does; null otherwise.
+// The loop yields that insert_slice into `arg`, every other use of `arg` is a slice read at the
+// same offsets, and the loop index offsets the slot along a dim whose size is the loop step
+// (getSlotDim). Each slot then still holds the loop init when it is read.
+// In a nest of tile loops (e.g. batch, then columns), a loop instead passes `arg` to a tile loop
+// nested in it that does this, and yields that loop's result: the insert_slice is then the one
+// of the innermost loop, and the index of each loop of the nest offsets its slot. A loop that
+// writes more after its inner loop (such as a remainder tile of the inner loop) is not accepted.
+static tensor::InsertSliceOp getDisjointSlotInsert(scf::ForOp forOp, BlockArgument arg) {
+    auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+    Value yielded = yield.getOperand(arg.getArgNumber() - forOp.getNumInductionVars());
+    tensor::InsertSliceOp insert;
+    if (auto inner = yielded.getDefiningOp<scf::ForOp>()) {
+        unsigned n = cast<OpResult>(yielded).getResultNumber();
+        if (inner->getParentOp() != forOp.getOperation() || inner.getInitArgs()[n] != arg ||
+            !arg.hasOneUse())
+            return {};
+        insert = getDisjointSlotInsert(inner, inner.getRegionIterArgs()[n]);
+    }
+    else {
+        insert = yielded.getDefiningOp<tensor::InsertSliceOp>();
+        if (!insert || insert.getDest() != arg ||
+            !llvm::all_of(insert.getMixedStrides(), isOneInteger))
+            return {};
+        for (OpOperand &use : arg.getUses()) {
+            if (use.getOwner() == insert.getOperation())
+                continue;
+            auto extract = dyn_cast<tensor::ExtractSliceOp>(use.getOwner());
+            if (!extract || extract.getMixedOffsets() != insert.getMixedOffsets() ||
+                extract.getMixedSizes() != insert.getMixedSizes() ||
+                extract.getMixedStrides() != insert.getMixedStrides())
+                return {};
+        }
+    }
+    if (!insert || !getSlotDim(forOp, insert))
+        return {};
+    return insert;
+}
+
+// The dim along which the index of `forOp` offsets the disjoint slots it writes `arg` through
+// (getDisjointSlotInsert), or nullopt if it does not write `arg` that way.
+static std::optional<unsigned> getDisjointSlotDim(scf::ForOp forOp, BlockArgument arg) {
+    tensor::InsertSliceOp insert = getDisjointSlotInsert(forOp, arg);
+    if (!insert)
+        return std::nullopt;
+    return getSlotDim(forOp, insert);
 }
 
 // The loop init a slice of a disjoint-slot loop result reads, when the slice lies past the
