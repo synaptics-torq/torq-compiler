@@ -174,6 +174,21 @@ def _make_qdq_depthwise_conv1d(channels=8, length=100, kernel=3, dilation=1, sam
     return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, out_length]))
 
 
+def _make_qdq_depthwise_conv_row(channels=8, length=100, kernel=3, dilation=4):
+    """An int8 QDQ depthwise conv along one row ([1, C, 1, L]) with SAME padding."""
+    rng = np.random.default_rng(0)
+    g = OnnxGraph(opset=19)
+    x = g.input("x", F32, [1, channels, 1, length])
+    weights = _dequantized(g, rng.integers(-127, 128, [channels, 1, 1, kernel], dtype=np.int8),
+                           0.01)
+    bias = _dequantized(g, rng.integers(-2000, 2000, [channels], dtype=np.int32),
+                        g.const([0.01 * 0.0078125], F32))
+    pad = (kernel - 1) * dilation // 2
+    y = g.op("Conv", g.qdq(x, 0.0078125, 3), weights, bias, dilations=[1, dilation],
+             group=channels, kernel_shape=[1, kernel], pads=[0, pad, 0, pad], strides=[1, 1])
+    return g.export(g.qdq(y, 0.03, -2, dtype=F32, shape=[1, channels, 1, length]))
+
+
 def make_convtranspose1d_s2_crop_bf16():
     rng = np.random.default_rng(0)
     g = OnnxGraph(opset=22)
@@ -614,6 +629,29 @@ CASES = {
         bias_range=(-0.25, 0.25),
         dilations=[1, 1], group=24, kernel_shape=[1, 9], pads=[0, 4, 0, 4], strides=[1, 1],
     ),
+    # Depthwise convs whose dilated kernel ((3 - 1) * d + 1 taps) is wider than the NPU takes:
+    # they run as a dilation-1 conv over the input cut into rows of d columns. A conv1d is lifted
+    # to 2-D with the length on H; the 1xK conv2d has it on W. The 64x8000 ones are tiled.
+    "depthwise_conv1d_qdq_8x3_d4_8x100_i8": partial(_make_qdq_depthwise_conv1d, dilation=4),
+    "depthwise_conv2d_qdq_8x1x3_d1x4_8x1x100_i8": _make_qdq_depthwise_conv_row,
+    "depthwise_conv1d_qdq_64x3_d9_64x8000_i8": partial(
+        _make_qdq_depthwise_conv1d, channels=64, length=8000, dilation=9,
+    ),
+    "depthwise_conv1d_bf16_8x3_d4_8x100": partial(
+        _make_conv, [1, 8, 100], [8, 1, 3], [1, 8, 100], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25), opset=19,
+        dilations=[4], group=8, kernel_shape=[3], pads=[4, 4], strides=[1],
+    ),
+    "depthwise_conv1d_bf16_64x3_d9_64x8000": partial(
+        _make_conv, [1, 64, 8000], [64, 1, 3], [1, 64, 8000], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25), opset=19,
+        dilations=[9], group=64, kernel_shape=[3], pads=[9, 9], strides=[1],
+    ),
+    "depthwise_conv2d_bf16_8x1x3_d1x4_8x1x100": partial(
+        _make_conv, [1, 8, 1, 100], [8, 1, 1, 3], [1, 8, 1, 100], weight_range=(-0.5, 0.5),
+        bias_range=(-0.25, 0.25),
+        dilations=[1, 4], group=8, kernel_shape=[1, 3], pads=[0, 4, 0, 4], strides=[1, 1],
+    ),
     "depthwise_conv2d_bf16_8x3x3_s2_into_s2_segment_output_8x8x40": partial(
         _make_conv_relu_conv,
         convolved_shape=[1, 8, 4, 20],
@@ -814,6 +852,15 @@ CONFIG = {
         "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
     },
     "depthwise_conv1d_qdq_64x3_valid_64x8000_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_8x3_d4_8x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv2d_qdq_8x1x3_d1x4_8x1x100_i8": {
+        "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
+    },
+    "depthwise_conv1d_qdq_64x3_d9_64x8000_i8": {
         "comparison": {"use_abs_tol_gate": 1.0, "fp_abs_tol_frac": 0.012},
     },
     # The reduced Moonshine encoder convs and conv2d-host keep the host/CSS fallback.

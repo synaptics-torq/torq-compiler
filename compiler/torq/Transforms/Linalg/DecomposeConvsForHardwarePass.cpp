@@ -361,6 +361,9 @@ static bool fitsAfterWeightDilation(const ConvInfo &info, int64_t maxKernelDim) 
 /// promotion refuses dilations, so they always decompose. A stride-1 dilated
 /// conv1d that the decomposition leaves (it reads a padded image) becomes a
 /// conv2d over rows of `dilation` columns (DilatedConv1DToConv2DPattern).
+/// A conv2d or dwconv2d with one unit spatial axis whose dilated kernel is
+/// wider than the regular cap is cut into rows the same way before this gate
+/// (DilatedConvToRows, SplitQuantizedConvPatterns.cpp).
 // Small-end crossover of the bf16/f16 rule (output bytes x inC): measured
 // native below (sweepconv-bf16-20: 4.5KB, C4 64x64 probe: 115KB), residue
 // split above (C16 64x64 probe: 1.8MB, 51% estimate win there); cmodel
@@ -978,6 +981,10 @@ class DecomposeConvsForHardwarePass
         // A transposed conv1d first runs as one conv per output phase, on its input instead of
         // the input upsampled with zeros; the phase convs fit the HW limits.
         populateSplitTransposedConv1DPatterns(context, patterns, /*benefit=*/3);
+        // A dilated conv with one unit spatial axis whose dilated kernel is too wide for the HW
+        // runs as one dilation-1 conv over rows, with its tail fused, instead of a residue split
+        // or the CSS.
+        populateDilatedConvToRowsPatterns(context, patterns, /*benefit=*/3);
         // The matmul form wins over the decomposition for the convs it
         // matches; the decomposition then sees nothing to do.
         patterns.add<Conv1DtoMatmulPattern>(context, /*benefit=*/2);

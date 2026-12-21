@@ -79,10 +79,17 @@ _ALU_MODE_DILATED_CONVS = [
     ((4, 4, 16), 12, (3, 3), (1, 1), "same", (2, 2)),
 ]
 
-# int8 "same" convs whose kernel, with its dilation, is wider than 7: they run on the CSS
+# int8 "same" convs whose kernel, with its dilation, is wider than 7: the 3x3 one runs on the
+# CSS
 _WIDE_DILATED_CONVS = [
     ((20, 20, 8), 8, (3, 3), (1, 1), "same", (4, 4)),
+]
+
+# int8 one-row convs whose kernel, with its dilation, is wider than 7: they run on the slices as a
+# dilation-1 conv over the input cut into rows of d columns
+_ROW_DILATED_CONVS = [
     ((1, 100, 8), 8, (1, 3), (1, 1), "same", (1, 4)),
+    ((1, 100, 8), 8, (1, 3), (1, 1), "valid", (1, 4)),
 ]
 
 
@@ -135,3 +142,8 @@ for *_c, _dil in _ALU_MODE_DILATED_CONVS + _WIDE_DILATED_CONVS:
     _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
     _add(_key, conv2d(*_c, dilation_rate=_dil))
     CONFIG[_key] = {"quantize": ("int8",)}
+for *_c, _dil in _ROW_DILATED_CONVS:
+    _key = _name(*_c, f"_d{_dil[0]}x{_dil[1]}")
+    _add(_key, conv2d(*_c, dilation_rate=_dil))
+    CONFIG[_key] = {"quantize": ("int8",),
+                    "compiler_options": ["--torq-disable-host", "--torq-disable-css"]}

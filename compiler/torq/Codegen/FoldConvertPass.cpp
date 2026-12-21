@@ -1083,6 +1083,11 @@ class KeepConcatInLram : public OpRewritePattern<tensor::InsertSliceOp> {
             return failure();
         }
 
+        // the LRAM size of a dynamic shape is unknown
+        if (!destType.hasStaticShape()) {
+            return failure();
+        }
+
         // do not match if the rootOp source is a compile time constant
         if (isCompileTimeConst(rootOp)) {
             return failure();
@@ -1108,6 +1113,9 @@ class KeepConcatInLram : public OpRewritePattern<tensor::InsertSliceOp> {
             insertOps.push_back(currentInsert);
 
             // check we can fit the concat in LRAM
+            if (!currentInsert.getSource().getType().hasStaticShape()) {
+                return failure();
+            }
             totalSize += getEncodedTotalSizeBytes(currentInsert.getSource().getType());
 
             // Do not pull into LRAM if the source is already LRAM-encoded or

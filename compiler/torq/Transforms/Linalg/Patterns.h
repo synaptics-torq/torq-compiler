@@ -146,6 +146,13 @@ void populateSplitTransposedConv1DPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns, PatternBenefit benefit
 );
 
+// Run a float or integer (TFLite) conv or depthwise conv with dilation d on its only live spatial
+// axis, whose dilated kernel is too wide for the HW, as a dilation-1 conv over its input cut into
+// rows of d columns, followed by a copy of its tail.
+void populateDilatedConvToRowsPatterns(
+    MLIRContext *ctx, RewritePatternSet &patterns, PatternBenefit benefit
+);
+
 // Replace quant(concat(dequant_i(x_i))) of i8 tensors with concat(quant(dequant_i(x_i))), so
 // that each input is requantized in i8 and the concat moves i8 data, not f32 data.
 void populatePushQuantizeThroughConcatPatterns(MLIRContext *ctx, RewritePatternSet &patterns);

@@ -22,10 +22,15 @@
 //   reads. The quantized form is split when its kernel is taller than the HW limit, in
 //   OptimizeLinalgForTorqPass; the float form, in DecomposeConvsForHardwarePass before that pass
 //   splits tall kernels.
-// - DilatedQConvToRows, for the quantized form: as DilatedConv1DToConv2DPattern
-//   (OptimizeConv1DPattern.cpp) for a float conv1d, a dilation-d conv runs as a dilation-1 [K, 1]
-//   conv over the input cut into rows of d columns. The input gets zero points at the end up to a
-//   whole number of rows, and the extra outputs of the last row are sliced off the i8 result.
+// - DilatedConvToRows: as DilatedConv1DToConv2DPattern (OptimizeConv1DPattern.cpp) for a float
+//   conv1d, a dilation-d conv with one unit spatial axis ([N, C, L, 1] or [N, C, 1, L]) runs as a
+//   dilation-1 [K, 1] conv over the input cut into rows of d columns. The input gets zero points
+//   at the end up to a whole number of rows, and the extra outputs of the last row are sliced off
+//   the result of the tail. It takes the quantized conv1d of the torch frontend, the grouped one
+//   of a depthwise conv1d (linalg.conv_2d_ngchw_gfchw_q), and, from
+//   DecomposeConvsForHardwarePass, the float and TFLite convs and depthwise convs
+//   (linalg.conv_2d_nchw_fchw, linalg.depthwise_conv_2d_nchw_chw), whose tail ends at the
+//   truncation of a float accumulator or at the rescale of an integer one.
 
 #include "Patterns.h"
 
@@ -54,6 +59,13 @@ static llvm::cl::opt<bool> clSplitTransposedConv1D(
     llvm::cl::init(true)
 );
 
+static llvm::cl::opt<bool> clDilatedConvToRows(
+    "torq-dilated-conv-to-rows",
+    llvm::cl::desc("Run a dilated conv with one unit spatial axis, whose dilated kernel is too "
+                   "wide for the HW, as a dilation-1 conv over its input cut into rows"),
+    llvm::cl::init(true)
+);
+
 namespace {
 
 // The spatial dims start at dim 2, in the conv result [N, F, H, W] and in its collapse
@@ -71,16 +83,75 @@ bool readsNoSpatialDim(AffineMap map) {
     return true;
 }
 
-// The broadcast of a per-channel value ([F] to [N, F, ...]) that defines `value`, or a null op.
-linalg::BroadcastOp getChannelBroadcast(Value value) {
-    auto broadcast = value.getDefiningOp<linalg::BroadcastOp>();
-    if (!broadcast)
+// The broadcast of a per-channel value ([F] to [N, F, ...]) that defines `value`: a
+// linalg.broadcast, or a linalg.generic that yields its only input, read with no spatial dim. A
+// null op for another value.
+Operation *getChannelBroadcast(Value value) {
+    if (auto broadcast = value.getDefiningOp<linalg::BroadcastOp>()) {
+        int64_t rank = broadcast.getInit().getType().getRank();
+        for (int64_t d = kFirstSpatialDim; d < rank; ++d)
+            if (!llvm::is_contained(broadcast.getDimensions(), d))
+                return nullptr;
+        return broadcast;
+    }
+    auto generic = value.getDefiningOp<linalg::GenericOp>();
+    if (!generic || generic.getNumDpsInputs() != 1 || generic.getNumDpsInits() != 1 ||
+        generic.getNumParallelLoops() != generic.getNumLoops() ||
+        !generic.getMatchingIndexingMap(generic.getDpsInitOperand(0)).isIdentity() ||
+        !readsNoSpatialDim(generic.getMatchingIndexingMap(generic.getDpsInputOperand(0))))
         return nullptr;
-    int64_t rank = broadcast.getInit().getType().getRank();
-    for (int64_t d = kFirstSpatialDim; d < rank; ++d)
-        if (!llvm::is_contained(broadcast.getDimensions(), d))
-            return nullptr;
-    return broadcast;
+    auto yield = cast<linalg::YieldOp>(generic.getBody()->getTerminator());
+    if (yield.getValues()[0] != generic.getBody()->getArgument(0))
+        return nullptr;
+    return generic;
+}
+
+// The clone of `generic`, an all-parallel op with an identity init map whose other maps are
+// identities or read no spatial dim, into an empty init of shape `shape`, with `mapping` applied.
+// `shape` can have another number of spatial dims: the identity maps then get its rank.
+Value cloneGenericInto(
+    PatternRewriter &rewriter, Location loc, linalg::GenericOp generic, IRMapping &mapping,
+    ArrayRef<int64_t> shape
+) {
+    Type elementType = getElementTypeOrSelf(generic.getResult(0).getType());
+    Value init = tensor::EmptyOp::create(rewriter, loc, shape, elementType);
+    auto clone = cast<linalg::GenericOp>(rewriter.clone(*generic, mapping));
+    clone.getDpsInitsMutable()[0].assign(init);
+    clone.getResult(0).setType(cast<RankedTensorType>(init.getType()));
+    unsigned rank = shape.size();
+    if (rank == generic.getNumLoops())
+        return clone.getResult(0);
+    auto maps = llvm::map_to_vector(generic.getIndexingMapsArray(), [&](AffineMap map) {
+        if (map.isIdentity())
+            return rewriter.getMultiDimIdentityMap(rank);
+        return AffineMap::get(rank, map.getNumSymbols(), map.getResults(), rewriter.getContext());
+    });
+    clone.setIndexingMapsAttr(rewriter.getAffineMapArrayAttr(maps));
+    SmallVector<Attribute> iterators(
+        rank, linalg::IteratorTypeAttr::get(rewriter.getContext(), utils::IteratorType::parallel)
+    );
+    clone.setIteratorTypesAttr(rewriter.getArrayAttr(iterators));
+    return clone.getResult(0);
+}
+
+// The broadcast `broadcast` (see getChannelBroadcast) built again into a tensor of shape `shape`,
+// which can have another number of spatial dims.
+Value buildChannelBroadcast(
+    PatternRewriter &rewriter, Location loc, Operation *broadcast, ArrayRef<int64_t> shape
+) {
+    auto op = dyn_cast<linalg::BroadcastOp>(broadcast);
+    if (!op) {
+        IRMapping mapping;
+        return cloneGenericInto(rewriter, loc, cast<linalg::GenericOp>(broadcast), mapping, shape);
+    }
+    SmallVector<int64_t> dims;
+    for (int64_t d : op.getDimensions())
+        if (d < kFirstSpatialDim)
+            dims.push_back(d);
+    llvm::append_range(dims, llvm::seq<int64_t>(kFirstSpatialDim, shape.size()));
+    Type elementType = getElementTypeOrSelf(broadcast->getResult(0).getType());
+    Value init = tensor::EmptyOp::create(rewriter, loc, shape, elementType);
+    return linalg::BroadcastOp::create(rewriter, loc, op.getInput(), init, dims)->getResult(0);
 }
 
 // True if `generic` is an elementwise step of a conv tail on `chain`: it reads `chain` and writes
@@ -99,37 +170,49 @@ bool isTailStep(linalg::GenericOp generic, Value chain) {
     });
 }
 
-// True if `collapse` merges spatial dims only, keeping N and F.
-bool isSpatialCollapse(tensor::CollapseShapeOp collapse) {
+// True if `collapse` merges spatial dims only, keeping N and the `channelDims` channel dims
+// after it, which it merges into one: [N, F, H, W] -> [N, F, H * W] for one channel dim, and
+// [N, G, F, H, W] -> [N, G * F, H * W] for the two of a grouped conv.
+bool isSpatialCollapse(tensor::CollapseShapeOp collapse, int64_t channelDims = 1) {
     SmallVector<ReassociationIndices> groups = collapse.getReassociationIndices();
+    ReassociationIndices channels = llvm::to_vector<2>(llvm::seq<int64_t>(1, 1 + channelDims));
     return groups.size() > kFirstSpatialDim && groups[0] == ReassociationIndices{0} &&
-           groups[1] == ReassociationIndices{1};
+           groups[1] == channels;
 }
 
-// The ops from the result of a quantized conv to its requantization (an integer narrower than
-// the accumulator), each the only user of the result of the op before: tail steps (bias add,
-// dequantization, requantization) and spatial collapses. Empty if the tail has another form.
-SmallVector<Operation *> getQConvTail(Value convResult) {
-    unsigned accWidth = getElementTypeOrSelf(convResult.getType()).getIntOrFloatBitWidth();
+// True if `type` is narrower than the accumulator type `accType`, both integers or both floats:
+// the requantization of an integer accumulator, or the truncation of a float one.
+bool isNarrowerResult(Type type, Type accType) {
+    return isa<IntegerType>(type) == isa<IntegerType>(accType) && type.isIntOrFloat() &&
+           type.getIntOrFloatBitWidth() < accType.getIntOrFloatBitWidth();
+}
+
+// The ops from the result of a conv to its requantization (an integer narrower than the
+// accumulator) or, for a float conv, to its truncation, each the only user of the result of the
+// op before: tail steps (bias add, dequantization, requantization) and spatial collapses (with
+// `channelDims` channel dims, see isSpatialCollapse). Empty if the tail has another form.
+SmallVector<Operation *> getQConvTail(Value convResult, int64_t channelDims = 1) {
+    Type accType = getElementTypeOrSelf(convResult.getType());
     SmallVector<Operation *> tail;
     Value chain = convResult;
     while (chain.hasOneUse() && tail.size() < kMaxTailOps) {
         Operation *user = *chain.getUsers().begin();
         auto generic = dyn_cast<linalg::GenericOp>(user);
         auto collapse = dyn_cast<tensor::CollapseShapeOp>(user);
-        if (!(generic && isTailStep(generic, chain)) && !(collapse && isSpatialCollapse(collapse)))
+        if (!(generic && isTailStep(generic, chain)) &&
+            !(collapse && isSpatialCollapse(collapse, channelDims)))
             return {};
         tail.push_back(user);
         chain = user->getResult(0);
-        Type type = getElementTypeOrSelf(chain.getType());
-        if (generic && type.isInteger() && type.getIntOrFloatBitWidth() < accWidth)
+        if (generic && isNarrowerResult(getElementTypeOrSelf(chain.getType()), accType))
             return tail;
     }
     return {};
 }
 
 // Builds `step` again on `chain`, which replaces its input `oldChain` and has other spatial
-// extents. A per-channel broadcast input is built again with the new shape.
+// extents, or another number of spatial dims. A per-channel broadcast input is built again with
+// the new shape.
 Value cloneTailStep(
     PatternRewriter &rewriter, linalg::GenericOp step, Value oldChain, Value chain
 ) {
@@ -138,37 +221,44 @@ Value cloneTailStep(
     IRMapping mapping;
     mapping.map(oldChain, chain);
     for (Value input : step.getDpsInputs()) {
-        linalg::BroadcastOp broadcast = getChannelBroadcast(input);
+        Operation *broadcast = getChannelBroadcast(input);
         if (input == oldChain || !broadcast)
             continue;
-        Value init = tensor::EmptyOp::create(
-            rewriter, loc, shape, broadcast.getInit().getType().getElementType()
-        );
-        mapping.map(
-            input, linalg::BroadcastOp::create(
-                       rewriter, loc, broadcast.getInput(), init, broadcast.getDimensions()
-                   )
-                       ->getResult(0)
-        );
+        mapping.map(input, buildChannelBroadcast(rewriter, loc, broadcast, shape));
     }
     // The init is set after the clone: it can be an input too (the body does not read it).
-    Type elementType = getElementTypeOrSelf(step.getResult(0).getType());
-    Value init = tensor::EmptyOp::create(rewriter, loc, shape, elementType);
-    auto clone = cast<linalg::GenericOp>(rewriter.clone(*step, mapping));
-    clone.getDpsInitsMutable()[0].assign(init);
-    clone.getResult(0).setType(cast<RankedTensorType>(init.getType()));
-    return clone.getResult(0);
+    return cloneGenericInto(rewriter, loc, step, mapping, shape);
+}
+
+// The collapse that merges the channel dims of `value` ([N, channels..., H, W]) into one and
+// keeps its spatial dims: `value` itself when it has one channel dim.
+Value collapseChannels(PatternRewriter &rewriter, Location loc, Value value) {
+    int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
+    if (rank <= 4)
+        return value;
+    SmallVector<ReassociationIndices> groups{
+        {0}, llvm::to_vector<2>(llvm::seq<int64_t>(1, rank - 2))
+    };
+    groups.push_back({rank - 2});
+    groups.push_back({rank - 1});
+    return tensor::CollapseShapeOp::create(rewriter, loc, value, groups);
 }
 
 // Builds `tail`, the tail of `oldConv`, again on `newConv`, a conv result with other spatial
-// extents. Returns the new result of the tail (`newConv` for an empty tail).
+// extents. With `keepSpatialDims`, a collapse merges the channel dims only, and the tail steps
+// after it keep the spatial dims of `newConv`. Returns the new result of the tail (`newConv` for
+// an empty tail).
 Value cloneTail(
-    PatternRewriter &rewriter, ArrayRef<Operation *> tail, Value oldConv, Value newConv
+    PatternRewriter &rewriter, ArrayRef<Operation *> tail, Value oldConv, Value newConv,
+    bool keepSpatialDims = false
 ) {
     Value oldChain = oldConv;
     Value chain = newConv;
     for (Operation *op : tail) {
-        if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(op))
+        auto collapse = dyn_cast<tensor::CollapseShapeOp>(op);
+        if (collapse && keepSpatialDims)
+            chain = collapseChannels(rewriter, op->getLoc(), chain);
+        else if (collapse)
             chain = tensor::CollapseShapeOp::create(
                 rewriter, op->getLoc(), chain, collapse.getReassociationIndices()
             );
@@ -553,62 +643,328 @@ template <typename ConvOp> struct SplitTransposedConvIntoPhases : OpRewritePatte
 };
 
 //===----------------------------------------------------------------------===//
-// DilatedQConvToRows
+// DilatedConvToRows
 //===----------------------------------------------------------------------===//
 
-struct DilatedQConvToRows : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
-    using OpRewritePattern::OpRewritePattern;
+// The convs that DilatedConvToRows rewrites. Their image is [N, channels..., H, W] and their filter
+// [..., KH, KW]: the spatial dims are the last two of both. A grouped conv has two channel dims
+// (G, C); a quantized conv takes the zero points of its input and filter after them.
+template <typename ConvOp> struct RowsConvTraits {
+    static constexpr int64_t channelDims = 1;
+    static constexpr bool quantized = false;
+};
+template <> struct RowsConvTraits<linalg::Conv2DNchwFchwQOp> {
+    static constexpr int64_t channelDims = 1;
+    static constexpr bool quantized = true;
+};
+template <> struct RowsConvTraits<linalg::Conv2DNgchwGfchwQOp> {
+    static constexpr int64_t channelDims = 2;
+    static constexpr bool quantized = true;
+};
 
-    LogicalResult
-    matchAndRewrite(linalg::Conv2DNchwFchwQOp convOp, PatternRewriter &rewriter) const override {
-        Value input = convOp.getInputs()[0];
-        auto inputType = cast<RankedTensorType>(input.getType());
-        auto filterType = cast<RankedTensorType>(convOp.getInputs()[1].getType());
-        auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
-        if (!inputType.hasStaticShape() || !filterType.hasStaticShape() ||
-            !resultType.hasStaticShape() || inputType.getDimSize(3) != 1 ||
-            filterType.getDimSize(3) != 1)
-            return rewriter.notifyMatchFailure(convOp, "not a static conv1d as conv2d");
-        SmallVector<int64_t> dilations = getI64Values(convOp.getDilations());
-        int64_t d = dilations[0];
-        int64_t kernel = filterType.getDimSize(2);
-        if (llvm::any_of(getI64Values(convOp.getStrides()), [](int64_t s) { return s != 1; }) ||
-            dilations[1] != 1 || d <= 1)
-            return rewriter.notifyMatchFailure(convOp, "not a stride-1 dilated conv");
-        if (kernel + (kernel - 1) * (d - 1) <= HwInfo::nss_max_kernel_height ||
-            kernel > HwInfo::nss_max_kernel_height)
-            return rewriter.notifyMatchFailure(convOp, "QConv2DConvert takes it, or no row conv");
-        std::optional<int64_t> inputZp = getConstantIntValue(convOp.getInputs()[2]);
-        SmallVector<Operation *> tail = getQConvTail(convOp.getResult(0));
-        if (!inputZp || !isZeroFill(convOp.getOutputs()[0]) || tail.empty() ||
-            !llvm::any_of(tail, llvm::IsaPred<tensor::CollapseShapeOp>))
-            return rewriter.notifyMatchFailure(convOp, "no requantized conv1d tail");
+// A stride-1 dilated conv with one unit spatial axis: its live axis has `kernel` taps `dilation`
+// elements apart, and `outSize` outputs.
+struct RowsGeometry {
+    int64_t kernel;
+    int64_t dilation;
+    int64_t outSize;
+};
 
-        // Output w = h * d + p reads the inputs (h + j) * d + p: row h + j of column p.
-        int64_t outSize = resultType.getDimSize(2);
-        int64_t outRows = llvm::divideCeil(outSize, d);
-        int64_t inRows = outRows + kernel - 1;
-        Operation *quantOp = tail.back();
-        rewriter.setInsertionPoint(quantOp);
+// The geometry of `convOp` if it is a stride-1 dilated conv with one unit spatial axis whose
+// dilated kernel is too wide for the HW, while its kernel is not.
+template <typename ConvOp> std::optional<RowsGeometry> getRowsGeometry(ConvOp convOp) {
+    auto imageType = cast<RankedTensorType>(convOp.getInputs()[0].getType());
+    auto filterType = cast<RankedTensorType>(convOp.getInputs()[1].getType());
+    auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
+    if (!imageType.hasStaticShape() || !filterType.hasStaticShape() || !resultType.hasStaticShape())
+        return std::nullopt;
+    auto spatial = [](RankedTensorType type, int64_t axis) {
+        return type.getDimSize(type.getRank() - 2 + axis);
+    };
+    SmallVector<int64_t> strides = getI64Values(convOp.getStrides());
+    SmallVector<int64_t> dilations = getI64Values(convOp.getDilations());
+    for (int64_t live : {0, 1}) {
+        int64_t unit = 1 - live;
+        if (spatial(imageType, unit) != 1 || spatial(filterType, unit) != 1)
+            continue;
+        int64_t kernel = spatial(filterType, live);
+        int64_t d = dilations[live];
+        if (strides[live] != 1 || d <= 1 || kernel > HwInfo::nss_max_kernel_height ||
+            (kernel - 1) * d + 1 <= HwInfo::nss_max_kernel_height)
+            return std::nullopt;
+        return RowsGeometry{kernel, d, spatial(resultType, live)};
+    }
+    return std::nullopt;
+}
+
+// True if the dedicated 1-D depthwise lowering of Conv2dConvert (Conv2DPattern.cpp,
+// needsDW1DStride1 and dw1dChannelsFit) takes `convOp`, a W-live depthwise conv with a
+// stride-1 kernel wider than the HW limit once dilated: a bf16 or int8 conv whose channels are
+// whole blocks of 16 (bf16) or 32 (int8). It runs it faster than the rows conv once the input is
+// too large for LRAM (on SR200 and SL2610, 64 channels x 8000: 0.5-0.8 M cycles against 0.8-1.4 M,
+// compile-time estimates).
+bool takesDepthwise1DPath(linalg::DepthwiseConv2DNchwChwOp convOp) {
+    auto imageType = cast<RankedTensorType>(convOp.getInputs()[0].getType());
+    Type weightType = getElementTypeOrSelf(convOp.getInputs()[1].getType());
+    Type elementType = imageType.getElementType();
+    int64_t block = weightType.isBF16() ? 16 : 32;
+    return imageType.getDimSize(2) == 1 && (elementType.isBF16() || elementType.isInteger(8)) &&
+           imageType.getDimSize(1) % block == 0;
+}
+
+// The reassociation that merges the last two dims of a tensor of rank `rank`.
+SmallVector<ReassociationIndices> mergeLastTwoDims(int64_t rank) {
+    SmallVector<ReassociationIndices> groups;
+    for (int64_t d = 0; d < rank - 2; ++d)
+        groups.push_back({d});
+    groups.push_back({rank - 2, rank - 1});
+    return groups;
+}
+
+// True if `expand` keeps the two spatial dims at the end of its source as the two at the end of
+// its result: it splits channel dims only, as the group split of a grouped conv.
+bool keepsSpatialDims(tensor::ExpandShapeOp expand) {
+    SmallVector<ReassociationIndices> groups = expand.getReassociationIndices();
+    int64_t srcRank = expand.getSrcType().getRank();
+    int64_t rank = expand.getResultType().getRank();
+    return srcRank >= 3 && groups[srcRank - 2] == ReassociationIndices{rank - 2} &&
+           groups[srcRank - 1] == ReassociationIndices{rank - 1};
+}
+
+// True if `pad` can take more elements at the end in place of a second pad: static widths and
+// no other user.
+bool isWidenablePad(tensor::PadOp pad) {
+    return pad && pad->hasOneUse() && !pad.getNofold() &&
+           !ShapedType::isDynamicShape(pad.getStaticLow()) &&
+           !ShapedType::isDynamicShape(pad.getStaticHigh());
+}
+
+// `pad` with `extra` more elements at the end of its dim `dim`.
+Value widenPadAtEnd(PatternRewriter &rewriter, tensor::PadOp pad, int64_t dim, int64_t extra) {
+    auto widerPad = cast<tensor::PadOp>(rewriter.clone(*pad));
+    SmallVector<int64_t> high(pad.getStaticHigh());
+    high[dim] += extra;
+    widerPad.setStaticHigh(high);
+    SmallVector<int64_t> shape(pad.getResultType().getShape());
+    shape[dim] += extra;
+    widerPad.getResult().setType(pad.getResultType().clone(shape));
+    return widerPad.getResult();
+}
+
+// The pad behind `expand` that takes the elements added to the dim `dim` of its result, and the
+// dim of the pad that holds `dim`: `expand` only adds unit dims to it, as when a Conv1d is lifted
+// to 2-D.
+std::optional<std::pair<tensor::PadOp, int64_t>>
+getPadBehindUnitExpand(tensor::ExpandShapeOp expand, int64_t dim) {
+    auto pad = expand.getSrc().getDefiningOp<tensor::PadOp>();
+    if (!expand->hasOneUse() || !isWidenablePad(pad))
+        return std::nullopt;
+    for (auto [srcDim, group] : llvm::enumerate(expand.getReassociationIndices())) {
+        if (!llvm::is_contained(group, dim))
+            continue;
+        if (llvm::any_of(group, [&](int64_t d) {
+                return d != dim && expand.getResultType().getDimSize(d) != 1;
+            }))
+            return std::nullopt;
+        return std::make_pair(pad, int64_t(srcDim));
+    }
+    return std::nullopt;
+}
+
+// `value` [..., H, W], with a unit H or W, with `extra` elements of `padValue` at the end of its
+// live dim. A pad with static widths that defines `value`, possibly through the expand_shape that
+// lifts a Conv1d to 2-D, and has no other user gets them instead, with its own pad value, so that
+// the input keeps a single pad: a second pad behind the first one costs a fill and a copy of the
+// input, and when the input does not fit in LRAM it is tiled into pads of dynamic shapes.
+// (DilatedConvToRows slices off the outputs that read these elements, so their value does not
+// matter.)
+Value padLiveDimAtEnd(
+    PatternRewriter &rewriter, Location loc, Value value, int64_t extra, Value padValue
+) {
+    auto type = cast<RankedTensorType>(value.getType());
+    int64_t rank = type.getRank();
+    int64_t live = type.getDimSize(rank - 1) == 1 ? rank - 2 : rank - 1;
+    SmallVector<int64_t> shape(type.getShape());
+    shape[live] += extra;
+    if (auto pad = value.getDefiningOp<tensor::PadOp>(); isWidenablePad(pad))
+        return widenPadAtEnd(rewriter, pad, live, extra);
+    if (auto expand = value.getDefiningOp<tensor::ExpandShapeOp>()) {
+        if (auto padDim = getPadBehindUnitExpand(expand, live)) {
+            Value wider = widenPadAtEnd(rewriter, padDim->first, padDim->second, extra);
+            return tensor::ExpandShapeOp::create(
+                rewriter, loc, type.clone(shape), wider, expand.getReassociationIndices()
+            );
+        }
+    }
+    SmallVector<OpFoldResult> lows(rank, rewriter.getIndexAttr(0));
+    SmallVector<OpFoldResult> highs(rank, rewriter.getIndexAttr(0));
+    highs[live] = rewriter.getIndexAttr(extra);
+    return tensor::PadOp::create(rewriter, loc, type.clone(shape), value, lows, highs, padValue);
+}
+
+// `value` [..., H, W], with a unit H or W, as [..., rows, cols]: its H * W elements, cut to
+// rows * cols or padded at the end with `padValue`.
+Value toRows(
+    PatternRewriter &rewriter, Location loc, Value value, int64_t rows, int64_t cols, Value padValue
+) {
+    auto type = cast<RankedTensorType>(value.getType());
+    int64_t rank = type.getRank();
+    if (type.getDimSize(rank - 2) == rows && type.getDimSize(rank - 1) == cols)
+        return value;
+    SmallVector<int64_t> shape(type.getShape());
+    shape[rank - 2] = rows;
+    shape[rank - 1] = cols;
+    // The rows of the source of a group split, split again: the conv lowering expects the group
+    // split right before the conv, and the rows padding can join a pad of the source.
+    auto groupSplit = value.getDefiningOp<tensor::ExpandShapeOp>();
+    if (groupSplit && keepsSpatialDims(groupSplit)) {
+        Value source = toRows(rewriter, loc, groupSplit.getSrc(), rows, cols, padValue);
+        return tensor::ExpandShapeOp::create(
+            rewriter, loc, type.clone(shape), source, groupSplit.getReassociationIndices()
+        );
+    }
+    int64_t size = type.getDimSize(rank - 2) * type.getDimSize(rank - 1);
+    if (size < rows * cols)
+        value = padLiveDimAtEnd(rewriter, loc, value, rows * cols - size, padValue);
+    SmallVector<ReassociationIndices> groups = mergeLastTwoDims(rank);
+    Value flat = tensor::CollapseShapeOp::create(rewriter, loc, value, groups);
+    if (size > rows * cols) {
+        auto flatType = cast<RankedTensorType>(flat.getType());
+        SmallVector<int64_t> flatShape(flatType.getShape());
+        flatShape.back() = rows * cols;
+        MLIRContext *ctx = rewriter.getContext();
+        flat = tensor::ExtractSliceOp::create(
+            rewriter, loc, flat, getAsIndexOpFoldResult(ctx, SmallVector<int64_t>(rank - 1, 0)),
+            getAsIndexOpFoldResult(ctx, flatShape),
+            getAsIndexOpFoldResult(ctx, SmallVector<int64_t>(rank - 1, 1))
+        );
+    }
+    return tensor::ExpandShapeOp::create(rewriter, loc, type.clone(shape), flat, groups);
+}
+
+// The per-channel broadcast (see getChannelBroadcast) that `init`, the init of a conv, is,
+// possibly with a group split after it (see keepsSpatialDims), or a null op.
+std::pair<Operation *, tensor::ExpandShapeOp> getInitBroadcast(Value init) {
+    auto expand = init.getDefiningOp<tensor::ExpandShapeOp>();
+    if (expand && !keepsSpatialDims(expand))
+        return {};
+    Operation *broadcast = getChannelBroadcast(expand ? expand.getSrc() : init);
+    return {broadcast, broadcast ? expand : tensor::ExpandShapeOp()};
+}
+
+// True if DilatedConvToRows can build the init `init` of a conv again: a fill or a per-channel
+// broadcast.
+bool isRowsInit(Value init) {
+    return init.getDefiningOp<linalg::FillOp>() || getInitBroadcast(init).first;
+}
+
+// The init `init` of the conv, which isRowsInit accepts, built again as `type`: with the spatial
+// dims of the rows conv.
+Value buildRowsInit(PatternRewriter &rewriter, Location loc, Value init, RankedTensorType type) {
+    if (auto fill = init.getDefiningOp<linalg::FillOp>()) {
+        Value empty =
+            tensor::EmptyOp::create(rewriter, loc, type.getShape(), type.getElementType());
+        return linalg::FillOp::create(rewriter, loc, fill.getInputs()[0], empty).getResult(0);
+    }
+    auto [broadcast, expand] = getInitBroadcast(init);
+    auto broadcastType = cast<RankedTensorType>(broadcast->getResult(0).getType());
+    int64_t rank = broadcastType.getRank();
+    SmallVector<int64_t> shape(broadcastType.getShape());
+    shape[rank - 2] = type.getDimSize(type.getRank() - 2);
+    shape[rank - 1] = type.getDimSize(type.getRank() - 1);
+    Value result = buildChannelBroadcast(rewriter, loc, broadcast, shape);
+    if (expand)
+        result = tensor::ExpandShapeOp::create(
+            rewriter, loc, type, result, expand.getReassociationIndices()
+        );
+    return result;
+}
+
+// `value`, the rows result of a tail [N, channels..., rows, cols], as `type`: the first `outSize`
+// outputs of each channel.
+Value fromRows(
+    PatternRewriter &rewriter, Location loc, Value value, RankedTensorType type, int64_t outSize
+) {
+    // [N, channels..., H, W] <-> [N, C, H * W].
+    auto groups = [](int64_t rank) {
+        SmallVector<ReassociationIndices> result{{0}};
+        result.push_back(llvm::to_vector<2>(llvm::seq<int64_t>(1, rank - 2)));
+        result.push_back({rank - 2, rank - 1});
+        return result;
+    };
+    int64_t rank = cast<RankedTensorType>(value.getType()).getRank();
+    if (rank > 3)
+        value = tensor::CollapseShapeOp::create(rewriter, loc, value, groups(rank));
+    value = sliceDim2(rewriter, loc, value, 0, outSize);
+    if (type.getRank() > 3)
+        value = tensor::ExpandShapeOp::create(rewriter, loc, type, value, groups(type.getRank()));
+    return value;
+}
+
+// A stride-1 conv with dilation d > 1 on its only live spatial axis, and a kernel that fits the
+// HW once dilated only when d is 1, runs as a dilation-1 [K, 1] conv over its input cut into rows
+// of d columns: output w = h * d + p reads the inputs (h + j) * d + p, row h + j of column p. The
+// input gets the input zero point (0 for a float conv) at the end up to a whole number of rows,
+// and the extra outputs of the last row are sliced off the end of the tail, which is built again
+// after the new conv so that the conv lowering fuses it.
+template <typename ConvOp> struct DilatedConvToRows : OpRewritePattern<ConvOp> {
+    using OpRewritePattern<ConvOp>::OpRewritePattern;
+    using Traits = RowsConvTraits<ConvOp>;
+
+    LogicalResult matchAndRewrite(ConvOp convOp, PatternRewriter &rewriter) const override {
+        if (!clDilatedConvToRows)
+            return rewriter.notifyMatchFailure(convOp, "disabled");
+        std::optional<RowsGeometry> geometry = getRowsGeometry(convOp);
+        if (!geometry)
+            return rewriter.notifyMatchFailure(convOp, "not a dilated conv to cut into rows");
+        if constexpr (std::is_same_v<ConvOp, linalg::DepthwiseConv2DNchwChwOp>) {
+            if (takesDepthwise1DPath(convOp))
+                return rewriter.notifyMatchFailure(convOp, "the 1-D depthwise lowering takes it");
+        }
+        Type inputElementType = getElementTypeOrSelf(convOp.getInputs()[0].getType());
+        TypedAttr padAttr = cast<TypedAttr>(rewriter.getZeroAttr(inputElementType));
+        if constexpr (Traits::quantized) {
+            std::optional<int64_t> inputZp = getConstantIntValue(convOp.getInputs()[2]);
+            if (!inputZp)
+                return rewriter.notifyMatchFailure(convOp, "input zero point not constant");
+            padAttr = rewriter.getIntegerAttr(inputElementType, *inputZp);
+        }
+        if (!isRowsInit(convOp.getOutputs()[0]))
+            return rewriter.notifyMatchFailure(convOp, "unexpected init");
+
+        // The conv lowering fuses the tail only when it follows the conv, so it is built again
+        // after the rows conv; without it, the conv would be left with reshapes after it.
+        SmallVector<Operation *> tail = getQConvTail(convOp.getResult(0), Traits::channelDims);
+        if (tail.empty())
+            return rewriter.notifyMatchFailure(convOp, "no requantization or truncation tail");
+        Operation *lastOp = tail.back();
+        rewriter.setInsertionPoint(lastOp);
         Location loc = convOp.getLoc();
-        Value rows = tensor::CollapseShapeOp::create(
-            rewriter, loc, input, SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}
-        );
-        Value zeroPoint = arith::ConstantOp::create(
-            rewriter, loc, rewriter.getIntegerAttr(inputType.getElementType(), *inputZp)
-        );
-        rows = padDim2(rewriter, loc, rows, 0, inRows * d, zeroPoint);
-        rows = tensor::ExpandShapeOp::create(
-            rewriter, loc,
-            inputType.clone({inputType.getDimSize(0), inputType.getDimSize(1), inRows, d}), rows,
-            SmallVector<ReassociationIndices>{{0}, {1}, {2, 3}}
-        );
-        Value conv = buildQConv(
-            rewriter, convOp, rows, convOp.getInputs()[1],
-            {resultType.getDimSize(0), resultType.getDimSize(1), outRows, d}
-        );
-        Value result = cloneTail(rewriter, tail, convOp.getResult(0), conv);
-        rewriter.replaceOp(quantOp, sliceDim2(rewriter, loc, result, 0, outSize));
+        auto [kernel, d, outSize] = *geometry;
+        int64_t outRows = llvm::divideCeil(outSize, d);
+        Value padValue = arith::ConstantOp::create(rewriter, loc, padAttr);
+        Value rows =
+            toRows(rewriter, loc, convOp.getInputs()[0], outRows + kernel - 1, d, padValue);
+        Value filter = toRows(rewriter, loc, convOp.getInputs()[1], kernel, 1, padValue);
+        auto resultType = cast<RankedTensorType>(convOp.getResult(0).getType());
+        SmallVector<int64_t> shape(resultType.getShape());
+        shape[shape.size() - 2] = outRows;
+        shape[shape.size() - 1] = d;
+        Value init = buildRowsInit(rewriter, loc, convOp.getOutputs()[0], resultType.clone(shape));
+
+        SmallVector<Value> inputs(convOp.getInputs());
+        inputs[0] = rows;
+        inputs[1] = filter;
+        auto ones = rewriter.getI64TensorAttr({1, 1});
+        Value conv =
+            ConvOp::create(rewriter, loc, init.getType(), inputs, ValueRange{init}, ones, ones)
+                ->getResult(0);
+
+        // The tail keeps the rows, so that tiling it along them keeps whole rows.
+        Value result =
+            cloneTail(rewriter, tail, convOp.getResult(0), conv, /*keepSpatialDims=*/true);
+        auto finalType = cast<RankedTensorType>(lastOp->getResult(0).getType());
+        rewriter.replaceOp(lastOp, fromRows(rewriter, loc, result, finalType, outSize));
         eraseConvAndTail(rewriter, convOp, tail);
         return success();
     }
@@ -617,7 +973,18 @@ struct DilatedQConvToRows : OpRewritePattern<linalg::Conv2DNchwFchwQOp> {
 } // namespace
 
 void populateSplitQuantizedConvPatterns(MLIRContext *ctx, RewritePatternSet &patterns) {
-    patterns.add<SplitTransposedConvIntoPhases<linalg::Conv2DNchwFchwQOp>, DilatedQConvToRows>(ctx);
+    patterns.add<
+        SplitTransposedConvIntoPhases<linalg::Conv2DNchwFchwQOp>,
+        DilatedConvToRows<linalg::Conv2DNchwFchwQOp>,
+        DilatedConvToRows<linalg::Conv2DNgchwGfchwQOp>>(ctx);
+}
+
+void populateDilatedConvToRowsPatterns(
+    MLIRContext *ctx, RewritePatternSet &patterns, PatternBenefit benefit
+) {
+    patterns.add<
+        DilatedConvToRows<linalg::Conv2DNchwFchwOp>,
+        DilatedConvToRows<linalg::DepthwiseConv2DNchwChwOp>>(ctx, benefit);
 }
 
 void populateSplitTransposedConv1DPatterns(

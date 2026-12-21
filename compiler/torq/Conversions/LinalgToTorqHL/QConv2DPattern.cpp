@@ -547,9 +547,13 @@ Value prepareDepthwiseInput(
         return result;
     };
 
+    // The group split [N, C, H, W] -> [N, G, 1, H, W] only: another expand from rank 4 (of the
+    // spatial dims) has no 4-D input to slice.
     auto expandFrom4D = [](Value v) {
         auto expand = v.getDefiningOp<tensor::ExpandShapeOp>();
-        return expand && expand.getSrcType().getRank() == 4 ? expand : tensor::ExpandShapeOp();
+        SmallVector<ReassociationIndices> groupSplit{{0}, {1, 2}, {3}, {4}};
+        return expand && expand.getReassociationIndices() == groupSplit ? expand
+                                                                        : tensor::ExpandShapeOp();
     };
 
     // Non-tiled path: the conv input is produced directly by an expand_shape.

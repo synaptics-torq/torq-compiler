@@ -33,7 +33,7 @@ struct ReduceForOp : public OpRewritePattern<scf::ForOp> {
         std::optional<int64_t> ub = getConstIntValue(forOp.getUpperBound());
         std::optional<int64_t> step = getConstIntValue(forOp.getStep());
 
-        if (!lb || !ub || !step)
+        if (!lb || !ub || !step || *step <= 0)
             return failure();
 
         int64_t tripCount = mlir::constantTripCount(
